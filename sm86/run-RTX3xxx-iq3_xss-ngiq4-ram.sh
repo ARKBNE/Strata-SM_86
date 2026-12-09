@@ -32,6 +32,8 @@ if [[ ${1-} == --stop ]]; then
   exit 0
 fi
 
+echo "[sm86] as shipped, $config binds 0.0.0.0 with no API key: every device on this network can use the model." >&2
+echo "[sm86] to restrict it, add \"api_key\" in the config or set \"host\": \"127.0.0.1\"." >&2
 export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0
 export STRATA_NO_ARENA_THP=1 STRATA_GDN_SPLIT=16 STRATA_MOE_SH9=0
 exec "$python" terminal/serve/server.py --engine strata --config "$config" --port "$port"
