@@ -127,3 +127,10 @@ node_modules/
 
 # scratch folder of local audit scripts (never committed)
 _tmp_audit/
+
+# local-only in this checkout (sm86 kit): scratch benches, the model data the kit
+# configs point at, and this fork's working task plan
+/.temp/
+/qwen4-gsq
+/qwen4-gsq-iq2/
+/todo-plan.md

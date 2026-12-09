@@ -1,0 +1,10 @@
+# codebase-memory index excludes (indexer config, not code)
+# - .temp: scratch A/B benches + a full stale repo snapshot (baseline/) + venvs
+# - build/, build-vision/: CMake build outputs
+# - qwen4-gsq-iq2/, packs, qwen4-gsq: model data (GGUF), not source
+# - conversation-spill/: empty local runtime dir
+.temp/
+build/
+build-vision/
+qwen4-gsq-iq2/
+conversation-spill/
