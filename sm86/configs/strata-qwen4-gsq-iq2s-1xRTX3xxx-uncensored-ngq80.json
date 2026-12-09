@@ -51,7 +51,7 @@
   "cwd": ".",
   "exe": "build/strata",
   "host": "127.0.0.1",
-  "log": "strata-qwen4-gsq-iq2s-1xRTX3xxx-uncensored-ngq80.log",
+  "log": "logs/strata-qwen4-gsq-iq2s-1xRTX3xxx-uncensored-ngq80.log",
   "model_name": "qwen4-35b-a3b-gsq-rco-iq2s-uncensored",
   "port": 8080,
   "reasoning_close_retry": true,

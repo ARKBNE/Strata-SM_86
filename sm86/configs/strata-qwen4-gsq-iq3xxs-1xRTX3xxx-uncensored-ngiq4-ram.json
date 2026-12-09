@@ -59,7 +59,7 @@
   "tokenizer": "packs/qwen4-gsq-iq3xxs/tokenizer",
   "model_name": "qwen4-35b-a3b-gsq-rco-uncensored",
   "reasoning_close_retry": true,
-  "log": "strata-qwen4-gsq-iq3xxs-1xRTX3xxx-uncensored-ngiq4-ram.log",
+  "log": "logs/strata-qwen4-gsq-iq3xxs-1xRTX3xxx-uncensored-ngiq4-ram.log",
   "host": "0.0.0.0",
   "port": 8080
 }

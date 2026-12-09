@@ -13,24 +13,33 @@ case "${1-}" in
 esac
 
 # Match this checkout, config and port, including an instance started by hand.
+pids=()
 for pid in $(pgrep -f 'terminal/serve/server[.]py' || true); do
   [[ $(readlink "/proc/$pid/cwd") == "$root" ]] || continue
   mapfile -d '' -t argv < "/proc/$pid/cmdline" || continue
   [[ ${argv[*]:1} == "terminal/serve/server.py --engine strata --config $config --port $port" ]] || continue
-  if [[ ${1-} == --stop ]]; then
-    kill -TERM "$pid"
-    timeout 60 tail --pid="$pid" -f /dev/null || { echo "Timed out waiting for PID $pid to stop." >&2; exit 1; }
-    echo "Strata stopped."
-  else
-    echo "Strata already running (PID $pid, port $port)."
-  fi
-  exit 0
+  pids+=("$pid")
 done
 
 if [[ ${1-} == --stop ]]; then
-  echo "Strata already stopped."
+  if [[ ${#pids[@]} == 0 ]]; then
+    echo "Strata already stopped."
+    exit 0
+  fi
+  for pid in "${pids[@]}"; do
+    kill -TERM "$pid"
+    timeout 60 tail --pid="$pid" -f /dev/null || { echo "Timed out waiting for PID $pid to stop." >&2; exit 1; }
+  done
+  echo "Strata stopped."
   exit 0
 fi
+
+if [[ ${#pids[@]} != 0 ]]; then
+  echo "Strata already running (PID ${pids[0]}, port $port)."
+  exit 0
+fi
+
+mkdir -p logs
 
 export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0
 export STRATA_NO_ARENA_THP=1 STRATA_GDN_SPLIT=16 STRATA_MOE_SH9=0

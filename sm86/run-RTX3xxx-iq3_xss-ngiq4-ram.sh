@@ -13,24 +13,33 @@ case "${1-}" in
 esac
 
 # Match this checkout, config and port, including an instance started by hand.
+pids=()
 for pid in $(pgrep -f 'terminal/serve/server[.]py' || true); do
   [[ $(readlink "/proc/$pid/cwd") == "$root" ]] || continue
   mapfile -d '' -t argv < "/proc/$pid/cmdline" || continue
   [[ ${argv[*]:1} == "terminal/serve/server.py --engine strata --config $config --port $port" ]] || continue
-  if [[ ${1-} == --stop ]]; then
-    kill -TERM "$pid"
-    timeout 60 tail --pid="$pid" -f /dev/null || { echo "Timed out waiting for PID $pid to stop." >&2; exit 1; }
-    echo "Strata stopped."
-  else
-    echo "Strata already running (PID $pid, port $port)."
-  fi
-  exit 0
+  pids+=("$pid")
 done
 
 if [[ ${1-} == --stop ]]; then
-  echo "Strata already stopped."
+  if [[ ${#pids[@]} == 0 ]]; then
+    echo "Strata already stopped."
+    exit 0
+  fi
+  for pid in "${pids[@]}"; do
+    kill -TERM "$pid"
+    timeout 60 tail --pid="$pid" -f /dev/null || { echo "Timed out waiting for PID $pid to stop." >&2; exit 1; }
+  done
+  echo "Strata stopped."
   exit 0
 fi
+
+if [[ ${#pids[@]} != 0 ]]; then
+  echo "Strata already running (PID ${pids[0]}, port $port)."
+  exit 0
+fi
+
+mkdir -p logs
 
 echo "[sm86] as shipped, $config binds 0.0.0.0 with no API key: every device on this network can use the model." >&2
 echo "[sm86] to restrict it, add \"api_key\" in the config or set \"host\": \"127.0.0.1\"." >&2
