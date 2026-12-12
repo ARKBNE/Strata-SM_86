@@ -414,6 +414,11 @@ __global__ void __launch_bounds__(512, 2) native_down_lds_sh9_kernel(const unsig
     }
 }
 
+// Keep this list in sync by hand with the sh9 kernel cases in native_expert_grouped_sh9's switches
+// (iq_kernels.cu) and the grouped_sh9 switches: native_expert_sh9_supported() also requires the exact
+// 2048x512 geometry, which is precisely the IQ1_S (type 19) gate/up shape in the GSQ-RCO IQ2_S pack.
+// Adding a type here without a kernel case makes the verifier hard-fail ("launch declined after skipping
+// shared_expert_multi") instead of falling back to the stock grouped path.
 inline bool moe_sh9_type_ok(int ty) {
     return ty == 12 || ty == 13
 #ifdef STRATA_Q6K_EXPERTS

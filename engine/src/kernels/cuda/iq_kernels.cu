@@ -5745,6 +5745,21 @@ bool iq_supported(int t) noexcept { return is_iq(t); }
 bool embed_type_supported(int t) noexcept { return is_iq(t) || t == 30 || t == 14; }
 
 size_t iq_row_bytes(int t, int64_t n) noexcept {
+    // A width that is not a whole number of blocks has no row size: 0 makes every caller that gates on
+    // `iq_row_bytes(...) > 0` (native_expert_supported, the grouped-tiles gate) refuse instead of silently
+    // dropping the tail block. Block sizes below are the divisors in the switch; BF16 (30) has none.
+    switch (t) {
+        case 16: case 17: case 18: case 21: case 22: case 29: case 19: case 23:
+        case 10: case 11: case 12: case 13: case 14:
+            if (n % 256 != 0) return 0; break;
+        case 20: case 7: case 6: case 2: case 3: case 8:
+            if (n % 32 != 0) return 0; break;
+        case 42: case 40:
+            if (n % 64 != 0) return 0; break;
+        case 144: case 145: case 146: case 147: case 148: case 149:
+            if (n % 128 != 0) return 0; break;
+        default: break;
+    }
     switch (t) {
         case 16: return (size_t) (n / 256) * sizeof(block_iq2_xxs);
         case 17: return (size_t) (n / 256) * sizeof(block_iq2_xs);
