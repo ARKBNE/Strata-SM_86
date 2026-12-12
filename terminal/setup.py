@@ -8868,6 +8868,74 @@ def _launch_dir():
         return None
 
 
+# --------------------------------------------------------------------------------------------------- the model benchmarks
+#: The model benchmarks are adopted from https://github.com/UkisAI/Benchmark_configs (one script per benchmark, the
+#: official prompts and graders, the sampling profile of every published number); they are FETCHED into the data
+#: folder, never kept here.  `START-HERE.bat --bench [NAME]` runs one against an installed model and keeps the
+#: answers and the score for comparing models (tools/strata_bench_repo.py, its own top of file says how).
+BENCH_REPO_URL = "https://github.com/UkisAI/Benchmark_configs"
+BENCH_TOOL = "tools/strata_bench_repo.py"
+BENCH_TOOL_PATH = ROOT / "tools" / "strata_bench_repo.py"
+BENCH_REQUIREMENTS = ROOT / "requirements-benchmark.txt"
+
+
+def bench_names() -> list[str]:
+    """The benchmarks the adopted repository offers (the names in tools/strata_bench_repo.BENCHMARKS, kept here for
+    --help and the question a bare --bench asks)."""
+    try:
+        sys.path.insert(0, str(ROOT / "tools"))
+        import strata_bench_repo
+        return list(strata_bench_repo.BENCHMARKS)
+    except Exception:                                      # noqa: BLE001 - the help text is not worth a traceback
+        return ["aime_2024", "aime_2025", "ceval", "erqa", "gpqa", "hmmt", "ifbench", "lcb", "mmlu_pro"]
+
+
+def bench_step(a) -> int:
+    """`START-HERE.bat --bench [NAME]`, `--bench-list`, `--bench-compare`, `--bench-flag X`: the adopted benchmarks
+    (tools/strata_bench_repo.py).  Its own job, like `--delete-model`: no engine check, no model install, no start.
+
+    The scripts are fetched from the adopted repository into <data>/benchmark/configs once per data folder; the
+    packages a benchmark imports go in with pip_install (requirements-benchmark.txt, the same stamp as every other
+    install).  The benchmark tool starts the model's own server with its run config and stops it again - or uses the
+    one already serving at --url - and files every run under <data>/benchmark/runs/<benchmark>/<model>/<time>/."""
+    names = bench_names()
+    tool_args = ["--data-dir", str(data_folder_in_place()[0])]
+    listing = bool(getattr(a, "bench_list", False)) or bool(getattr(a, "bench_compare", False))
+    want = str(getattr(a, "bench", "") or "").strip().lower()
+    if listing:
+        tool_args += ["--list" if getattr(a, "bench_list", False) else "--compare"]
+    elif want:
+        want = re.sub(r"\.py$", "", want)
+        if want not in names:
+            fail(f"--bench {a.bench} is not one of the adopted benchmarks",
+                 "run " + ("START-HERE.bat --bench" if WIN else "./setup.sh --bench") + " NAME, one of: "
+                 + ", ".join(names))
+        tool_args += ["--bench", want]
+    else:
+        # a bare --bench: which one? (an agent's --yes takes the first, as every menu here does)
+        say(f"Which benchmark? (from {BENCH_REPO_URL})")
+        for i, n in enumerate(names, 1):
+            say(f"  {i}) {n}")
+        pick = int(ask("Benchmark?", [str(i) for i in range(1, len(names) + 1)], "1", a.yes)) - 1
+        tool_args += ["--bench", names[pick]]
+    for extra in getattr(a, "bench_flag", None) or []:
+        tool_args += ["--flag", str(extra)]
+    if not listing:
+        if not installed_configs():
+            fail("no model is installed here, so there is nothing to benchmark",
+                 "install one first: " + ("START-HERE.bat --setup" if WIN else "./setup.sh --setup"))
+        pip_install(bench_packages(), "the benchmark's Python packages")
+    return subprocess.call([sys.executable, str(BENCH_TOOL_PATH), *tool_args])
+
+
+def bench_packages() -> list[str]:
+    """The pip lines of the benchmarks' own requirements (terminal/requirements-benchmark.txt)."""
+    try:
+        return requirement_lines(BENCH_REQUIREMENTS)
+    except OSError:
+        return []
+
+
 def source_version() -> str:
     """The engine version the source tree builds (CMakeLists.txt's project version).  "0" when there is none to read: the packaged
     Terminal carries no CMakeLists.txt (it ships VERSION and BUNDLE.json), and a missing file was a FileNotFoundError out of
@@ -14902,7 +14970,21 @@ def main() -> int:
                          "files (--gguf-dir, a custom build) are never deleted: `strata models remove` is for those.")
     ap.add_argument("--keep-files", action="store_true",
                     help="with --delete-model: the model's run settings only (with its presets and its saved tuning), its "
-                         "files stay - what `strata models reset` does")
+                          "files stay - what `strata models reset` does")
+    ap.add_argument("--bench", nargs="?", const="", default=None, metavar="NAME",
+                    help="run one of the model benchmarks adopted from UkisAI/Benchmark_configs "
+                          "(https://github.com/UkisAI/Benchmark_configs): aime_2024, aime_2025, ceval, erqa, gpqa, "
+                          "hmmt, ifbench, lcb, mmlu_pro. Without NAME it lists them and asks. The scripts are "
+                          "fetched into the data folder, the model's own server is started and stopped for the run, "
+                          "and every run's answers and score are kept under <data>/benchmark/runs/<benchmark>/"
+                          "<model>/<time>/ so other models' runs of the same benchmark can be compared")
+    ap.add_argument("--bench-flag", action="append", metavar="FLAG", default=[],
+                    help="with --bench: an argument the benchmark script takes, e.g. --bench-flag \"--limit 2\" "
+                          "(a smoke test) or --bench-flag \"--seeds 0\"")
+    ap.add_argument("--bench-list", action="store_true",
+                    help="list the adopted benchmarks and the runs kept in the data folder, and stop")
+    ap.add_argument("--bench-compare", action="store_true",
+                    help="print the kept runs' scores side by side (every model of every benchmark), and stop")
     ap.add_argument("--inspect", nargs="+", metavar=("SOURCE", "VARIANT"),
                     help="what a GGUF is and whether Strata runs it, from its headers only (no download): a file, a "
                          "folder, a URL, ms:owner/repo (ModelScope) or hf:owner/repo, and optionally a variant name")
@@ -15042,6 +15124,8 @@ def main() -> int:
         ap.error("--keep-files goes with --delete-model: it keeps the model's files and removes its settings only")
     if a.delete_model is not None:                     # one model off the disk (strata_control/models_delete.py): a job of
         return delete_model_step(a)                    # its own, so no engine, no card look-up and no start come with it
+    if a.bench is not None or a.bench_list or a.bench_compare or a.bench_flag:   # the adopted model benchmarks
+        return bench_step(a)                           # (UkisAI/Benchmark_configs, tools/strata_bench_repo.py)
     if sys.platform == "darwin":
         if a.family in HY4_FAMILIES or (not a.family and a.model in HY4_FAMILIES["hy4-flash"]["models"]):
             return mac_hy4_setup(a)
@@ -15991,11 +16075,6 @@ def main() -> int:
             f"{'START-HERE.bat' if WIN else './setup.sh'} --calibrate tries again")
     if a.no_start:
         return 0
-    # offered only when someone answers (--yes asks nothing), default no; the benchmark starts its own server and stops it
-    if not a.yes and sys.stdin.isatty() and ask(
-            "Run a quick benchmark now? It measures this install for about 10 minutes and writes a report you can share "
-            f"(later: {'BENCH.bat' if WIN else './bench.sh'})", ["y", "n"], "n", a.yes) == "y":
-        subprocess.call([sys.executable, str(ROOT / "tools" / "strata_bench.py"), "--config", str(cfg_path), "--port", str(port)])
     return start(cfg_path, port)
 
 

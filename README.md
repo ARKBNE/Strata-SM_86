@@ -5,6 +5,10 @@
 > A fresh clone starts with nothing installed: the first run asks which model to download and sets up the
 > engine for your GPU. The upstream project's own README (fork positioning, benchmarks, branches) is kept
 > as **[README_org.md](README_org.md)**.
+>
+> **Model benchmarks**: adopted from **[UkisAI/Benchmark_configs](https://github.com/UkisAI/Benchmark_configs)**
+> (GPQA, MMLU-Pro, C-Eval, IFBench, LiveCodeBench v6, ERQA, AIME 2024/2025, HMMT) — run with
+> `START-HERE.bat --bench` and kept per model for comparing models (see below).
 
 ---
 
@@ -64,7 +68,7 @@ first run.
 
    ```bat
    cd terminal
-   .venv\Scripts\python.exe setup.py --family qwen4-35b-a3b --model UD-Q4_K_XL --yes --no-tui
+   .venv\Scripts\python.exe setup.py --family qwen4-35b-a3b --model UD-Q4_K_XL --yes
    ```
 
 4. **Run the server** — the install writes `terminal/run-<model>.bat` and `terminal/strata-<model>.json`.
@@ -86,9 +90,9 @@ first run.
 
 ```bat
 .venv\Scripts\python.exe setup.py --family qwen4-35b-a3b ^
-  --model https://huggingface.co/oracomputing/Qwen4-35B-A3B-Ora-GGUF --yes --no-tui
+  --model https://huggingface.co/oracomputing/Qwen4-35B-A3B-Ora-GGUF --yes
 .venv\Scripts\python.exe setup.py --family qwen4-35b-a3b ^
-  --model hf:oracomputing/Qwen4-35B-A3B-Ora-GGUF#Qwen4-35B-A3B-Ora-3.5bpw --yes --no-tui
+  --model hf:oracomputing/Qwen4-35B-A3B-Ora-GGUF#Qwen4-35B-A3B-Ora-3.5bpw --yes
 ```
 
 The repository is verified header-only (no download during verification): its `.gguf` files are grouped
@@ -126,6 +130,9 @@ them and asks which one (`install another model` reopens setup). The full option
 | `--yes` | Take the recommended answers, ask nothing (recommended). |
 | `--setup` | Install another model or change settings, even when one is installed. |
 | `--no-start` | Install only, do not start the model. |
+| `--bench [NAME]` | Run one of the adopted model benchmarks ([UkisAI/Benchmark_configs](https://github.com/UkisAI/Benchmark_configs)): `aime_2024`, `aime_2025`, `ceval`, `erqa`, `gpqa`, `hmmt`, `ifbench`, `lcb`, `mmlu_pro`. Without `NAME` it lists them and asks. |
+| `--bench-flag "FLAGS"` | With `--bench`: an argument the benchmark script takes, e.g. `--bench-flag "--limit 2"` (a smoke test) or `"--seeds 0"`. |
+| `--bench-list` / `--bench-compare` | List the adopted benchmarks and the kept runs / print the kept runs' scores side by side. |
 | `--update` | Update the installed engine, Python packages and model. |
 | `--rollback-engine` | Put back the engine an update replaced (kept on disk). |
 | `--build` | Compile the engine from source (`engine/`) for this GPU. |
@@ -178,6 +185,33 @@ them and asks which one (`install another model` reopens setup). The full option
 | `--kv-streaming <auto\|on\|off>` | From a 64K context: keep the KV cache in RAM and only the attention window in VRAM. |
 | `--backend <name>` | `cuda` (NVIDIA), `hip` (AMD), `sycl` (Intel Arc, experimental). |
 
+### Model benchmarks (`START-HERE.bat --bench`)
+
+The accuracy benchmarks are **not kept in this repository**: they come from
+**[UkisAI/Benchmark_configs](https://github.com/UkisAI/Benchmark_configs)** (one script per benchmark, the official
+prompts and graders, the sampling profile every published number uses). `--bench` fetches that repository into
+`<data folder>/benchmark/configs` once per data folder, at the pinned commit
+(`b17d9b9f18c26b6c149471283021c42380dbbf1c`, adopted 2026-12-12), and installs the packages the benchmark scripts
+import from [`terminal/requirements-benchmark.txt`](terminal/requirements-benchmark.txt).
+
+```bat
+START-HERE.bat --bench gpqa                        % the model that is installed, GPQA Diamond
+START-HERE.bat --bench lcb --bench-flag "--limit 2" --bench-flag "--seeds 0"   % a smoke test
+START-HERE.bat --bench-list                        % the benchmarks and the runs kept so far
+START-HERE.bat --bench-compare                     % every kept run's score, side by side
+```
+
+What one run does: the model's own server is started with its run config (or a server already serving at the
+config's port is used), the benchmark script runs against `--api-base`, the server is stopped again, and the
+answers and the score are filed under `<data folder>/benchmark/runs/<benchmark>/<model>/<UTC time>/` — `raw/`
+(one JSON per answer, resumable), `status.json`, `score_<benchmark>.json` and `run.json`, which records the model,
+the flags and the Benchmark_configs commit the run used. Every run is a folder of its own, so running the same
+benchmark for another model puts its results beside it and `--bench-compare` lists them; the tool also runs
+standalone (`terminal/tools/strata_bench_repo.py --bench NAME --url http://127.0.0.1:8080`).
+
+The speed check of this checkout (`tools/BENCH.bat`, `tools/bench.sh`, ~10 minutes) is separate and unchanged;
+setup no longer offers it after an install.
+
 ### Swap the model after the first install
 
 You do not have to start over. A model swap is: **install the new quant (it lands in the same data
@@ -186,7 +220,7 @@ folder), then start its server.** The setup writes a new `terminal/strata-<model
 
 ```bat
 cd terminal
-.venv\Scripts\python.exe setup.py --family qwen4-35b-a3b --model UD-Q8_K_XL --yes --no-tui
+.venv\Scripts\python.exe setup.py --family qwen4-35b-a3b --model UD-Q8_K_XL --yes
 ```
 
 Any other `--model` value works here too: another pinned quant, or a Hugging Face repository
@@ -199,7 +233,7 @@ Same layout, POSIX tools (`./setup.sh` is the wrapper):
 
 ```sh
 # install + serve (the engine is downloaded for your card, or built with --build)
-./setup.sh --family qwen4-35b-a3b --model UD-Q4_K_XL --yes --no-tui
+./setup.sh --family qwen4-35b-a3b --model UD-Q4_K_XL --yes
 ```
 
 (Upstream's installer — `curl … install.sh | sh`, `strata launch` — is documented in
@@ -226,8 +260,10 @@ See `docs/MAC.md`.
 - **Engine build**: `terminal/strata.exe` is the `q4_lite` / sm_86 build with `STRATA_WITH_LOOP` on, built
   with CUDA 13.3 + the system MSVC and `STRATA_BUILD_HY4_FLASH=OFF` (the HY4-Flash GGUF CUDA engine's CCCL
   headers fail MSVC's traditional preprocessor). It has not been run through `python tools/check`.
-- **Model-quality benchmarks** (`terminal/tools/`, kept out of the fast checks): the recovered-model speed and
-  accuracy scripts - `bench_recovered_speed.py` (prefill/decode tok/s against a running server),
+- **Model-quality benchmarks** (`terminal/tools/`, kept out of the fast checks): the adopted accuracy benchmarks
+  run through `START-HERE.bat --bench` (`terminal/tools/strata_bench_repo.py`, scripts from
+  [UkisAI/Benchmark_configs](https://github.com/UkisAI/Benchmark_configs), kept in the data folder) and the
+  recovered-model scripts - `bench_recovered_speed.py` (prefill/decode tok/s against a running server),
   `bench_recovered_repo_eval.py` and `bench_recovered_repo_eval2.py` (repo-understanding, TypeScript and
   engine-C++ evals with rubric scoring) and `bench_recovered_check_ts.js` (the TypeScript answer of the
   second eval, runnable with `node`). They print their own numbers; run them against a serving model.
@@ -239,5 +275,7 @@ See `docs/MAC.md`.
 ## Credits
 
 - **Upstream engine:** [Niko1221/Strata](https://github.com/Niko1221/Strata) (MIT)
+- **Benchmark scripts:** [UkisAI/Benchmark_configs](https://github.com/UkisAI/Benchmark_configs) (fetched at
+  `b17d9b9f18c26b6c149471283021c42380dbbf1c`, 2026-12-12; not vendored — kept in the data folder)
 - **Models:** [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), [ISTA-DASLab](https://huggingface.co/ISTA-DASLab), [Unsloth](https://huggingface.co/unsloth)
 - **Fork history, benchmarks, branches:** [README_org.md](README_org.md)

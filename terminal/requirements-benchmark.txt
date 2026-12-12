@@ -1,0 +1,13 @@
+# The Python packages the adopted model benchmarks need on top of requirements.txt (setup.py --bench installs them
+# with the same stamp). They are the pip line of UkisAI/Benchmark_configs' own benchmarks/setup.sh (2026-12-12,
+# commit b17d9b9f): every benchmark script only calls an OpenAI/Anthropic-compatible endpoint; these packages are
+# for loading the questions and for grading (anthropic is pinned because LiveCodeBench imports its old prompt
+# constants). The agent CLIs of that setup.sh (harbor, datacurve-pier) belong to Terminal-Bench / DeepSWE, which
+# need the agent harness, and are not installed here.
+datasets
+huggingface_hub
+numpy
+tqdm
+sympy
+antlr4-python3-runtime==4.11
+anthropic==0.42.0

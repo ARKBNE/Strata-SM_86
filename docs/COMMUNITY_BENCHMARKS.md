@@ -112,9 +112,12 @@ a result, follow [Submit and review](BENCHMARK_PROTOCOL.md#submit-and-review) in
 ## Run the benchmark
 
 The simplest report is one command after setup. Windows: double-click `tools/BENCH.bat`. Linux: `tools/bench.sh`. Or
-`python terminal/tools/strata_bench.py` from the Strata folder. Setup also offers it at the end of an interactive install
-(default no). The Terminal's `strata bench run` runs the standard benchmark (next section); its `--suite serving-smoke` and
-other serving suites ([TERMINAL.md](TERMINAL.md)) write JSON evidence for your own comparisons, not a report in this format.
+`python terminal/tools/strata_bench.py` from the Strata folder. The Terminal's `strata bench run` runs the standard
+benchmark (next section); its `--suite serving-smoke` and other serving suites ([TERMINAL.md](TERMINAL.md)) write JSON
+evidence for your own comparisons, not a report in this format. The accuracy benchmarks of a model - GPQA, MMLU-Pro,
+LiveCodeBench and the rest - are a separate run: `START-HERE.bat --bench` (adopted from
+[UkisAI/Benchmark_configs](https://github.com/UkisAI/Benchmark_configs), `terminal/tools/strata_bench_repo.py`),
+which keeps every run under `<data>/benchmark/runs/<benchmark>/<model>/<time>/` for comparing models.
 
 It starts the model with the settings you already have (the newest `strata-*.json`; `--config FILE` picks another one),
 or uses a Strata server that is already running on that port (`--url http://127.0.0.1:8080` for another address). It then
