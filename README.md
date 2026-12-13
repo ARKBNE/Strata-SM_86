@@ -20,7 +20,6 @@
 | **Server / CLI** | OpenAI- and Anthropic-compatible HTTP server, `strata` command | `terminal/serve/`, `terminal/strata.py` |
 | **Setup** | Interactive / scripted install and start: engine, model download, config write | `terminal/setup.py` (launched by `START-HERE.bat` / `setup.sh`) |
 | **Desktop app** | Tauri shell + web UI (upstream's app) | `app/` |
-| **Terminal helpers** | Batch shortcuts written by setup | `terminal/run-<model>.bat` (git-ignored) |
 
 Nothing is pre-installed: a fresh checkout has **no model, no run config and no data folder**. The first
 run of `START-HERE.bat` asks which model to install, downloads it (tens of GB), and starts the server.
@@ -57,65 +56,47 @@ first run.
    default for the `q4_lite` geometry, so the Loop path (`--loop on`, `STRATA_LOOP_PREFILL_SINGLE`) is in
    the binary.
 
-3. **Install / serve a model** — either interactively:
+2. **Install / serve a model** — the setup installs and starts the model in one run. Interactively:
 
    ```bat
    START-HERE.bat
    ```
 
-   or non-interactive from the source checkout (pick any `--model` you like; the first run downloads
-   tens of GB and asks for the data folder):
+   The first run asks which model to install (the Qwen3.8-Flash-Next family and its fine-tunes,
+   Qwen3.6-35B-A3B, Qwen4-35B-A3B, Hy4-Flash, Inkling-2-Mini, Ling-3.2-Air), downloads it (tens of GB),
+   asks for the data folder and starts the server. Non-interactive, with any `--model` you like:
 
    ```bat
-   cd terminal
-   .venv\Scripts\python.exe setup.py --family qwen4-35b-a3b --model UD-Q4_K_XL --yes
+   START-HERE.bat --family qwen4-35b-a3b --model UD-Q4_K_XL --yes
    ```
 
-4. **Run the server** — the install writes `terminal/run-<model>.bat` and `terminal/strata-<model>.json`.
-   Double-click the batch (waits for a free port, starts, opens the web UI), or run the server directly:
+3. **Run the server** — after the install, every later run of `START-HERE.bat` starts the installed
+   model again (several installed: it lists them and asks). The server starts in that window and
+   prints its address, the API endpoints and the chat page address.
 
-   ```bat
-   cd terminal
-   .venv\Scripts\python.exe strata.py serve --config strata-<model>.json
-   ```
-
-5. **API**: the server prints its address (default `http://127.0.0.1:8080/v1`), an OpenAI- and
-   Anthropic-compatible endpoint, and a small web UI on `/`. The model id and the API key are whatever
-   the install wrote into the run config.
+4. **API**: the endpoints are printed on start (default `http://127.0.0.1:8080/v1`); the chat page is
+   on `/`. The model id and the API key are whatever the install wrote into the run config.
 
 #### An external Hugging Face repository as `--model`
 
 `--model` also accepts a Hugging Face repository — a page URL or `hf:owner/repo`, optionally with a
-`#variant` suffix — and downloads that repository's files into an ordinary install:
+`#variant` suffix — and downloads that repository's files into an ordinary install (`--family` is
+optional: a repository address selects the Qwen4-35B-A3B install on its own):
 
 ```bat
-.venv\Scripts\python.exe setup.py --family qwen4-35b-a3b ^
-  --model https://huggingface.co/oracomputing/Qwen4-35B-A3B-Ora-GGUF --yes
-.venv\Scripts\python.exe setup.py --family qwen4-35b-a3b ^
-  --model hf:oracomputing/Qwen4-35B-A3B-Ora-GGUF#Qwen4-35B-A3B-Ora-3.5bpw --yes
+START-HERE.bat --model https://huggingface.co/oracomputing/Qwen4-35B-A3B-Ora-GGUF --yes
+START-HERE.bat --model hf:oracomputing/Qwen4-35B-A3B-Ora-GGUF#Qwen4-35B-A3B-Ora-3.5bpw --yes
 ```
 
-The repository is verified header-only (no download during verification): its `.gguf` files are grouped
-into shard 1 / shard 2 / picture-reader roles, the smallest non-mmproj variant is picked (the choice is
-announced; `#<variant>` names another), and a repository without Qwen4-35B-A3B GGUF files is refused
-with one sentence. `--inspect <page URL> [variant]` reads the same listing without installing.
-The install's run config, log and start script are named by the repository's file-safe key
-(`qwen4_family.external_key`), never by the `owner/repo` string — a `/` in a file name is a folder, and
-the model would be invisible to its own start.
-
-Known repositories in this shape (any Qwen4-35B-A3B GGUF repository works the same way):
-
-| Repository | `--model` | What it is |
-| --- | --- | --- |
-| `TheBi11iona1re/Qwen4-35B-A3B-OBLITERATED-Looped-Q4_K_M-GGUF` | `https://huggingface.co/TheBi11iona1re/Qwen4-35B-A3B-OBLITERATED-Looped-Q4_K_M-GGUF` | OBLITERATED (refusal-ablated), looped, Q4_K_M: 3 shards, ~36 GB. The one this checkout is installed from. |
-| `MouseWurX/Qwen4-35B-A3B-Uncensored-GGUF` | `hf:MouseWurX/Qwen4-35B-A3B-Uncensored-GGUF` | refusal-ablated, plain (not looped); `#<variant>` picks Q3_K_M .. BF16 (Q4_K_M recommended, 36 GB). Same geometry as this system: 40 trunk layers + one MTP block, 2048 hidden, 256 experts / 8 active (measured from the Q3_K_M header at commit `2adc2540c2be23aa2180bfea407ff71f4e19e829`, 2026-12-04). |
-| `oracomputing/Qwen4-35B-A3B-Ora-GGUF` | `https://huggingface.co/oracomputing/Qwen4-35B-A3B-Ora-GGUF` | the upstream fork's own example repository. |
-
-Two notes for an external install. First, the `qwen4exp_q4_lite` shape of the upstream fork (its
-`--family qwen4exp_q4_lite`, a separate engine component) is a different engine build than this system's
-`qwen4-35b-a3b`; the files above install on the family this checkout runs. Second, the control vector
-question (`--uncensored`, the setup asks it unless the repository already publishes an ablated model) works
-for every external Qwen4-35B-A3B install, not only the pinned ones.
+An interactive setup offers the same thing: the model menu has a Hugging Face URL entry, and the
+question asks for a page URL or `hf:owner/repo` (with `#variant` to pick one of the repository's
+builds). The repository is verified header-only (no download during verification): its `.gguf` files
+are grouped into shard 1 / shard 2 / picture-reader roles, the smallest non-mmproj variant is picked
+(the choice is announced; `#<variant>` names another), and a repository without Qwen4-35B-A3B GGUF
+files is refused with one sentence. `--inspect <page URL> [variant]` reads the same listing without
+installing anything. The install's run config, log and start script are named by the repository's
+file-safe key (`qwen4_family.external_key`), never by the `owner/repo` string — a `/` in a file name
+is a folder, and the model would be invisible to its own start.
 
 ### `START-HERE.bat` arguments
 
@@ -139,7 +120,7 @@ them and asks which one (`install another model` reopens setup). The full option
 | `--check` | Only check this PC (GPU, driver, RAM, disk) and exit. |
 | `--calibrate` | Tune the engine's settings for this PC (~15–30 min). |
 | `--family <name>` | Which model family: `qwen4-35b-a3b`, `qwen`, `swift`, `coder`, `unsloth`, `gyro`, `nvfp4`, `qwen36`, `ornith`, `hy4-flash`, `inkling-2-mini`, `ling-3.2-air`. |
-| `--model <name>` | Which size, or an external repository: `UD-Q8_K_XL`, `Compact`/`Balanced`/`Ultra`, `UD-Q4_K_XL`, …, or `hf:<owner>/<repo>[#variant]` / a Hugging Face page URL. |
+| `--model <name>` | Which size, or an external repository: `UD-Q8_K_XL`, `Compact`/`Balanced`/`Ultra`, `UD-Q4_K_XL`, …, or `hf:<owner>/<repo>[#variant]` / a Hugging Face page URL (the last two select the Qwen4-35B-A3B install on their own; `--family` is optional with them). |
 | `--context CONTEXT` | Context length: `8192`, `32768`, `65536`, `262144`, `524288`, `1048576` (the trained `262144` and below; past it the setup adds a yarn factor, at least 1). |
 | `--kv <type>` | KV-cache type: `int8`, `q4_0`, `k8v4`, `fp16`, `fp8`, `k8v8`. |
 | `--rope-scaling <mode>` | `none`, `linear`, `yarn` (+ `--rope-scale F`; past the trained `262144` the factor is the final context over `262144`, at least 1 — an explicit `none` is refused for such a context). |
@@ -214,13 +195,13 @@ setup no longer offers it after an install.
 
 ### Swap the model after the first install
 
-You do not have to start over. A model swap is: **install the new quant (it lands in the same data
-folder), then start its server.** The setup writes a new `terminal/strata-<model>.json` and
-`terminal/run-<model>.bat` for it; the previous install's files are kept.
+You do not have to start over. A model swap is: **install the new model (it lands in the same data
+folder), then start its server** — `START-HERE.bat --setup` (the new `--model`, `--yes` if you want no
+questions) installs it, and the next plain `START-HERE.bat` starts it; the previous install's files
+are kept, and `START-HERE.bat --delete-model` takes an old model off the disk.
 
 ```bat
-cd terminal
-.venv\Scripts\python.exe setup.py --family qwen4-35b-a3b --model UD-Q8_K_XL --yes
+START-HERE.bat --setup --model UD-Q8_K_XL --yes
 ```
 
 Any other `--model` value works here too: another pinned quant, or a Hugging Face repository
@@ -253,7 +234,8 @@ See `docs/MAC.md`.
 - **One server at a time on a 24 GB card**: each instance takes several GiB of VRAM base plus the expert
   cache. Stop the old one before starting a new server (the port and the weights collide otherwise).
 - **Run config**: the setup writes `terminal/strata-<model>.json` (git-ignored, `/terminal/strata-*.json`)
-  and `terminal/run-<model>.bat`. Its `model_name` is functional, not cosmetic — keep it a known build id.
+  and a start script `terminal/run-<model>.bat` / `.sh` beside it. The config's `model_name` is
+  functional, not cosmetic — keep it a known build id.
 - **Models are installed outside git** in the data folder the setup asks for (the GGUF shards, packs, PLE
   table, expert profile, vision mmproj, Loop adapter) and referenced by absolute paths in the run config.
 - **`nvidia-smi` per-process memory is `[N/A]`** on some drivers: only totals are usable.
