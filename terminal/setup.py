@@ -1160,7 +1160,7 @@ def flush_typed_ahead() -> None:
         pass
 
 
-def ask(question, choices, default, yes, shown=None):
+def ask(question, choices, default, yes, shown=None, free=None):
     """`shown`: what the prompt prints inside the brackets instead of the default's own value (F3: "Enter = no")."""
     if yes:
         return default
@@ -1179,6 +1179,8 @@ def ask(question, choices, default, yes, shown=None):
             return "url"                               # the external-repository answer, with or without a leading "-": ask() returns the bare marker
         if a.lstrip("- ").lower().startswith(("http://", "https://", "hf:")):
             return "url:" + a.lstrip("- ")             # a Hugging Face page URL (or hf:owner/repo) typed at any menu: the caller takes the URL itself
+        if free is not None and free(a.lstrip("- ")):  # a question with an answer of its own that is not in `choices` (a `.photon` at the model question): handed to the caller as typed
+            return a.lstrip("- ")
         say(f"  please answer one of: {', '.join(choices)}")
 
 
@@ -12142,6 +12144,12 @@ def photon_container_url(s: str | None) -> str | None:
     return t if t.lower().endswith(".photon") else None
 
 
+def free_answer_at(typed: str) -> str | None:
+    """What the model question takes beyond its listed answers: a `.photon` download address (ask()'s URL rule
+    already hands one on as "url:<address>", and a path is the answer itself).  `ask()`'s `free` hook."""
+    return photon_container_url(typed)
+
+
 def photon_member_url(url: str) -> str:
     """The address the members are downloaded from: the container's own.
 
@@ -14105,7 +14113,7 @@ def inkling_photon_install(a, family: str, gpu, hip, amd, cuda_tk, multi, port, 
     members into `<models>/inkling-2-mini/` with the SHA-256 the container declares, the engine, the tokenizer and
     the start script come from the ordinary steps, and the run config's `--native` is that `base.gguf` with
     `--photon <the container>` beside it (`strata-inkling` takes both).  The container is named by `--photon
-    FILE_OR_URL`, or by a `--model` that is itself one."""
+    FILE_OR_URL`, by a `--model` that is itself one, or by the answer at the model question."""
     src = photon_container_url(getattr(a, "photon", None)) or photon_container_url(a.model) or getattr(a, "_photon_source", None)
     if not src:
         fail(f"{a.model or a.photon} is not a PHOTON container",
@@ -15373,8 +15381,8 @@ def main() -> int:
                          "sycl = Intel Arc, EXPERIMENTAL: Linux, built from source (docs/INTEL_ARC.md)")
     ap.add_argument("--skip-build", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
-    if not a.family and qwen4_family.external_repo(a.model):
-        a.family = qwen4_family.FAMILY                 # a Hugging Face page URL (or hf:owner/repo) at --model: install it as Qwen4-35B-A3B (install_qwen4 reads it)
+    if not a.family and qwen4_family.external_repo(a.model) and not photon_container_url(a.model):
+        a.family = qwen4_family.FAMILY                 # a Hugging Face page URL (or hf:owner/repo) at --model: install it as Qwen4-35B-A3B (install_qwen4 reads it).  A `.photon` is not a repository page (its own family comes from its header, below)
     if a.output == "jsonl":
         jsonl_start()
     move_over_old_layout()                             # a clone's first run after its pull to the 0.2.16 layout (Q7)
@@ -15416,6 +15424,8 @@ def main() -> int:
     if a.prepare_pack:                               # an Intel Arc card: the model's pack, nothing else (no engine, no download of the model)
         return prepare_pack_only(a)
     if a.photon:                                       # a PHOTON container: read here; installed by the route below
+        if not (a.setup or a.yes or a.check or a.no_start):   # the plan is the answer, as it is for --photon on its own
+            return photon_plan_only(a, a.photon)
         if a.check:                                    # --check reads the header and stops, as it does for every family
             return photon_plan_only(a, a.photon)
         if not (a.family or a.model):                  # nothing to install it as: the plan is the whole answer
@@ -15827,13 +15837,6 @@ def main() -> int:
     fams = [f for f in fams if f not in feed_late]
     if a.family == qwen4_family.FAMILY and a.model and qwen4_family.external_repo(a.model):
         family = a.family                             # an external repository was named on the command line (or by an earlier menu): no question to ask
-    elif getattr(a, "_photon_source", None) and not a.family:   # a `.photon` at --model: its own family, from its header
-        arch = photon_container.read_header(a._photon_source).architecture
-        a.family = photon_container.family_of(arch)
-        if a.family not in INKLING_FAMILIES:
-            fail(f"the container is of {arch or 'an unknown architecture'}, which has no PHOTON container route yet",
-                 "today: --family " + ", ".join(sorted(INKLING_FAMILIES)))
-        family = a.family
     elif a.family:
         family = a.family
     else:
@@ -15860,11 +15863,19 @@ def main() -> int:
         allf = fams + rest
         url_slot = "url"                              # the external-repository slot: type a Hugging Face page URL (or hf:owner/repo) instead of a number
         say(f"  -) {cyan}{'Hugging Face URL':20s}{reset} any repository's own Qwen4-35B-A3B GGUF files - answer \"url\" (or type the page URL / hf:owner/repo)")
+        say("  -) a `.photon` download address or a path, typed here as well: a PHOTON container is the model - its "
+            "own base.gguf runs and the HierGen sidecar is read out of it")
         if tier_note(ram, low_ram_vram(gpu)) and rec_fam == "swift":
             say("  " + tier_note(ram, low_ram_vram(gpu)))
         answer = ask("Which model?", [*map(str, range(1, len(allf) + 1)), url_slot],
-                     str(allf.index(rec_fam) + 1), a.yes)
-        if answer == "url" or answer.startswith("url:"):
+                     str(allf.index(rec_fam) + 1), a.yes,
+                     free=free_answer_at)               # a `.photon` address typed here is this screen's own answer, not a mistake
+        typed_photon = ((answer[4:] if answer.startswith("url:") else answer)
+                        if photon_container_url(answer) else None)
+        if typed_photon:                              # a `.photon` typed at the model question: the container is the model
+            a._photon_source = typed_photon
+            a.model = None
+        elif answer == "url" or answer.startswith("url:"):
             a.family = qwen4_family.FAMILY            # main() already does this for a --model URL; the menu's answer needs the same
             typed = (answer[4:] if answer.startswith("url:") else
                      (answer if qwen4_family.external_repo(answer) else
@@ -15875,7 +15886,15 @@ def main() -> int:
             a.model = typed                           # install_qwen4 reads the repository from a.model (qwen4_ext_listing)
             say("  external repository: the files are downloaded from that repository, not from Strata's pinned table")
             return install_qwen4(a, a.family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
-        family = allf[int(answer) - 1]
+        else:
+            family = allf[int(answer) - 1]
+    if getattr(a, "_photon_source", None):            # a PHOTON container is the model: its family is its own, read from its header (never from the address)
+        arch = photon_container.read_header(a._photon_source).architecture
+        a.family = photon_container.family_of(arch)
+        if a.family not in INKLING_FAMILIES:
+            fail(f"the container is of {arch or 'an unknown architecture'}, which has no PHOTON container route yet",
+                 "today: --family " + ", ".join(sorted(INKLING_FAMILIES)))
+        family = a.family
     if family in OWN_PATH_FAMILIES:                    # Qwen3.6: its own engine path, its own steps 2-7
         return install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
     if family in HY4_FAMILIES:                         # Hy4-Flash: its own engine program (strata-hy4), its own files, its own steps 2-7

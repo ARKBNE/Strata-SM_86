@@ -1,15 +1,20 @@
 """The `.photon` v1 header reader: the layout of `engine/include/strata/photon/photon_file.hpp`, in Python.
 
 The tests build their own containers byte by byte (no fixture file, no network), so they fail when the Python reader
-and the C++ reader ever disagree on the magic, the length, the alignment or the JSON keys.
+and the C++ reader ever disagree on the magic, the length, the alignment or the JSON keys.  The last group drives
+`setup.py`'s routing - the model question, `--photon`, `--check` - with the network, the card and the engine
+mocked, so no test downloads anything.
 """
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import struct
 import sys
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -360,3 +365,361 @@ def test_the_build_entry_carries_the_container_owns_size():
     with S.inkling_photon_build(entry) as name:
         assert name == S.PHOTON_BUILD and S.inkling_fit.BUILDS[S.PHOTON_BUILD] is entry
     assert S.PHOTON_BUILD not in S.inkling_fit.BUILDS
+
+
+URL = "https://huggingface.co/Kiyo1130/Inkling2-mini-unlock-PHOTON/resolve/main/Inkling2-mini-unlock-PHOTON.photon"
+
+
+def _box(tmp_path):
+    """A `.photon` on the disk with the published header and the two members the tests use."""
+    entries = [{"name": "base.gguf", "offset": 0, "size": 4096},
+               {"name": "hierarchy.gguf", "offset": 4096, "size": 8192}]
+    box = tmp_path / "sample.photon"
+    box.write_bytes(written({**published_header(), "entries": entries}, b"B" * 4096 + b"H" * 8192))
+    return box
+
+
+def _run_main(tmp_path, monkeypatch, argv, *, answer, ask_seen=None, install_seen=None, download=None,
+              ask=True, extra=None):
+    """`setup.main()` over `argv` with the network, the card, the engine and the questions mocked.
+
+    Nothing reaches the network: `read_header` answers from the bytes of `_box` (the same container for the URL and
+    for a path), `download` writes them, and the signed feed is left out by name (a full run asks it for models).
+    The model question is answered with `answer` - a number, "url" or a `.photon` address, `None` to read the lines
+    from `builtins.input` - and every installer the routing can reach records that it was reached, so a test can say
+    which route a given input took without running any of them.  `ask=False` keeps the real `ask()`, which then reads
+    the answers itself."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+
+    raw = _written(published_header())
+    (tmp_path / "sample.photon").write_bytes(raw)
+    monkeypatch.setattr(pc, "read_header", _reader_for(_header_for(tmp_path)))
+    monkeypatch.setattr(S.photon_container, "read_header", _reader_for(_header_for(tmp_path)))
+    monkeypatch.setattr(S, "download", download or
+                        (lambda url, dst, what=None, expect=None, **kw:
+                         (Path(dst).parent.mkdir(parents=True, exist_ok=True), Path(dst).write_bytes(raw))[1]))
+    monkeypatch.setattr(S, "feed_models_setup", lambda feed=None, fetch=True: None)
+    _BOXED_HEADERS.setdefault(Path(tmp_path), published_header())   # a routed test that boxed its own container keeps it
+    def fake_engine(*rest, **kw):
+        eng = tmp_path / "engine"
+        eng.mkdir(exist_ok=True)
+        (eng / "BUILD.json").write_text('{"version": "0.0.0", "archs": ["86"]}', encoding="utf-8")
+        return eng
+
+    def stub_download_now(url, dst, what=None, expect=None, **kw):
+        """`download()` with the network mocked: the file appears with bytes (a `.photon` keeps its own, so the
+        container's members can be cut out of what `download` wrote)."""
+        dst = Path(dst)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(raw if dst.suffix == ".photon" else b"\x00" * 4096)
+        return dst
+
+    for name in ("install_qwen4", "install_own_path", "install_hy4_flash", "install_ling32_air"):
+        monkeypatch.setattr(S, name,
+                            lambda *a, _name=name, **kw: (install_seen.append((_name, a)), 0)[1]
+                            if install_seen is not None else 0)
+
+    def recorded(a, family, *rest, **kw):
+        install_seen.append(("install_inkling2", (a, family) + rest))
+        return 0
+
+    def recorded_photon(a, family, *rest, **kw):
+        """The real `inkling_photon_install`: the container is read, the run is named after it and `a.model` becomes
+        PHOTON_BUILD - and then the `install_inkling2` it hands over to, which is the one recorded above."""
+        src = (S.photon_container_url(getattr(a, "photon", None)) or S.photon_container_url(a.model)
+               or getattr(a, "_photon_source", None))
+        info = S.photon_read(src)
+        if info["family"] != family:
+            S.fail(f"the container is of {info['family']}, not {family}")
+        a.model = S.PHOTON_BUILD
+        box = Path(str(src).split("?")[0]).name
+        S._PHOTON.clear()
+        S._PHOTON.update(info)
+        S._PHOTON["tag"] = ("inkling-2-mini-photon-" + box[: -len(".photon")]).lower()
+        S._PHOTON["box"] = box
+        S._PHOTON["folder"] = S.inkling_folder(a)
+        install_seen.append(("inkling_photon_install", (a, family) + rest))
+        return S.install_inkling2(a, family, *rest, **kw)
+
+    def recorded_inner(a, family, *rest, **kw):
+        """The `install_inkling2` the PHOTON route calls: recorded, and the real function runs when the run asked for
+        it for real (`_run_main(..., extra={"install_inkling2": ...})` replaces this one)."""
+        install_seen.append(("install_inkling2", (a, family) + rest))
+        return 0
+
+    for name, fn in (("install_inkling2", recorded_inner), ("inkling_photon_install", recorded_photon)):
+        monkeypatch.setattr(S, name, fn)
+    for name in ("check_shards",):                   # the stubs write plain files: the shard check, the size reads,
+        monkeypatch.setattr(S, name, lambda *rest, **kw: None)     # the pack's own tool and the engine build are a
+    monkeypatch.setattr(S, "verify_sha256", lambda s, *rest, own=False: None)   # test of a route, not of a download,
+    monkeypatch.setattr(S, "model_files_gb", lambda model: 0.0)   # and no test here compiles anything
+    monkeypatch.setattr(S, "install_build_tools", lambda *rest, **kw: None)
+    monkeypatch.setattr(S, "build_engine", fake_engine)
+    monkeypatch.setattr(S, "build_engine_hip", fake_engine)
+    monkeypatch.setattr(S, "get_prebuilt", lambda *rest, **kw: None)
+    monkeypatch.setattr(S, "get_prebuilt_hip", lambda *rest, **kw: None)
+    monkeypatch.setattr(S, "run", lambda cmd, **kw: None)
+    monkeypatch.setattr(S, "prepared_again", lambda *rest, **kw: True)
+    monkeypatch.setattr(S, "prepared_files", mock.Mock(stamp=lambda *rest, **kw: None))
+    monkeypatch.setattr(S, "download", stub_download_now)
+    monkeypatch.setattr(S, "mark_whole_unless_pinned", lambda *rest, **kw: None)   # the stub's files are not GGUF
+    import gguf_reader as _gr
+
+    class _NoGguf:
+        """A model file the stub wrote: parses as nothing, so nothing is read out of it."""
+
+        def __init__(self, path):
+            self.tensors = []
+            self.metadata = {}
+            self.data_start = 0
+
+    monkeypatch.setattr(_gr, "GGUFFile", _NoGguf)
+
+    state = {"n": 0}
+
+    def fake_ask(question, choices, default, yes, shown=None, free=None):
+        """The real `ask()`'s rules, so a test says which answer the screen itself would accept: a listed choice,
+        the "url" marker, an "url:" address (a Hugging Face page, and with it any `.photon` download address) and
+        whatever `free(text)` says is this question's own answer.  `answer` may be one answer or a list of them,
+        one question after another."""
+        state["n"] += 1
+        if ask_seen is not None:
+            ask_seen.append(question)
+        typed = (answer if not isinstance(answer, (list, tuple))
+                 else answer[min(state["n"], len(answer)) - 1])
+        if typed is None:                            # nothing to answer with (the real ask() reads it instead)
+            return default
+        typed = str(typed).strip()
+        if any(c.lower() == typed.lower() for c in choices):
+            return next(c for c in choices if c.lower() == typed.lower())
+        if typed.lower() in ("url", "u", "h", "http", "https"):
+            return "url"
+        if typed.lower().startswith(("http://", "https://", "hf:")):
+            return "url:" + typed
+        if free is not None and free(typed):
+            return typed
+        return default
+
+    if ask:
+        monkeypatch.setattr(S, "ask", fake_ask)
+    card = {"index": 0, "name": "a card", "vram_gb": 24.0, "arch": "86", "driver": "581.42", "count": 1}
+    monkeypatch.setattr(S, "gpus", lambda: [dict(card)])
+    monkeypatch.setattr(S, "amd_gpus", lambda: [])
+    monkeypatch.setattr(S, "gpu_info", lambda i: dict(card))
+    monkeypatch.setattr(S, "ram_gb", lambda: 64.0)
+    monkeypatch.setattr(S, "cpu_info", lambda: (8, True, False))
+    monkeypatch.setattr(S, "installed_configs", lambda: [])
+    monkeypatch.setattr(S, "data_folder_for", lambda aa: (tmp_path, []))
+    monkeypatch.setattr(S, "data_folder_in_place", lambda: (tmp_path, []))
+    monkeypatch.setattr(S, "load_settings", lambda: {})
+    monkeypatch.setattr(S, "free_gb", lambda p: 400.0)
+    monkeypatch.setattr(S, "home", lambda: tmp_path)
+    monkeypatch.setattr(S, "inkling_offered", lambda a=None: True)
+    monkeypatch.setattr(S, "inkling_folder", lambda a: tmp_path / "models" / "inkling-2-mini")
+    monkeypatch.setattr(S, "engine_update_note", lambda: None)
+    for name, fn in (extra or {}).items():            # a test's own stub, last so it wins
+        monkeypatch.setattr(S, name, fn)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), mock.patch.object(sys, "argv", list(argv)):
+        code = S.main()
+    return code, out.getvalue()
+
+
+#: the header of the container a routing test wrote with `_boxed`, so `read_header` answers with it (a test that
+#: wrote none reads the published header, as before).
+_BOXED_HEADERS: dict = {}
+
+
+def _header_for(tmp_path) -> dict:
+    """The header the mocked reader answers with: the last one `_boxed` wrote in `tmp_path`, the published one when
+    the test wrote no container of its own."""
+    return _BOXED_HEADERS.get(Path(tmp_path), published_header())
+
+
+def _reader_for(header: dict):
+    """A `read_header` that answers with `header` for any address: the routing tests read the container their own
+    test wrote, and only its header decides the route.  An address the disk does not have is answered with a parsed
+    header of that one, so `photon_read` - which reads the members as well - gets the same container."""
+    def read(url, **kw):
+        raw = Path(str(url)).read_bytes() if Path(str(url)).is_file() else b""
+        return pc.parse_header(raw if raw else _written(header), path=str(url))
+    return read
+
+
+class _Fixed:
+    """A header whose only job is the architecture and the family it names."""
+
+    def __init__(self, info: dict):
+        self._info = info
+
+    @property
+    def architecture(self) -> str:
+        return str((self._info.get("runtime", {}).get("source", {}) or {}).get("architecture") or "")
+
+    @property
+    def family(self) -> str | None:
+        return pc.family_of(self.architecture)
+
+
+def _written(header: dict) -> bytes:
+    """The bytes of a `.photon` with this header and the two members the tests use."""
+    return written({**header, "entries": [{"name": "base.gguf", "offset": 0, "size": 4096},
+                                         {"name": "hierarchy.gguf", "offset": 4096, "size": 8192}]},
+                   b"B" * 4096 + b"H" * 8192)
+
+
+def _boxed(tmp_path, monkeypatch, name, *, header, data=True):
+    """A container of the given header on the disk, and `setup.py` reading it wherever an address is read.
+
+    `data=False` leaves other bytes under a second name, so the header reader answers for the `.photon` while
+    `download` writes something else: a model folder is checked shard by shard and a `.photon` is not a GGUF."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+
+    raw = _written(header)
+    box = tmp_path / name
+    box.write_bytes(raw)
+    _BOXED_HEADERS[Path(tmp_path)] = header
+    monkeypatch.setattr(pc, "read_header", lambda url, **kw: pc.parse_header(raw))
+    monkeypatch.setattr(S.photon_container, "read_header", lambda url, **kw: pc.parse_header(raw))
+    if not data:
+        other = tmp_path / (name + ".data")
+        other.write_bytes(b"\x00" * 4096)
+        monkeypatch.setattr(S, "download",
+                            lambda url, dst, what=None, expect=None, **kw:
+                            (Path(dst).parent.mkdir(parents=True, exist_ok=True),
+                             Path(dst).write_bytes(other.read_bytes()))[1])
+    return box
+
+
+def test_a_photon_address_typed_at_the_model_question_installs_the_container(tmp_path, monkeypatch):
+    """The owner's item 1, the model screen: a container address typed at "Which model?" is read, its family comes
+    from its own header, and the run goes to the PHOTON installer - and from there to the ordinary Inkling-2-Mini
+    installer with the container as the model (`a.model == PHOTON_BUILD`).  The members themselves are cut by
+    `photon_fetch` and the run config that comes out of the last step is what
+    `test_a_photon_run_config_names_the_container_and_its_base` checks: `--native` the container's own base.gguf,
+    `--photon` the container beside it."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+    install_seen: list = []
+    asked: list = []
+    handed: list = []
+
+    def stub_install(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
+        """The `install_inkling2` of a PHOTON route (`inkling_photon_install` hands it over with the container as the
+        model, and those ten arguments)."""
+        handed.append((a.model, family))
+        install_seen.append(("install_inkling2", (a, family)))
+        return 0
+
+    _boxed(tmp_path, monkeypatch, Path(URL.split("?")[0]).name, header=published_header(), data=False)
+    code, out = _run_main(tmp_path, monkeypatch, ["setup.py"], answer=URL, ask_seen=asked,
+                          install_seen=install_seen, extra={"install_inkling2": stub_install})
+    assert code == 0, out
+    assert [name for name, _ in install_seen] == ["inkling_photon_install", "install_inkling2"], install_seen
+    assert handed == [(S.PHOTON_BUILD, "inkling-2-mini")], handed   # the container is the model, its own family
+    assert S._PHOTON["box"].endswith(".photon"), S._PHOTON   # and the run is named after the container itself
+    assert "PHOTON container: inkling2_loop -> inkling-2-mini" in out, out[-3000:]   # read from the container
+    assert "Which model?" in asked, asked
+    assert ".photon" in out, "the model screen says the `.photon` answer is read"
+
+
+def test_the_model_question_still_routes_a_number_and_a_repository_url(tmp_path, monkeypatch):
+    """The same screen, the answers it had before, read by the real `ask()` from typed lines: a number is the family
+    the list names, a repository URL the Qwen4-35B-A3B one, and neither is the PHOTON route - which is what the new
+    `.photon` line on the menu must not change.  The number is looked up in the screen's own list rather than
+    hard-coded, because that is what the person reads."""
+    from setup import (FAMILIES, HY4_FAMILIES, INKLING_FAMILIES, LING32_FAMILIES, OWN_PATH_FAMILIES,
+                       QWEN4_FAMILIES, menu_families)
+
+    fams = [f for f in menu_families(False) if not FAMILIES[f].get("feed")]   # the list has no feed model here (none on this PC)
+    rest = [*(f for f in OWN_PATH_FAMILIES if not OWN_PATH_FAMILIES[f].get("feed")),
+            *(f for f in OWN_PATH_FAMILIES if OWN_PATH_FAMILIES[f].get("feed")),
+            *(f for f in HY4_FAMILIES), *(f for f in INKLING_FAMILIES),
+            *(f for f in LING32_FAMILIES), *(f for f in QWEN4_FAMILIES)]
+    inkling_number = str(len(fams) + rest.index(next(iter(INKLING_FAMILIES))) + 1)
+
+    for typed_lines, name in (((inkling_number,), "install_inkling2"),
+                              ("url:https://hf.co/o/r", "install_qwen4"),
+                              (("url", "https://hf.co/o/r"), "install_qwen4")):
+        lines = iter(tuple(typed_lines))
+
+        def typed(prompt="", _lines=lines):
+            try:
+                return next(_lines)
+            except StopIteration:
+                return ""
+
+        install_seen: list = []
+        with mock.patch("builtins.input", typed):
+            try:
+                _run_main(tmp_path, monkeypatch, ["setup.py"], answer=None, install_seen=install_seen, ask=False)
+            except SystemExit:
+                pass
+        assert install_seen, (typed_lines, "no installer was reached")
+        reached = install_seen[0][0]
+        assert reached == name, (typed_lines, reached)
+        assert reached != "inkling_photon_install", (typed_lines, reached)
+        _BOXED_HEADERS.pop(Path(tmp_path), None)      # the next answer must not read this one's header
+
+
+def test_a_photon_at_the_model_question_of_a_run_that_is_not_asked_still_goes_to_the_container(tmp_path, monkeypatch):
+    """`--model <a .photon>` without `--family`: the family is the container's own and the run reaches the PHOTON
+    route - the same one the command line takes (the family is read from the header, never from the address)."""
+    install_seen: list = []
+    code, out = _run_main(tmp_path, monkeypatch, ["setup.py", "--model", URL], answer="1", install_seen=install_seen)
+    assert code == 0, out
+    assert [name for name, _ in install_seen] == ["inkling_photon_install", "install_inkling2"], install_seen
+
+
+def test_a_photon_check_reads_the_header_and_stops(tmp_path, monkeypatch):
+    """`--photon FILE --check` and `--photon FILE` on its own are the plan: the members are named, nothing is
+    installed, nothing is downloaded."""
+    install_seen: list = []
+    box = _box(tmp_path)
+    code, out = _run_main(tmp_path, monkeypatch, ["setup.py", "--photon", str(box), "--check"],
+                          answer="1", install_seen=install_seen)
+    assert code == 0, out
+    assert install_seen == [], "a plan installs nothing"
+    assert "nothing was downloaded" in out and "hierarchy.gguf" in out, out
+
+
+def _other_family_header() -> dict:
+    published = published_header()
+    return {**published, "runtime": {**published["runtime"],
+                                     "source": {**published["runtime"]["source"], "architecture": "qwen4exp"}}}
+
+
+def test_a_container_of_another_family_is_named_at_the_model_question(tmp_path, monkeypatch):
+    """A `.photon` whose `runtime.source.architecture` is not Inkling-2-Mini: one plain sentence that names the
+    architecture, and no installer reached."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+
+    box = _boxed(tmp_path, monkeypatch, "q4.photon", header=_other_family_header())
+    install_seen: list = []
+    with pytest.raises(SystemExit) as raised:
+        _run_main(tmp_path, monkeypatch, ["setup.py"], answer=str(box), install_seen=install_seen)
+    assert raised.value.code == 1
+    assert install_seen == [], install_seen
+
+
+def test_a_container_of_another_family_at_model_is_named_too(tmp_path, monkeypatch):
+    """The same container at `--model` (no `--family`): the family still comes from the header, so the run stops with
+    the same sentence instead of installing it as another family's model."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+
+    box = _boxed(tmp_path, monkeypatch, "q4b.photon", header=_other_family_header())
+    install_seen: list = []
+    with pytest.raises(SystemExit) as raised:
+        code, out = _run_main(tmp_path, monkeypatch, ["setup.py", "--model", str(box)], answer="1", install_seen=install_seen)
+        assert code == 0, out                      # it does not stop before the question: the run reaches the routing
+    assert raised.value.code == 1
+    assert install_seen == [], install_seen

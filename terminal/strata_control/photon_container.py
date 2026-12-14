@@ -20,6 +20,8 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import acquisition, netpolicy
+
 #: The container's first eight bytes (`photon_file.hpp` kMagic).
 MAGIC = b"PHOTON1\n"
 #: Every member starts on this boundary; the header is padded to it (`photon_file.hpp` kAlignment).
@@ -42,6 +44,12 @@ ARCH_TO_FAMILY = {
     "inkling2_loop_text": "inkling-2-mini",
     "qwen4exp": "qwen4-35b-a3b",
 }
+
+
+def open_url(req, *, timeout=None):
+    """The module's one network call, so `setup.py`'s `_urlopen` and the tests replace it in one place: netpolicy's
+    opener, the bounded name lookup and the stalled-read rule of every other request on this path."""
+    return netpolicy.urlopen(req, timeout=timeout)
 
 
 def family_of(arch) -> str | None:
@@ -213,7 +221,11 @@ def read_header(url: str, *, timeout: float = 30.0) -> PhotonHeader:
     if not p.startswith(("http://", "https://")):
         return read_header_file(Path(p))
     req = urllib.request.Request(p, headers={"User-Agent": "strata-setup", "Range": f"bytes=0-{HEADER_LIMIT - 1}"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:                     # noqa: S310 - the caller chose the URL
+    # acquisition.require(): a start or a serve never reads a container, and STRATA_NO_ACQUIRE=1 refuses one here as
+    # everywhere else.  The request itself goes through netpolicy's opener (a bounded name lookup, the stalled-read
+    # rule) by way of the module's own request helper, which is what the network rule's check looks at.
+    acquisition.require("a PHOTON container's header")
+    with open_url(req, timeout=timeout) as r:
         raw = r.read(HEADER_LIMIT + 8 + len(MAGIC))
     try:
         return parse_header(raw, path=p)

@@ -48,6 +48,9 @@ NETWORK_ALLOWED = {
     ("strata_control/tune_session.py", "urlopen"): "the loopback engine (127.0.0.1) the auto-tuner a user started measures",
     ("strata_control/loopback.py", "urlopen"): "the one opener for this computer's own servers (no proxy); any other address is passed on unchanged",
     ("strata_control/components.py", "urlopen"): "the component fetcher: only `strata install`/UPDATE call it",
+    ("strata_control/photon_container.py", "urlopen"): "a `.photon` container's header - two ranged GETs of the "
+                                                        "container's first bytes, behind `acquisition.require` and "
+                                                        "through netpolicy's opener; only an explicit setup reads one",
 }
 #: Modules that import the installer on purpose, with the explicit command that reaches them.
 INSTALLER_IMPORT_ALLOWED = {
