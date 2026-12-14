@@ -311,6 +311,15 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     endforeach()
   endif()
 
+  # ---- strata_photon -------------------------------------------------------------
+  # The PHOTON v1 container reader and the HierGen sidecar checks (docs/photon-investigation.md §2.2-§2.5): CPU
+  # only, no GPU, no model.  One target for both programs that can run a PHOTON model - the `q4lite` standalone
+  # host (engine/src/q4lite/CMakeLists.txt links the same sources) and this engine's `strata` (src/program/
+  # generate.cpp) - so the two cannot drift apart on the tensor names, the shapes or the accepted architectures.
+  add_library(strata_photon STATIC src/photon/photon_file.cpp src/photon/photon_sidecar.cpp)
+  target_include_directories(strata_photon PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(strata_photon PUBLIC strata_warnings)
+
   # ---- strata_engine (P2.S5) -----------------------------------------------------
   # The COMPOSED layer lives here and not in `strata_core`, because it calls kernels and `strata_kernels`
   # already links `strata_core` - putting `gdn_layer` in core would make the two mutually dependent.  A third

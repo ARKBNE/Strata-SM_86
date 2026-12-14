@@ -1,7 +1,7 @@
 # PHOTON (HierGen) in Strata-SM_86 - investigation and plan
 
 Status: **Phase A is committed** (`46a995246`, the container reader, the sidecar checks and the `--photon
-off|on|<file>` switch, `engine/src/photon/` + `engine/tests/q4lite/photon_sidecar_test.cpp`). **Step B0 is done**
+off|on|<file>` switch, `engine/src/photon/` + `engine/tests/photon/photon_sidecar_test.cpp`). **Step B0 is done**
 (§3.3: the reference and the expected-data generator on a fixed-seed NON-ZERO sidecar). **The sidecar probe is
 settled** (§2.5: `gguf-py` reads both published sidecars completely, the fixed header layout is written down and
 verified by three consistency checks, and `check_sidecar` accepts both architecture names). §2.4 says which
@@ -360,7 +360,7 @@ Design policy:
   / Target: `engine/src/photon/photon_file.cpp`, `engine/src/photon/photon_sidecar.cpp`,
   `engine/include/strata/photon/photon_file.hpp`, `engine/include/strata/photon/photon_sidecar.hpp`,
   `engine/src/q4lite/q4_main.cpp`, `engine/src/q4lite/CMakeLists.txt`,
-  `engine/tests/q4lite/photon_sidecar_test.cpp`
+  `engine/tests/photon/photon_sidecar_test.cpp`
 - [ ] **Step B - hierarchical prefill. NOT STARTED (owner, 2026-12-14).** Chunk the prompt (`chunk = 64`,
   `tail = 16`), coarse latent per chunk (`chunk_down/chunk_up`, the chunk weights), context encoder
   (`converter_down/up/gate/bias`, `prefix = 4`), `embedding_rms` and salience pooling. Verify: a small
@@ -434,7 +434,7 @@ What is checked, and what is measured on this PC (2026-12-14).
   failure instead of passing quietly - the reason the owner asked for non-zero weights in Step B0 as well. Run with
   `photon_sidecar_test.exe [a .photon path]`: the optional argument adds the real-file report (members, hierarchy,
   calibration) and runs `check_sidecar` on the member it finds. See
-  `engine/tests/q4lite/photon_sidecar_test.cpp`.
+  `engine/tests/photon/photon_sidecar_test.cpp`.
 - **Verified at run time on this card** (both invocations of `strata-q4-lite 0.1.75.2`, `engine/build-photon/`,
   CUDA 13.3 + MSVC, sm_86):
 

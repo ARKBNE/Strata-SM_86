@@ -57,8 +57,12 @@ endif()
 set_source_files_properties(${engine_root}/src/artifact/gguf_reader.cpp PROPERTIES COMPILE_DEFINITIONS STRATA_GGUF_MAIN_DISABLED)
 
 # --- the CPU core: container reader, S_K codecs, manifest, PLE hash and table reader ---
+# The PHOTON sources are NOT listed here: they belong to the shared `strata_photon` target (cmake/strata_gpu_engine.cmake),
+# the same one the engine's `strata` program links, so both programs read a sidecar the same way.
+add_library(q4lite_photon STATIC ${engine_root}/src/photon/photon_file.cpp ${engine_root}/src/photon/photon_sidecar.cpp)
+target_include_directories(q4lite_photon PUBLIC ${engine_root}/include)
+
 add_library(q4lite_core STATIC
-  ${engine_root}/src/photon/photon_file.cpp ${engine_root}/src/photon/photon_sidecar.cpp
   ${engine_root}/src/artifact/strata_reader.cpp
   ${engine_root}/src/artifact/gguf_reader.cpp
   ${engine_root}/src/artifact/dequant.cpp
@@ -74,7 +78,7 @@ add_library(q4lite_core STATIC
   q4_tier.cpp q4_draft.cpp
   ${engine_root}/src/spec/suffix_drafter.cpp)
 target_include_directories(q4lite_core PUBLIC ${engine_root}/include ${_zstd_inc})
-target_link_libraries(q4lite_core PUBLIC ${_zstd_link} Threads::Threads)
+target_link_libraries(q4lite_core PUBLIC ${_zstd_link} Threads::Threads q4lite_photon)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT MSVC)
   set_source_files_properties(${engine_root}/src/quant/sk_codecs.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
 endif()
@@ -161,11 +165,8 @@ if(NOT Q4LITE_HIP)
   set_target_properties(strata-q4-lite PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
 endif()
 
-# the PHOTON sidecar reader (CPU only, no GPU, no weights): the container, the member offsets and the sidecar's
-# tensor checks against a file.  Built on demand with --target photon_sidecar_test.
-add_executable(photon_sidecar_test ${engine_root}/tests/q4lite/photon_sidecar_test.cpp)
-target_link_libraries(photon_sidecar_test PRIVATE q4lite_core)
-add_test(NAME photon_sidecar_test COMMAND photon_sidecar_test)
+# The PHOTON sidecar reader (CPU only, no GPU, no weights) has its own target and its own test - the test now lives
+# with the shared sources in engine/tests/photon/ and is registered by engine/CMakeLists.txt (photon_sidecar_test).
 
 # the prompt side of pictures (placeholder expansion, M-RoPE layout): no GPU, no weights
 enable_testing()

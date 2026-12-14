@@ -64,7 +64,7 @@ repository writes is [`engine/src/photon/photon_file.cpp`](../engine/src/photon/
 [`photon_sidecar.cpp`](../engine/src/photon/photon_sidecar.cpp) (160),
 [`photon_file.hpp`](../engine/include/strata/photon/photon_file.hpp) (153),
 [`photon_sidecar.hpp`](../engine/include/strata/photon/photon_sidecar.hpp) (55),
-[`engine/tests/q4lite/photon_sidecar_test.cpp`](../engine/tests/q4lite/photon_sidecar_test.cpp) (234) and
+[`engine/tests/photon/photon_sidecar_test.cpp`](../engine/tests/photon/photon_sidecar_test.cpp) (306) and
 [`engine/tests/photon/photon_hiergen_ref.py`](../engine/tests/photon/photon_hiergen_ref.py) (426). The language
 differs throughout (C++17 and Python against a C++ header and a Python converter), the comments are this
 repository's, and no file carries a licence block from the reference. **Not fully verified**: the comparison was a

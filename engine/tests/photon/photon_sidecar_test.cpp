@@ -1,4 +1,8 @@
-// tests/q4lite/photon_sidecar_test.cpp - CPU only: the PHOTON v1 container reader and the HierGen sidecar checks.
+// tests/photon/photon_sidecar_test.cpp - CPU only: the PHOTON v1 container reader and the HierGen sidecar checks.
+//
+// It lives beside the sources it tests (src/photon/, the `strata_photon` target) and not beside one program:
+// engine/CMakeLists.txt registers it for every configure with tests on, so the check runs whether the reader was
+// reached from the `strata` program or from the `strata-q4-lite` host.
 //
 //   photon_sidecar_test [<a .photon>]
 //

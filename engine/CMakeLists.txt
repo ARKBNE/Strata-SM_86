@@ -1095,6 +1095,23 @@ if((STRATA_BUILD_INKLING AND STRATA_BUILD_INKLING2) AND EXISTS "${CMAKE_CURRENT_
   add_subdirectory(src/inkling2)
 endif()
 
+# ---- the PHOTON sidecar's tests in this configure (CPU only, no GPU) ----
+# strata_photon itself is declared by cmake/strata_gpu_engine.cmake, which runs only inside the CUDA / HIP macro; the
+# test links it directly so `cmake -S engine -B build-photon-tests` on a machine without a GPU still builds it.
+if(STRATA_BUILD_TESTS AND NOT TARGET strata_photon)
+  add_library(strata_photon STATIC src/photon/photon_file.cpp src/photon/photon_sidecar.cpp)
+  target_include_directories(strata_photon PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  if(TARGET strata_warnings)
+    target_link_libraries(strata_photon PUBLIC strata_warnings)
+  endif()
+endif()
+if(STRATA_BUILD_TESTS AND TARGET strata_photon AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/photon/photon_sidecar_test.cpp")
+  enable_testing()
+  add_executable(photon_sidecar_test tests/photon/photon_sidecar_test.cpp)
+  target_link_libraries(photon_sidecar_test PRIVATE strata_photon)
+  add_test(NAME photon_sidecar_test COMMAND photon_sidecar_test)
+endif()
+
 # What this configure registered, so a missing capability is a stated skip (tools/check prints this line too).
 if(STRATA_BUILD_TESTS)
   set(_strata_test_kinds "cpu")

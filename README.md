@@ -46,8 +46,8 @@ It is **incomplete**: the reader is in, the hierarchy is not.
 **Done** (commits `46a995246`, `a85fdb809`):
 
 - the `.photon` v1 container reader and the HierGen sidecar checks
-  ([`engine/src/photon/`](engine/src/photon), 14 CPU checks in
-  [`photon_sidecar_test`](engine/tests/q4lite/photon_sidecar_test.cpp)), and a `--photon off|on|<file>` switch
+  ([`engine/src/photon/`](engine/src/photon), the shared `strata_photon` target, 19 CPU checks in
+  [`photon_sidecar_test`](engine/tests/photon/photon_sidecar_test.cpp)), and a `--photon off|on|<file>` switch
   that defaults to `off` **(in `strata-q4-lite` only** — the `.strata` host; see *Not done* below**)**;
 - a Python reference implementation of the hierarchy and an expected-data generator over a **fixed-seed non-zero
   random sidecar** ([`engine/tests/photon/photon_hiergen_ref.py`](engine/tests/photon/photon_hiergen_ref.py),
