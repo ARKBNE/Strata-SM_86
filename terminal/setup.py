@@ -12127,10 +12127,10 @@ def qwen4_ext_base(model: str | None) -> str:
 
 
 # ---- PHOTON containers (a `.photon` URL, or `hf:owner/repo` whose resolve URL ends in one) ----
-#: The per-run record of a container this setup read: {"url", "header", "family", "folder", "members": {role: Path}}.
-#: Written by photon_read(), read by photon_fetch() and by the run config's `--native` (docs §3.5.4: the members are
-#: extracted, `base.gguf` is handed to the engine, and no PHOTON argument goes into the config until `strata-inkling`
-#: takes `--photon`).
+#: The per-run record of a container this setup read: {"url", "header", "family", "members": {role: Path}} and, once
+#: it is being installed, "folder" and "paths" (photon_fetch) plus "tag"/"box" (the run's own name, inkling_photon_install).
+#: Written by photon_read(), read by photon_fetch() and by `install_inkling2`, which passes the container to the
+#: engine as `--photon` and its base member as `--native` (docs §3.5.4, decision (i)).
 _PHOTON: dict = {}
 
 
@@ -12270,12 +12270,17 @@ def photon_plan_only(a, source: str) -> int:
     return 0
 
 
-def photon_run_config_note(folder: Path) -> list:
-    """What a PHOTON install writes into a run config today: the members' paths, no engine argument.
+def photon_engine_args(container: str | os.PathLike | None) -> list:
+    """The PHOTON argument `install_inkling2` puts in a run config: `--photon <the container>`, or `--photon off`.
 
-    `strata-inkling` refuses an unknown option (`ink_main.cpp`), so a `--photon` flag can only be written once the
-    engine takes it (docs §3.5.4); until then the members are on the disk and the config names the model file."""
-    return [f"  PHOTON members in {folder}: " + ", ".join(sorted(p.name for p in Path(folder).glob("*.gguf")))]
+    The container is what the engine opens and the sidecar it reads (`strata-inkling --photon FILE`,
+    `ink_main.cpp`); `--native` already names the very `base.gguf` inside it, so the sidecar's own path is a
+    property of that file and needs no argument of its own.  No container (the person's own files in a
+    `--gguf-dir`, or a download address the engine could not open): `--photon off`, the untouched path, written
+    out so that a later re-setup does not silently re-enable it."""
+    if not container or str(container).startswith(("http://", "https://")):
+        return ["--photon", "off"]
+    return ["--photon", str(container)]
 
 
 _SOURCE_PICK: dict = {}                            # the Download source pick of this run, measured once by qwen4_pick_source (a per-run cache, like _EXT_LISTING)
@@ -14055,6 +14060,76 @@ def inkling_verify(dst: Path, name: str, own: bool) -> None:
         mark(dst)
 
 
+#: The model name a PHOTON install gets inside `install_inkling2`: the container is the model, so it never takes a
+#: build name of the pinned table (docs/photon-investigation.md §3.5.4, decision (i)).  `inkling_fit.BUILDS` has no
+#: entry for it - `install_inkling2` adds one, from the container's own member table, inside the run - and the run
+#: config and the start script are named after the container's file (`strata-<container stem>`).
+PHOTON_BUILD = "PHOTON"
+
+
+def _photon_build_entry(base: Path) -> dict:
+    """An `inkling_fit.BUILDS` entry for a PHOTON container's base member, so the ordinary Inkling planner and
+    context rule can run on the file the container holds: the figures are the member's own size (GB, 10^9 bytes) and
+    the published Inkling-2-Mini numbers of `UD-Q4_K_XL` for everything else.  The planner is a placement estimate
+    here, not a measurement: no PHOTON engine run has measured this file yet (docs §3.5.4, the unconfirmed list)."""
+    ref = inkling_fit.BUILDS["UD-Q4_K_XL"]
+    file_gb = round(base.size / 1e9, 2)
+    return {"file": base.name, "footprint_gb": round(float(ref["footprint_gb"]) + file_gb - float(ref["file_gb"]), 2),
+            "dense_gb": ref["dense_gb"], "bodies_gb": round(float(ref["bodies_gb"]) + file_gb - float(ref["file_gb"]), 2),
+            "file_gb": file_gb, "format": "gguf"}
+
+
+def inkling_photon_build(entry: dict):
+    """`with inkling_photon_build(entry) as build:` the planner's build name for a PHOTON container: its own entry
+    in `inkling_fit.BUILDS` for the duration and out of it afterwards, so the published lists are never changed
+    (`custom_models.temporary_build` does the same for a custom build)."""
+    import contextlib
+
+    @contextlib.contextmanager
+    def _holder():
+        inkling_fit.BUILDS[PHOTON_BUILD] = entry
+        try:
+            yield PHOTON_BUILD
+        finally:
+            inkling_fit.BUILDS.pop(PHOTON_BUILD, None)
+
+    return _holder()
+
+
+def inkling_photon_install(a, family: str, gpu, hip, amd, cuda_tk, multi, port, ram, adopted) -> int:
+    """A PHOTON container, the route from `main()` into the Inkling-2-Mini steps 2-7 (decision (i), docs §3.5.4).
+
+    Reads the container's header (`photon_read`: two ranged GETs, nothing downloaded), checks that it is of the
+    family being installed and then hands the ordinary installer over with `a.model = PHOTON_BUILD`: the size
+    question and the pinned file table are skipped (the container says what the model is), `photon_fetch` cuts both
+    members into `<models>/inkling-2-mini/` with the SHA-256 the container declares, the engine, the tokenizer and
+    the start script come from the ordinary steps, and the run config's `--native` is that `base.gguf` with
+    `--photon <the container>` beside it (`strata-inkling` takes both).  The container is named by `--photon
+    FILE_OR_URL`, or by a `--model` that is itself one."""
+    src = photon_container_url(getattr(a, "photon", None)) or photon_container_url(a.model) or getattr(a, "_photon_source", None)
+    if not src:
+        fail(f"{a.model or a.photon} is not a PHOTON container",
+             "a .photon file (a download address or a path) is expected, or --photon FILE_OR_URL")
+    info = photon_read(src)
+    if info["family"] != family:
+        fail(f"the container is of {info['family']}, not {family}",
+             "the family is read from the container's own runtime.source.architecture, never from its address")
+    if a.check:
+        return 0                                       # --check reads the header and stops, as it does for every family
+    if a.no_start and not a.setup:
+        say("  an install of it is: START-HERE.bat --setup --family " + family + " --photon " + str(src))
+        return 0                                       # --no-start on its own says what would happen and installs nothing
+    box = Path(str(src).split("?")[0]).name
+    a.model = PHOTON_BUILD
+    _PHOTON.clear()
+    _PHOTON.update(info)
+    _PHOTON["tag"] = (inkling_family.TAG + "photon-" + box[: -len(".photon")]).lower()
+    _PHOTON["box"] = box
+    _PHOTON["folder"] = inkling_folder(a)              # where the members go (and what the run config names)
+    say(f"  PHOTON install: {box} -> {_PHOTON['tag']}.json (its own run config; the pinned builds keep theirs)")
+    return install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
+
+
 def inkling_fetch(a, name: str, folder: Path, own: bool) -> Path:
     dst = folder / name
     if inkling_have(a, dst):
@@ -14206,14 +14281,26 @@ def inkling_tokenizer_dir(a, model: Path, folder: Path, out: Path, engine: Path 
 
 
 def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
-    """Steps 2-7 for Thinking Machines Inkling-2-Mini (.strata v1.1 or local .gguf, strata-inkling shape engine)."""
+    """Steps 2-7 for Thinking Machines Inkling-2-Mini (.strata v1.1 or local .gguf, strata-inkling shape engine).
+
+    `a.model == PHOTON_BUILD` is the one other route into this function (inkling_photon_install, docs §3.5.4
+    decision (i)): the model is a `.photon` container, so the size question, the pinned file table and the per-build
+    download are skipped and the container's own members are cut out instead (`photon_fetch`)."""
     fam = INKLING_FAMILIES[family]
     say()
     say(f"  {fam['title']} - {fam['by']}: {fam['about']}")
     ok(f"model: {fam['title']}")
     say(f"  Its license: {fam['license']}")
     names = list(fam["models"])
-    if a.model and a.model not in names and a.model not in fam.get("legacy_models", {}):
+    photon = a.model == PHOTON_BUILD                   # a `.photon` container: the members are the model, not a pinned build
+    photon_box = _PHOTON.get("box") if photon else None
+    _photon_entry = None
+    if photon:
+        base = _PHOTON["members"].get(_PHOTON["header"].base.name)
+        if base is None:
+            fail(f"the container has no {_PHOTON['header'].base.name}", "read it again (--photon FILE_OR_URL)")
+        _photon_entry = _photon_build_entry(base)      # the planner and the context rule need a build entry of their own
+    elif a.model and a.model not in names and a.model not in fam.get("legacy_models", {}):
         fail(f"{fam['title']} has no {a.model} model file", "choose one of: " + ", ".join(names))
     vram_gib, ram_gib, unified, igpu, arch = inkling_pc(gpu, ram)
     multi_cards = _multi_gpu_cards(multi, gpu, hip, amd) if not unified else []
@@ -14243,12 +14330,15 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     order = [b for b, _ in lines]
     for i, (b, text) in enumerate(lines, 1):
         say(f"  {i}) {text}")
-    model = a.model or order[int(ask("Which size?", [str(i) for i in range(1, len(order) + 1)], str(order.index(rec["build"]) + 1), a.yes)) - 1]
-    ok(f"size: {model}")
-    tag = run_tag(a, family, fam, model)
+    if photon:
+        model = PHOTON_BUILD            # no question: the container's own member table says what the model is
+    else:
+        model = a.model or order[int(ask("Which size?", [str(i) for i in range(1, len(order) + 1)], str(order.index(rec["build"]) + 1), a.yes)) - 1]
+    ok(f"size: {model}" + (f" (the container's {photon_box})" if photon else ""))
+    tag = _PHOTON["tag"] if photon else run_tag(a, family, fam, model)      # a PHOTON install is named after its container
     ctx = a.context or inkling_family.DEFAULT_CONTEXT
     ctx_default = inkling_family.DEFAULT_CONTEXT
-    if not a.context:       # the chosen size, not the recommended one, decides how far the default has to step down
+    if not a.context and not photon:       # the chosen size, not the recommended one, decides how far the default has to step down
         dcm = inkling_fit.default_context(model, vram_gib, ram_gib, bool(rec.get("unified", unified)), vision=vision, **plan_extra)
         ctx = ctx_default = dcm["context"]
         if dcm["note"]:
@@ -14259,7 +14349,7 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
             fail(chk["message"], (f"for example: --context {chk['fits_at'] // 1024}k" if chk["fits_at"] else None))
         elif chk["message"]:
             warn(chk["message"])
-    if not a.context:
+    if not a.context and not photon:
         ctxs = inkling_family.CONTEXTS
         say()
         say("  Context length = how much text the model can see at once (128K by default; up to 1M supported).")
@@ -14272,8 +14362,13 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
                 fail(chk["message"], (f"for example: --context {chk['fits_at'] // 1024}k" if chk["fits_at"] else None))
             elif chk["message"]:
                 warn(chk["message"])
+    if not a.context and photon:      # a PHOTON install: no question, and the context rule runs on the container's own file
+        dcp = inkling_fit.default_context(model, vram_gib, ram_gib, bool(rec.get("unified", unified)), vision=vision, **plan_extra)
+        ctx = dcp["context"]
+        if dcp["note"]:
+            warn(dcp["note"])
     par = max(1, min(inkling_family.MAX_PARALLEL, int(getattr(a, "parallel", None) or 1)))     # --parallel N: the slots the planner makes room for (0221 APPTUI: it planned for one)
-    with custom_build(inkling_fit, model, a) as fit_build:   # a custom build: the closest published build moved to the real file size
+    with (inkling_photon_build(_photon_entry) if _photon_entry else custom_build(inkling_fit, model, a)) as fit_build:
         placed = inkling_fit.place(fit_build, vram_gib, ram_gib, unified, ctx, vision, parallel=par, **plan_extra, **inkling_plan_kv(a, plan_extra.get("backend")))
     mode = inkling_fit.mode(placed)
     if mode == "cross_tier_ssd":
@@ -14289,12 +14384,13 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     vision_path: Path | None = None
     fetch_vision = False
     sidecar: Path | None = None
+    photon_sidecar: Path | None = None                # the PHOTON container's HierGen sidecar, when the model is a container
     drafter_asked = str(getattr(a, "drafter", None) or "").strip().lower()
     want_drafter = drafter_asked != "off"                          # DFlash 2 is the only drafter (--drafter dflash2 / dspark / none of them all mean "on")
     if model in fam.get("legacy_models", {}) and not (own and local_src) and inkling_family.model_file_in(folder, model) is None:
         fail(f"{model} is no longer offered for download",
              "choose one of: " + ", ".join(names) + f" (a {model} file that is already in {folder} still works)")
-    if local_src:
+    if local_src and not photon:
         if vision:
             vision_path = inkling_find_local_vision(folder, data, is_gguf)
             if vision_path is not None:
@@ -14305,7 +14401,13 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
             ok("images: off")
     else:
         ok("images: " + (f"on ({inkling_family.VISION_FILE}, 0.64 GB lossless BF16)" if vision else "off"))
-        files = inkling_family.files_of(model, vision)
+        if photon:
+            # a PHOTON container: the members are cut out in step 5 and the space check is `photon_fetch`'s own (it
+            # knows the container's size and what is already on the disk); only the picture reader and the DFlash 2
+            # file are added here, as for every build.
+            files = [inkling_family.VISION_FILE] if vision else []
+        else:
+            files = inkling_family.files_of(model, vision)
         left = 0.0
         drafter = [inkling_family.DFLASH2_FILE] if want_drafter else []      # the DFlash 2 sidecar of every build (setup fetches it after the model; a failed fetch is not an error)
         for n in files + drafter:
@@ -14341,6 +14443,25 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
             sidecar = inkling_fetch_dflash2(a, folder, own)
             if sidecar is None:
                 warn(f"no {inkling_family.DFLASH2_FILE} beside the model: it runs without a drafter. Put the file ({inkling_family.size_of(inkling_family.DFLASH2_FILE):,} bytes) next to the model to turn drafting on")
+    elif photon:
+        step(5, f"taking the model out of {photon_box}")          # decision (i): the container IS the model
+        _PHOTON["folder"] = folder                 # where the members go; the run config names the container there
+        members = photon_fetch(a, folder, _PHOTON)
+        model_file = members["base"]                  # the container's own base.gguf, its SHA-256 checked by photon_fetch
+        photon_sidecar = members["sidecar"]           # the HierGen sidecar's path, kept for the report below
+        files = inkling_family.files_of(PHOTON_BUILD, vision) if vision else []
+        vision_path = None
+        if vision:                                    # the container holds no picture reader: it is downloaded as for every build
+            try:
+                vision_path = inkling_fetch(a, inkling_family.VISION_FILE, folder, own)
+            except SystemExit:
+                warn(f"images will not work: {inkling_family.VISION_FILE} is not here and could not be fetched. The model starts without a picture reader. "
+                     f"To add it later: put {inkling_family.VISION_FILE} in {folder} and run this again")
+                vision = False
+        if want_drafter:
+            sidecar = inkling_fetch_dflash2(a, folder, own)
+        ok(f"model file: {model_file}")
+        ok(f"PHOTON sidecar: {photon_sidecar}" if photon_sidecar else "PHOTON sidecar: the container names none (the model runs plain)")
     else:
         step(5, f"downloading {fam['title']} {model}")
         files = inkling_family.files_of(model, vision)
@@ -14374,9 +14495,18 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     # ("auto", inkling_probe.py) unless the person asked (--drafter dflash2 / off). A slightly different answer is accepted, a loss in speed is not (owner, 11-23).
     drafting_mode = "off" if (not want_drafter or sidecar is None) else (
         inkling_family.DEFAULT_DRAFTER if drafter_asked in ("dflash2", "dspark") else inkling_family.default_drafting(ink_backend))
-    with custom_build(inkling_fit, model, a) as fit_build:
+    with (inkling_photon_build(_photon_entry) if _photon_entry else custom_build(inkling_fit, model, a)) as fit_build:
         placed = inkling_fit.place(fit_build, vram_gib, ram_gib, unified, ctx, bool(vision and vision_path is not None), parallel=par, dspark=(drafting_mode != "off"), **{**plan_extra, "backend": ink_backend, **inkling_plan_kv(a, ink_backend)})
     args = ["--native", str(model_file), "--max-context", str(ctx)]
+    if photon:
+        # decision (i) (docs §3.5.4): the container is handed to `strata-inkling` as `--photon`, its own base.gguf
+        # as `--native`.  The sidecar's path is a property of the container, so it needs no argument of its own.
+        # `--gguf-dir` names the person's own files and is never written to, so nothing of theirs is a container:
+        # those members are cut into the model folder and the run says so (photon_engine_args).
+        args += photon_engine_args(None if own else Path(_PHOTON["folder"]) / _PHOTON["box"])
+        if own:
+            warn("--gguf-dir with --photon: the container's members are taken out into the model folder; the engine "
+                 "runs those, and --photon off is written because the person's own folder holds no container")
     kv_asked = str(getattr(a, "kv", None) or "").strip().lower()
     if kv_asked in ("fp16", "fp8", "k8v8", "k8v4"):
         if ink_backend in ("hip", "metal", "sycl") and kv_asked in ("k8v4", "k8v8"):
@@ -14401,7 +14531,7 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
         "args": args,
         "cwd": str(ROOT),
         "tokenizer": str(tokdir),
-        "model_name": f"{fam['name']}-{model.lower()}",
+        "model_name": f"{fam['name']}-{model.lower()}" if not photon else f"{fam['name']}-{_PHOTON['box'][: -len('.photon')]}",
         "arch": fam["arch"],
         "log": str(home() / f"strata-{tag.lower()}.log"),
         "lib_dirs": lib_dirs,
@@ -14409,6 +14539,18 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
         "drafting": drafting_mode,
         "parallel": par if par > 1 else inkling_family.DEFAULT_PARALLEL,
     }
+    if photon:
+        # what the run is made of, beside the flags: the container it was read from, the members cut out of it and
+        # the sidecar's path (owner: "sidecar のパスを控える").  Keys setup does not write are carried over, so a
+        # later re-setup of the same container keeps them.
+        cfg["photon_container"] = str(_PHOTON.get("url") or "")
+        cfg["photon_box"] = _PHOTON["box"]
+        cfg["photon_base"] = str(model_file)
+        if photon_sidecar is not None:
+            cfg["photon_sidecar"] = str(photon_sidecar)
+        h = _PHOTON["header"].hierarchy or {}
+        if h:
+            cfg["photon_hierarchy"] = {k: h[k] for k in ("chunk_size", "prefix_tokens", "prompt_tail_tokens", "training_steps", "source_sha256") if k in h}
     if use_ink_ls:
         cfg["layer_split"] = "auto"
     if hip:
@@ -15000,15 +15142,18 @@ def main() -> int:
                          "ling-3.2-air = inclusionAI Ling-3.2-Air (SQ-96; --tier, --thinking), "
                          "qwen4-35b-a3b = Qwen Qwen4-35B-A3B (Compact / Balanced / Ultra, and the Unsloth GGUF quants UD-Q4_K_XL / UD-IQ4_XS / UD-IQ3_XXS / UD-Q5_K_XL / UD-Q6_K_XL / UD-Q8_K_XL; --ple, --thinking; every build can be chosen)")
     _model_peek = model_alias(_peek("--model")) if _peek("--model") else None
+    _photon_peek = bool(_peek("--photon"))              # a `.photon` container: the gate below lets a container through as a --model
     ap.add_argument("--model", type=model_alias,
-                    choices=(None if (_model_peek and qwen4_family.external_repo(_model_peek)) else       # an external repository (a URL or hf:owner/repo): any name, checked in install_qwen4
-                             list(dict.fromkeys([*MODELS, *(m for f in PREVIEW_FAMILIES.values()
+                    choices=(None if (_model_peek and (qwen4_family.external_repo(_model_peek) or photon_container_url(_model_peek)))   # an external repository (a URL or hf:owner/repo), or a PHOTON container: any name, checked in install_qwen4 / inkling_photon_install
+                             else list(dict.fromkeys([*MODELS, *(m for f in PREVIEW_FAMILIES.values()
                                                              for m in f["models"]), *(m for f in HY4_FAMILIES.values() for m in f["models"]),
                                                              *(m for f in INKLING_FAMILIES.values() for m in sizes_of_family(f)),
                                                              *(m for f in LING32_FAMILIES.values() for m in f["models"]),
                                                              *(m for f in QWEN4_FAMILIES.values() for m in f["models"])]))))
     if _model_peek and qwen4_family.external_repo(_model_peek):
         say(f"  --model {_model_peek}: an external Qwen4-35B-A3B repository (the files are downloaded from it, not from Strata's pinned table)")
+    elif _photon_peek or (_model_peek and photon_container_url(_model_peek)):
+        say("  --photon: a PHOTON container is the model - its own base.gguf runs, and the HierGen sidecar is read out of it")
     ap.add_argument("--context", type=int)
     ap.add_argument("--rope-scaling", choices=["none", "linear", "yarn"],
                     help="the RoPE extension for a context past the model's trained 262144: linear (position "
@@ -15141,10 +15286,10 @@ def main() -> int:
                     help="what a GGUF is and whether Strata runs it, from its headers only (no download): a file, a "
                          "folder, a URL, ms:owner/repo (ModelScope) or hf:owner/repo, and optionally a variant name")
     ap.add_argument("--photon", metavar="FILE_OR_URL", default=None,
-                    help="a PHOTON container (.photon): a file, a file:// URL or a download address. Its header is "
-                         "read and what it holds is shown (the model, the HierGen sidecar, the family the container "
-                         "names) without downloading anything; the members are taken out by an install "
-                         "(--family ... --model ...) once the engine takes --photon")
+                    help="a PHOTON container (.photon): a file, a file:// URL or a download address, with "
+                         "--family (inkling-2-mini): the members are taken out, the model runs from the container's "
+                         "own base.gguf and the run config names the container (--photon).  On its own, without "
+                         "--family, its header is only read and what it holds is shown (nothing is downloaded)")
     ap.add_argument("--cuda", choices=["12", "13", "auto"], default=os.environ.get("STRATA_CUDA") or None,
                     help="NVIDIA: the CUDA toolkit of this model's engine. auto (default): CUDA 13, the ready-made "
                          "engine; CUDA 12 (experimental) when a chosen card is older than CUDA 13 supports (Pascal, "
@@ -15259,7 +15404,7 @@ def main() -> int:
         say("  " + retired.NOT_OFFERED)
         return 2
     if a.model and a.model not in MODELS and a.family not in PREVIEW_FAMILIES and a.family not in HY4_FAMILIES and a.family not in INKLING_FAMILIES and a.family not in LING32_FAMILIES and a.family not in QWEN4_FAMILIES \
-            and not qwen4_family.external_repo(a.model):                    # --model hf:owner/repo (or a Hugging Face page URL): an external repository, checked in install_qwen4
+            and not qwen4_family.external_repo(a.model) and not photon_container_url(a.model):     # --model hf:owner/repo (or a Hugging Face page URL): an external repository, checked in install_qwen4; a `.photon`: a container, checked in inkling_photon_install
         ap.error(f"--model {a.model} is a size of " + ", ".join(f"--family {f}" for f, d in {**PREVIEW_FAMILIES, **HY4_FAMILIES, **INKLING_FAMILIES, **LING32_FAMILIES, **QWEN4_FAMILIES}.items()
                                                              if a.model in sizes_of_family(d)))
     if a.set_source:                                   # the Download source setting: kept beside settings.json (source_home(), tools/download_source.py); nothing is downloaded
@@ -15270,8 +15415,20 @@ def main() -> int:
         os.environ["STRATA_SOURCE"] = a.source
     if a.prepare_pack:                               # an Intel Arc card: the model's pack, nothing else (no engine, no download of the model)
         return prepare_pack_only(a)
-    if a.photon:                                       # a PHOTON container: its header, nothing downloaded
-        return photon_plan_only(a, a.photon)
+    if a.photon:                                       # a PHOTON container: read here; installed by the route below
+        if a.check:                                    # --check reads the header and stops, as it does for every family
+            return photon_plan_only(a, a.photon)
+        if not (a.family or a.model):                  # nothing to install it as: the plan is the whole answer
+            return photon_plan_only(a, a.photon)
+        if a.family is None and photon_container_url(a.model):    # a `.photon` at --model as well: the family is the container's own
+            a.family = photon_container.family_of(photon_container.read_header(a.model).architecture)
+        if a.family not in INKLING_FAMILIES:           # only Inkling-2-Mini has a PHOTON container today (docs §3.5)
+            fail(f"the family {a.family or 'that was named'} does not have a PHOTON container yet",
+                 "today: --family " + ", ".join(sorted(INKLING_FAMILIES)))
+        a._photon_source = a.photon                    # the family dispatch below hands it to inkling_photon_install
+    elif a.model and photon_container_url(a.model) and not a.family:     # a container at --model on its own
+        a._photon_source = a.model                     # its family is read from the container, below
+        a.model = None
     if a.inspect:                                      # headers only: nothing is installed
         # strata_inspect.py lives in terminal/tools/ (the 0.2.16 layout move); the top-level tools/ is the repository's
         # own checks and packaging.  Both folders exist, and the wrong one fails with a bare "can't find the file".
@@ -15670,6 +15827,13 @@ def main() -> int:
     fams = [f for f in fams if f not in feed_late]
     if a.family == qwen4_family.FAMILY and a.model and qwen4_family.external_repo(a.model):
         family = a.family                             # an external repository was named on the command line (or by an earlier menu): no question to ask
+    elif getattr(a, "_photon_source", None) and not a.family:   # a `.photon` at --model: its own family, from its header
+        arch = photon_container.read_header(a._photon_source).architecture
+        a.family = photon_container.family_of(arch)
+        if a.family not in INKLING_FAMILIES:
+            fail(f"the container is of {arch or 'an unknown architecture'}, which has no PHOTON container route yet",
+                 "today: --family " + ", ".join(sorted(INKLING_FAMILIES)))
+        family = a.family
     elif a.family:
         family = a.family
     else:
@@ -15717,6 +15881,8 @@ def main() -> int:
     if family in HY4_FAMILIES:                         # Hy4-Flash: its own engine program (strata-hy4), its own files, its own steps 2-7
         return install_hy4_flash(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
     if family in INKLING_FAMILIES:                     # Inkling-2-Mini: its own engine program (strata-inkling), its own files, its own steps 2-7
+        if getattr(a, "_photon_source", None):         # --photon with a family: the container is the model (docs §3.5.4, decision (i))
+            return inkling_photon_install(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
         return install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
     if family in LING32_FAMILIES:                      # Ling-3.2-Air: its own engine program (strata-ling32), one file, the memory tier by the PC, its own steps 2-7
         return install_ling32_air(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)

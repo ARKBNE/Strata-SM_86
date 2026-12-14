@@ -651,18 +651,26 @@ hook: `--photon` in `ink_main.cpp`'s parser and the hierarchy call inside `forwa
 This is the **main route**: `strata-q4-lite` and `strata`, where `--photon` is wired today, are the Qwen4 route and
 report only. What follows is the work on Inkling, in this order.
 
-- [ ] **Link `strata_photon` into `strata-inkling`** and add `--photon off|on|<file>` to
+- [x] **Link `strata_photon` into `strata-inkling`** and add `--photon off|on|<file>` to
   [`ink_main.cpp`](../engine/src/inkling2/ink_main.cpp)'s parser, default `off`. `off` must be byte-identical to the
   path of today: the flag is parsed into `ServeConfig` and the only code that reads it is the container report, the
-  same shape as `generate.cpp`'s `Opts::photon_state`. / Target: `engine/src/inkling2/CMakeLists.txt`,
-  `engine/src/inkling2/ink_main.cpp`
+  same shape as `generate.cpp`'s `Opts::photon_state`. **Done** (`fa59eb4da`): the guarded `strata_photon`
+  declaration and the link in `engine/src/inkling2/CMakeLists.txt`, the flag in `ink_main.cpp`, the report next to
+  the other read-only commands; CUDA sm_86 and a CPU-only configure both build, `photon_sidecar_test` 19/19, the flag
+  run four ways. / Target: `engine/src/inkling2/CMakeLists.txt`, `engine/src/inkling2/ink_main.cpp`
 - [ ] **How the container reaches the engine.** Two candidates, and the choice is written down here rather than
   discovered later:
   - **(i) first candidate - `setup.py` extracts the members and passes `base.gguf` as `--native`.** The `.photon`
     file is unpacked once by the setup run (both members saved, each with its own SHA-256), the sidecar's path is
     recorded, and the engine is started with `--native <the base.gguf>` plus `--photon <the container>`. This keeps
     `ink_gguf_loader.h` untouched: it already reads exactly the file the container names, and every other Inkling
-    path (`InkModelFile::open()`, the safetensors and `.strata` branches, the tests) stays as it is.
+    path (`InkModelFile::open()`, the safetensors and `.strata` branches, the tests) stays as it is. **This is now
+    the installed route**: `terminal/setup.py`'s `inkling_photon_install` + `install_inkling2` cut both members out
+    (`photon_fetch()`), record the sidecar under `photon_sidecar`, and write the engine line
+    `--native <base.gguf> --photon <container>` (`photon_engine_args()`). The container IS the model for the run, so
+    no pinned build list changes; `--check` reads the header only and a `--gguf-dir` of the person's own files gets
+    `--photon off` with a warning, because the engine opens a file and not an address. Reachable from the command
+    line (`--photon FILE_OR_URL --family inkling-2-mini`); **not in a menu yet, and not yet started on a card**.
   - **(ii) a `.photon` branch in the loader**, only if (i) turns out to be not enough. What (i) cannot cover: the
     engine being handed a `.photon` path directly (a person's own file, `--native x.photon`), and keeping the two
     members as one unit if the base file is later re-quantised. Both would need the loader to know the container.
@@ -675,9 +683,13 @@ report only. What follows is the work on Inkling, in this order.
   cross-checked against the loader's reading of the base file. The per-chunk cache is priced beside the expert
   slots (`plan_vram_reserve()` / `plan_prefill_chunk()`), and the session state follows §3.5.3's last row.
   / Target: `engine/src/photon/*`, `engine/src/inkling2/cuda/*`, `engine/src/inkling2/ink_main.cpp`
-- [ ] **The run config gets a PHOTON argument only when the engine takes one.** `strata-inkling` refuses an
+- [x] **The run config gets a PHOTON argument only when the engine takes one.** `strata-inkling` refuses an
   unknown option today (`ink_main.cpp` 1269-1271), so until `--photon` exists there, `setup.py` writes no PHOTON
-  argument for this family - a config that names a flag the engine does not have does not start.
+  argument for this family - a config that names a flag the engine does not have does not start. **Now met**:
+  `fa59eb4da` put `--photon` in `strata-inkling`, so a PHOTON install's run config carries
+  `--native <base.gguf> --photon <container>` and every other route carries `--photon off`. The remaining keys are
+  records, not flags: `photon_container`, `photon_box`, `photon_base`, `photon_sidecar`, `photon_hierarchy`
+  (chunk size, prefix tokens, prompt tail tokens, training steps, the source SHA-256).
 
 Unconfirmed, recorded in `.ai_note.md` under "Questions for owner" rather than guessed here: whether the
 `inkling2_loop` `base.gguf` of the Kiyo1130 container loads in `strata-inkling` as it stands (the file is 16.4 GiB

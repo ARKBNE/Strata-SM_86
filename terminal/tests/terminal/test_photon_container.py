@@ -227,3 +227,136 @@ def test_the_alignment_matches_the_cpp_reader():
     assert pc.photon_align(4096) == 4096 and pc.photon_align(4097) == 8192
     assert pc.ALIGNMENT == 4096 and pc.HEADER_LIMIT == 128 * 1024
     assert pc.MAGIC == MAGIC
+
+
+def _install_run(tmp_path, monkeypatch):
+    """Drive `install_inkling2` the way `--photon FILE --family inkling-2-mini` does, with every step that needs a
+    PC, an engine or the network stubbed: returns (the run's args object, {"cfg": the config it wrote})."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+
+    entries = [{"name": "base.gguf", "offset": 0, "size": 4096},
+               {"name": "hierarchy.gguf", "offset": 4096, "size": 8192}]
+    box = tmp_path / "sample.photon"
+    box.write_bytes(container({**published_header(), "entries": entries}, [("base.gguf", 4096), ("hierarchy.gguf", 8192)]))
+    h = pc.parse_header(box.read_bytes())
+    info = {"url": str(box), "header": h, "family": "inkling-2-mini",
+            "members": {m.name: m for m in (h.base, h.sidecar) if m is not None}}
+
+    class A:
+        photon = str(box)
+        model = S.PHOTON_BUILD
+        family = "inkling-2-mini"
+        yes = no_start = check = inspect = False
+        context = None
+        vision = "no"
+        parallel = None
+        kv = None
+        gguf_dir = None
+        models_dir = None
+        data_dir = None
+        gpu = None
+        host = api_key = browser = None
+        port = 8099
+        backend = "cuda"
+        drafter = None
+        custom_label = None
+        _roles = None
+
+    written: dict = {}
+
+    def stop(*args, **kw):
+        raise AssertionError(f"setup asked a question it should not have: {args}")
+
+    a = A()
+    monkeypatch.setattr(S, "photon_fetch", lambda aa, folder, i=None, **kw: _plain_fetch(i, Path(folder)))
+    monkeypatch.setattr(S, "engine_step", lambda *args, **kw: (None, tmp_path / "engine", {"component": "missing"}, [], {"index": 0}, None))
+    monkeypatch.setattr(S, "inkling_fetch", lambda aa, name, folder, own: folder / name)
+    monkeypatch.setattr(S, "inkling_fetch_dflash2", lambda aa, folder, own: None)
+    monkeypatch.setattr(S, "inkling_tokenizer_dir", lambda *args, **kw: tmp_path / "tok")
+    monkeypatch.setattr(S, "pip_install", lambda *args, **kw: None)
+    monkeypatch.setattr(S, "data_folder_for", lambda aa: (tmp_path, []))
+    monkeypatch.setattr(S, "runtime_packages", lambda: [])
+    monkeypatch.setattr(S, "free_gb", lambda p: 400.0)
+    monkeypatch.setattr(S, "home", lambda: tmp_path)
+    monkeypatch.setattr(S, "start",
+                        lambda cfg_path, port, *args, **kw: (written.update(cfg=json.loads(Path(cfg_path).read_text(encoding="utf-8-sig"))), 0)[1])
+    monkeypatch.setattr(S, "gpu_name", lambda g: "a card")
+    monkeypatch.setattr(S, "effective_vram_gb", lambda g: 24.0)
+    monkeypatch.setattr(S, "inkling_pc", lambda gpu, ram: (24.0, 64.0, False, False, "sm_86"))
+    monkeypatch.setattr(S, "inkling_plan_extra", lambda gpu: {})
+    monkeypatch.setattr(S, "inkling_plan_kv", lambda aa, backend: {})
+    monkeypatch.setattr(S, "engine_exe", lambda eng: "strata-inkling.exe")
+    monkeypatch.setattr(S, "write_run_script", lambda tag, cfg_path, port, browser: Path(cfg_path).with_suffix(".cmd"))
+    monkeypatch.setattr(S, "_multi_gpu_cards", lambda *args, **kw: [])
+    monkeypatch.setattr(S, "inkling_picture_reader", lambda *args, **kw: None)
+    monkeypatch.setattr(S, "inkling_expert_flags", lambda *args, **kw: [])
+    monkeypatch.setattr(S, "ask", stop)
+
+    S._PHOTON.clear()
+    S._PHOTON.update(info)
+    S._PHOTON["tag"] = "inkling-2-mini-photon-sample"
+    S._PHOTON["box"] = box.name
+    S._PHOTON["folder"] = tmp_path / "models" / "inkling-2-mini"
+    assert S.install_inkling2(a, "inkling-2-mini", {"index": 0, "name": "a card", "vram_gb": 24.0},
+                              False, None, 13, [], 8099, 64.0, None) == 0
+    return a, written
+
+
+def _plain_fetch(info: dict, folder: Path) -> dict:
+    """`photon_fetch` for this test: the members cut into `folder` (the real one takes them out of `info`'s container)."""
+    folder.mkdir(parents=True, exist_ok=True)
+    out = {"base": None, "sidecar": None, "bytes": 0}
+    for m in info["header"].members:
+        dst = folder / m.name
+        dst.write_bytes(b"B" * 4096 if m.name == "base.gguf" else b"H" * 8192)
+        out["base" if m.name == "base.gguf" else "sidecar"] = dst
+    return out
+
+
+def test_a_photon_run_config_names_the_container_and_its_base(tmp_path, monkeypatch):
+    """`--photon FILE --family inkling-2-mini`: the run config's `--native` is the container's own base.gguf, the
+    `--photon` beside it is the container on the disk, and the sidecar's path is recorded (decision (i), §3.5.4)."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+
+    a, written = _install_run(tmp_path, monkeypatch)
+    assert written, "the run config was written"
+    cfg = written["cfg"]
+    args = cfg["args"]
+    assert args[0] == "--native" and args[1].endswith("base.gguf"), args
+    assert "--photon" in args and args[args.index("--photon") + 1].endswith("sample.photon"), args
+    assert cfg["photon_base"].endswith("base.gguf") and cfg["photon_sidecar"].endswith("hierarchy.gguf")
+    assert cfg["photon_box"] == "sample.photon"
+    assert cfg["photon_hierarchy"]["chunk_size"] == 512 and cfg["photon_hierarchy"]["prefix_tokens"] == 16
+    assert cfg["model_name"] == "inkling-2-mini-sample"
+    assert a.model == S.PHOTON_BUILD
+    assert S.inkling_fit.BUILDS.get(S.PHOTON_BUILD) is None, "the run's build entry is removed again"
+
+
+def test_the_photon_engine_argument_is_a_file_or_off():
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+    assert S.photon_engine_args("C:/models/inkling-2-mini/x.photon") == ["--photon", "C:/models/inkling-2-mini/x.photon"]
+    assert S.photon_engine_args(None) == ["--photon", "off"]
+    assert S.photon_engine_args("https://hf.co/o/r/resolve/main/x.photon") == ["--photon", "off"], "an address is not a file the engine can open"
+
+
+def test_the_build_entry_carries_the_container_owns_size():
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+
+    class M:
+        name = "base.gguf"
+        size = 17_629_760_704
+
+    entry = S._photon_build_entry(M())
+    assert entry["file_gb"] == 17.63 and entry["file"] == "base.gguf"
+    assert entry["format"] == "gguf" and entry["bodies_gb"] > 0
+    with S.inkling_photon_build(entry) as name:
+        assert name == S.PHOTON_BUILD and S.inkling_fit.BUILDS[S.PHOTON_BUILD] is entry
+    assert S.PHOTON_BUILD not in S.inkling_fit.BUILDS
