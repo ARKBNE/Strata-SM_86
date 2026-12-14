@@ -13,6 +13,7 @@
 // Options: --kv fp16|int8|fp8|k8v4|q4_0 (fp16) --max-tokens N (256) --max-ctx N (8192) --device N --top K (256) --capture-dir DIR --version
 #include "strata/ling32/ling32_json.hpp"
 #include "strata/q4lite/q4_file.hpp"
+#include "strata/photon/photon_file.hpp"
 
 #include "q4_engine.hpp"
 #include "q4_serve.hpp"
@@ -53,6 +54,7 @@
 #endif
 
 using namespace strata::q4lite;
+namespace ph = strata::photon;
 
 namespace {
 struct Opts {
@@ -83,6 +85,10 @@ struct Opts {
     std::string eos_csv, bench_win;
     int reps = 20;
     std::vector<std::string> ignored;   // "--flag [value]" words that were accepted and ignored
+    // PHOTON: 0 = the flag is absent (the untouched path), 1 = off, 2 = a container file
+    int photon_state = 0;
+    std::string photon_file;
+    bool photon_check = false;
     // the 12 GB fit (q4_tier.hpp)
     double vram_budget_gb = -1.0;       // --vram-budget GB: VRAM for the routed experts (default: what is left on the card minus the reserve)
     double expert_frac = -1.0;          // --expert-frac F: measurement, F of the expert bytes in VRAM
@@ -213,6 +219,15 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--encode-image") o.encode_image = next();
         else if (a == "--loop" || a == "--loop-passes") o.loop_passes = std::atoi(next());   // (--loop-passes / --loop-adapter: the names the other engines and the app use)
         else if (a == "--loop-file" || a == "--loop-adapter") o.loop_file = next();
+        else if (a == "--photon") {          // off | on | <a .photon path>
+            const std::string v = next();
+            if (v == "off" || v == "0" || v == "on" || v == "1") {
+                o.photon_state = v == "off" || v == "0" ? 1 : 3;   // 3: on, but no container yet (Phase B needs one)
+                if (o.photon_state == 3) o.photon_check = true;
+            } else if (!v.empty() && v[0] == '-' && v[1] == '-') { ++i; o.photon_state = 1; }   // "--photon" with no value
+            else { o.photon_state = 2; o.photon_file = v; }
+        }
+        else if (a == "--photon-check") o.photon_check = true;
         else if (a == "--loop-coda") o.loop_coda = next();
         else if (const int ar = ignored_flag_arity(a); ar >= 0) {
             std::string w = a;
@@ -336,6 +351,29 @@ int main(int argc, char** argv) {
     }
     for (const std::string& w : o.ignored)
         std::fprintf(stderr, "strata-q4-lite: note: %s is accepted and ignored (that feature is not built into this engine yet)\n", w.c_str());
+    // PHOTON (docs/photon-investigation.md): `--photon off` is the default and the untouched path.  A container
+    // (`--photon <file>`) is read and reported here; the hierarchy itself runs from Phase B onwards.
+    if (o.photon_state == 2) {
+        ph::PhotonFile pf;
+        std::string perr;
+        if (!pf.open(o.photon_file, perr)) { std::fprintf(stderr, "photon: %s\n", perr.c_str()); return 1; }
+        std::printf("photon %s: format v%llu, %zu members, sidecar %s\n", o.photon_file.c_str(),
+                    (unsigned long long)pf.version(), pf.members().size(),
+                    pf.sidecar() ? pf.sidecar()->name.c_str() : "(none)");
+        for (const ph::Member& m : pf.members())
+            std::printf("  %s offset %llu size %llu\n", m.name.c_str(), (unsigned long long)m.offset,
+                        (unsigned long long)m.size);
+        std::printf("  hierarchy: chunk %llu prefix %llu tail %llu steps %llu source %s\n",
+                    (unsigned long long)pf.hierarchy().chunk_size, (unsigned long long)pf.hierarchy().prefix_tokens,
+                    (unsigned long long)pf.hierarchy().prompt_tail_tokens,
+                    (unsigned long long)pf.hierarchy().training_steps,
+                    pf.hierarchy().source_sha256.substr(0, 16).c_str());
+        std::fprintf(stderr, "strata-q4-lite: note: --photon reads the container only; the hierarchy runs from Phase B "
+                             "onwards (docs/photon-investigation.md)\n");
+    } else if (o.photon_state == 3) {
+        std::fprintf(stderr, "strata-q4-lite: note: --photon on needs a container (--photon <file.photon>); "
+                             "running the plain path until one is given\n");
+    }
     std::string err;
     Q4File f;
     if (!f.open(o.model, err)) { std::fprintf(stderr, "open: %s\n", err.c_str()); return 1; }

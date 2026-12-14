@@ -1,0 +1,234 @@
+// tests/q4lite/photon_sidecar_test.cpp - CPU only: the PHOTON v1 container reader and the HierGen sidecar checks.
+//
+//   photon_sidecar_test [<a .photon>]
+//
+// Without an argument the test builds a container in memory from a synthetic sidecar (a fixed seed, non-zero
+// weights - the published one is all zeros and would hide a transposed shape) and reads it back.  With a path it
+// also reads that file and reports what is in it.  Nothing here needs a GPU.
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "strata/artifact/gguf_reader.hpp"
+#include "strata/photon/photon_file.hpp"
+#include "strata/photon/photon_sidecar.hpp"
+
+using namespace strata::photon;
+
+static int g_fail = 0;
+static void check(bool ok, const std::string& what) {
+    std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+    std::fflush(stdout);
+    if (!ok) ++g_fail;
+}
+
+// ---- writing a container the way the format does ----
+
+// The writer keeps its own cursor over one buffer: `std::vector::insert` grows the vector and a growing
+// vector moves its buffer, so a pointer taken before an insert is stale after it - the first version of this
+// file wrote the tensor payloads through such a pointer and they came out shifted by whole tensors.  `Writer`
+// writes through a fixed pointer instead; `pad_to` only moves the cursor, so the alignment padding stays the
+// zeroed bytes the buffer was made with.
+class Writer {
+public:
+    explicit Writer(size_t capacity) : b_(capacity) {}
+    size_t pos() const { return pos_; }
+    uint8_t* data() { return b_.data(); }
+    void u64(uint64_t v) { std::memcpy(b_.data() + pos_, &v, 8); pos_ += 8; }
+    void u32(uint32_t v) { std::memcpy(b_.data() + pos_, &v, 4); pos_ += 4; }
+    void f32(float v) { std::memcpy(b_.data() + pos_, &v, 4); pos_ += 4; }
+    void bytes(const void* src, size_t n) { std::memcpy(b_.data() + pos_, src, n); pos_ += n; }
+    void str(const std::string& s) { u64(s.size()); bytes(s.data(), s.size()); }
+    void pad_to(size_t at) { pos_ = at; }
+    std::vector<uint8_t> done() const { return std::vector<uint8_t>(b_.begin(), b_.begin() + pos_); }
+
+private:
+    std::vector<uint8_t> b_;
+    size_t pos_ = 0;
+};
+
+// A tiny GGUF holding the tensors of `tensors` and the KVs of `strings`.
+//
+// The layout is the reader's (include/strata/artifact/gguf_reader.hpp, `GgufFile::parse`), which is also
+// gguf-py's: magic, version u32, n_tensors u64, n_kv u64, the KV entries (name, type u32, value), the tensor
+// entries (name, n_dims u32, dims u64[], type u32, offset u64), then the payload on the next 32-byte boundary.
+//
+// Every value is written as the reader reads it: text as STRING (8), a digit-only value as U32 (4) whose value
+// is a 4-byte number - `MetaType::U32` is `read<uint32_t>()` in `read_value`, not `read<uint64_t>()`, so an
+// 8-byte value here would shift the rest of the header.  The published sidecar writes the settings as strings
+// and this repository's sidecar reader wants numbers; that difference is a finding of its own
+// (docs/photon-investigation.md), so both spellings are kept honest here.
+//
+// The tensor values are a fixed-seed stream: the sidecar is the same every run and, unlike the published one,
+// NOT all zeros.  `chunk_weights` - the first tensor, the one `read_sidecar` sums - is normalised to sum to one.
+static std::vector<uint8_t> gguf_of(const std::vector<std::pair<std::string, std::vector<uint64_t>>>& tensors,
+                                    const std::vector<std::pair<std::string, std::string>>& strings) {
+    // The size of the header is counted while the header is written, so the payload can be placed at the
+    // aligned boundary that follows it: `pad_to` moves the cursor, it does not reserve anything.
+    const uint64_t align = 32;
+    Writer w(4 + 4 + 8 + 8 + 1 << 20);
+    w.bytes("GGUF", 4);
+    w.u32(3);                                           // version (u32, like gguf-py and this reader)
+    w.u64(tensors.size());                              // n_tensors
+    w.u64(strings.size());                              // n_kv
+    for (const auto& kv : strings) {
+        w.str(kv.first);
+        bool digits = !kv.second.empty();
+        for (char c : kv.second) digits = digits && c >= '0' && c <= '9';
+        if (digits) {
+            w.u32(4);                                   // MetaType::U32, a 4-byte value
+            w.u32(static_cast<uint32_t>(std::stoul(kv.second)));
+        } else {
+            w.u32(8);                                   // MetaType::STRING
+            w.str(kv.second);
+        }
+    }
+    std::vector<std::pair<size_t, uint64_t>> offsets;   // (the offset field's position, element count)
+    for (const auto& t : tensors) {
+        w.str(t.first);
+        w.u32(static_cast<uint32_t>(t.second.size()));
+        for (uint64_t d : t.second) w.u64(d);
+        w.u32(0);                                       // the tensor type as it is stored: F32 = type 0
+        offsets.push_back({w.pos(), 0});                // where the offset field will be patched
+        w.u64(0);                                       // placeholder, written below
+        uint64_t n = 1;
+        for (uint64_t d : t.second) n *= d;
+        offsets.back().second = n;
+    }
+    // The header ends wherever the entries ended; the payload starts on the next alignment boundary.  The
+    // reader takes `data_start` from its own cursor, so this has to be the same number.
+    const uint64_t start = (w.pos() + align - 1) / align * align;
+    w.pad_to(static_cast<size_t>(start));
+    std::mt19937 rng(12345);
+    std::uniform_real_distribution<float> d(-0.5f, 0.5f);
+    uint64_t off = 0;
+    for (size_t i = 0; i < offsets.size(); ++i) {
+        const auto& o = offsets[i];
+        std::memcpy(w.data() + o.first, &off, 8);       // the offset field of this tensor's entry
+        std::vector<float> v(static_cast<size_t>(o.second));
+        for (uint64_t k = 0; k < o.second; ++k) v[k] = d(rng);
+        if (i == 0) {   // `chunk_weights` - the tensor `read_sidecar` sums - is normalised to sum one
+            double sum = 0;
+            for (float x : v) sum += x;
+            for (float& x : v) x = static_cast<float>(x / sum);
+        }
+        for (uint64_t k = 0; k < o.second; ++k) w.f32(v[k]);
+        off += o.second * 4;
+    }
+    return w.done();
+}
+
+// ---- the test ----
+
+int main(int argc, char** argv) {
+    const uint64_t width = 32, rank = 16, chunk = 64, prefix = 4;
+
+    // The sidecar of the real model: the same shapes and settings (chunk 64, prefix 4, rank 16, tail 16,
+    // steps 8) and the same tensor set.  The values are random, not zero.
+    std::vector<std::pair<std::string, std::vector<uint64_t>>> tensors = {
+        {"photon.chunk_weights", {chunk}},      {"photon.chunk_down", {width * 4, rank}},
+        {"photon.chunk_up", {rank, width}},     {"photon.converter_down", {width, rank}},
+        {"photon.converter_up", {rank, width * prefix}}, {"photon.converter_gate", {width, prefix}},
+        {"photon.converter_bias", {width, prefix}},     {"photon.embedding_rms", {1}}};
+    // The metadata the sidecar carries: the architecture and the settings.  The settings are the numbers
+    // `meta_u64` reads; the published file writes them as strings (docs/photon-investigation.md).
+    std::vector<uint8_t> sidecar = gguf_of(tensors, {{"general.architecture", "photon_hiergen"},
+                                                     {"photon.chunk_size", "64"}, {"photon.prefix_tokens", "4"},
+                                                     {"photon.rank", "16"}, {"photon.prompt_tail_tokens", "16"},
+                                                     {"photon.training_steps", "8"}});
+    // The container: the magic, the header length, the JSON header, then the payload on the next 4 KiB boundary.
+    // The member offsets are relative to the start of the payload (the format's own convention): base.gguf at 0,
+    // the sidecar right behind it.
+    std::vector<uint8_t> bundle;
+    bundle.insert(bundle.end(), kMagic, kMagic + 8);
+    const std::string json = std::string(R"({"format":"photon-container","version":1,"entries":[{"name":"base.gguf",)") +
+                             R"("offset":0,"size":16,"sha256":"aa"},{"name":"hierarchy.gguf",)" +
+                             R"("offset":16,"size":)" + std::to_string(sidecar.size()) + R"(,"sha256":"bb"}],)" +
+                             R"("runtime":{"hierarchy":{"weights":"hierarchy.gguf","source_sha256":"aa",)" +
+                             R"("chunk_size":64,"prefix_tokens":4,"training_steps":8,"prompt_tail_tokens":16}}})";
+    {   // the header length, little-endian
+        uint8_t b[8];
+        const uint64_t n = json.size();
+        std::memcpy(b, &n, 8);
+        bundle.insert(bundle.end(), b, b + 8);
+    }
+    bundle.insert(bundle.end(), json.begin(), json.end());
+    bundle.resize(photon_align(static_cast<uint64_t>(bundle.size())), 0);
+    bundle.insert(bundle.end(), 16, 0);                        // base.gguf at payload offset 0
+    bundle.insert(bundle.end(), sidecar.begin(), sidecar.end());  // hierarchy.gguf at payload offset 16
+
+    const char* tmp = "photon_test_bundle.photon";
+    {
+        std::ofstream f(tmp, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(bundle.data()), static_cast<std::streamsize>(bundle.size()));
+    }
+
+    PhotonFile pf;
+    std::string err;
+    const bool ok = pf.open(tmp, err);
+    check(ok, "open: " + err);
+    check(pf.version() == 1, "version 1");
+    check(pf.members().size() == 2, "two members");
+    check(pf.hierarchy().chunk_size == 64 && pf.hierarchy().prefix_tokens == 4 &&
+              pf.hierarchy().prompt_tail_tokens == 16,
+          "the runtime hierarchy is read");
+    check(pf.hierarchy().weights == "hierarchy.gguf", "the hierarchy names its member");
+    const Member* sc = pf.sidecar();
+    check(sc && sc->name == "hierarchy.gguf", "the sidecar member is found");
+    std::vector<uint8_t> bytes;
+    check(sc && pf.read_member(*sc, bytes, err) && bytes.size() == sidecar.size(), "the sidecar's bytes are read");
+    check(bytes == sidecar, "the sidecar's bytes are identical");
+
+    // 2. the sidecar's own checks, through the GGUF reader
+    {
+        const char* tmp2 = "photon_test_sidecar.gguf";
+        {
+            std::ofstream f2(tmp2, std::ios::binary);
+            f2.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        }
+        // The reader of this repository opens the file; the sidecar checks are the ones the engine runs.
+        try {
+            strata::GgufFile g(tmp2);
+            SidecarTensors want;
+            std::string cerr;
+            check(check_sidecar(g, want, cerr).empty(), "check_sidecar: " + cerr);
+            SidecarTensors got;
+            read_sidecar(g, got);
+            check(got.width == width, "the width is read from the tensor");
+            check(got.chunk == 64 && got.prefix == 4 && got.rank == 16 && got.tail == 16 &&
+                      got.training_steps == 8,
+                  "the settings are read");
+            check(!got.weights_are_zero, "the synthetic weights are not zero");
+            double sum = 0;
+            for (float x : got.chunk_weights) sum += x;
+            check(std::fabs(sum - 1.0) < 1e-4, "chunk_weights sum to 1");
+            check(got.chunk_down.size() == width * 4 * rank && got.converter_up.size() == rank * width * prefix,
+                  "the tensor sizes match their shapes");
+        } catch (const std::exception& e) {
+            std::printf("  exception: %s\n", e.what()); std::fflush(stdout);
+            ++g_fail;
+        }
+    }
+
+    // 3. a real file, when one is given
+    if (argc > 1) {
+        PhotonFile real;
+        std::string rerr;
+        check(real.open(argv[1], rerr), std::string("open ") + argv[1] + ": " + rerr);
+        for (const Member& m : real.members())
+            std::printf("  member %s offset %llu size %llu sha256 %s\n", m.name.c_str(),
+                        (unsigned long long)m.offset, (unsigned long long)m.size, m.sha256.substr(0, 16).c_str());
+        std::printf("  hierarchy: chunk %llu prefix %llu tail %llu steps %llu calibration %s\n",
+                    (unsigned long long)real.hierarchy().chunk_size, (unsigned long long)real.hierarchy().prefix_tokens,
+                    (unsigned long long)real.hierarchy().prompt_tail_tokens,
+                    (unsigned long long)real.hierarchy().training_steps,
+                    real.hierarchy().calibration.empty() ? "(none)" : "yes");
+    }
+
+    std::printf("%s (%d failed)\n", g_fail ? "FAILURES" : "all checks passed", g_fail);
+    return g_fail ? 1 : 0;
+}

@@ -1,0 +1,19 @@
+meta general.architecture = [8, 14, b'photon_hiergen']
+meta photon.source_sha256 = [8, 64, b'c92d0c245db78ee8bf76348faf63dab67c6c912b297689c25f8945ccf170d155']
+meta photon.chunk_size = [4, 64]
+meta photon.prefix_tokens = [4, 4]
+meta photon.rank = [4, 16]
+meta photon.prompt_tail_tokens = [4, 16]
+meta photon.training_steps = [4, 8]
+meta photon.calibration = [8, 418, b'{"backend": "native", "device": "cpu", "pooling_slope": -0.35, "prefix_gain": 1.0, "train_examples": 8, "train_examples_used": 8, "train_sha256": "69be580c15a8a18292af1230d7ed9f0634f8f4afc9bace0e56b2ec6216286c80", "validation_examples": 4, "validation_nll_final": 3.6754543379458227, "validation_nll_initial": 3.7116662123966764, "validation_sha256": "61fc04a4a6d433f718de41369a1f9844a81c25f8a24a770108f23755cce18493"}']
+sha256 38018038790960b98c44d73b8720630282dc7e781f8133dac980acde2bdd085b
+tensor photon.chunk_down [8192, 16] 131072 min 0.000000 max 0.000000 mean 0.000000
+tensor photon.chunk_up [16, 2048] 32768 min 0.000000 max 0.000000 mean 0.000000
+tensor photon.converter_down [2048, 16] 32768 min 0.000000 max 0.000000 mean 0.000000
+tensor photon.converter_up [16, 8192] 131072 min 0.000000 max 0.000000 mean 0.000000
+tensor photon.converter_bias [2048, 4] 8192 min 0.000000 max 0.000000 mean 0.000000
+tensor photon.embedding_rms [1] 1 min 0.008408 max 0.008408 mean 0.008408
+tensor photon.chunk_weights [64] 64 min 0.010782 max 0.021713 mean 0.015625
+tensor photon.converter_gate [2048, 4] 8192 min 1.000000 max 1.000000 mean 1.000000
+chunk_weights sum 1.00000000 min 0.01078219
+embedding_rms 0.00840760

@@ -58,6 +58,7 @@ set_source_files_properties(${engine_root}/src/artifact/gguf_reader.cpp PROPERTI
 
 # --- the CPU core: container reader, S_K codecs, manifest, PLE hash and table reader ---
 add_library(q4lite_core STATIC
+  ${engine_root}/src/photon/photon_file.cpp ${engine_root}/src/photon/photon_sidecar.cpp
   ${engine_root}/src/artifact/strata_reader.cpp
   ${engine_root}/src/artifact/gguf_reader.cpp
   ${engine_root}/src/artifact/dequant.cpp
@@ -159,6 +160,12 @@ target_link_libraries(strata-q4-lite PRIVATE q4lite_gpu)
 if(NOT Q4LITE_HIP)
   set_target_properties(strata-q4-lite PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
 endif()
+
+# the PHOTON sidecar reader (CPU only, no GPU, no weights): the container, the member offsets and the sidecar's
+# tensor checks against a file.  Built on demand with --target photon_sidecar_test.
+add_executable(photon_sidecar_test ${engine_root}/tests/q4lite/photon_sidecar_test.cpp)
+target_link_libraries(photon_sidecar_test PRIVATE q4lite_core)
+add_test(NAME photon_sidecar_test COMMAND photon_sidecar_test)
 
 # the prompt side of pictures (placeholder expansion, M-RoPE layout): no GPU, no weights
 enable_testing()

@@ -1,0 +1,29 @@
+member size 1377824 local 1377824
+kv 11 tensors 8
+ meta GGUF.version = ReaderField(offset=4, name='GGUF.version', parts=[memmap([3], dtype=uint32)], data=[0], types=[<GGUFValueType.UINT32: 4>])
+ meta GGUF.tensor_count = ReaderField(offset=8, name='GGUF.tensor_count', parts=[memmap([8], dtype=uint64)], data=[0], types=[<GGUFValueType.UINT64: 10>])
+ meta GGUF.kv_count = ReaderField(offset=16, name='GGUF.kv_count', parts=[memmap([8], dtype=uint64)], data=[0], types=[<GGUFValueType.UINT64: 10>])
+ meta general.architecture = ReaderField(offset=24, name='general.architecture', parts=[memmap([20], dtype=uint64), memmap([103, 101, 110, 101, 114,  97, 108,  46,  97, 114,  99, 104, 105,
+        116, 101,  99, 116, 117, 114, 10
+ meta photon.source_sha256 = ReaderField(offset=78, name='photon.source_sha256', parts=[memmap([20], dtype=uint64), memmap([112, 104, 111, 116, 111, 110,  46, 115, 111, 117, 114,  99, 101,
+         95, 115, 104,  97,  50,  53,  5
+ meta photon.chunk_size = ReaderField(offset=182, name='photon.chunk_size', parts=[memmap([17], dtype=uint64), memmap([112, 104, 111, 116, 111, 110,  46,  99, 104, 117, 110, 107,  95,
+        115, 105, 122, 101], dtype=uint8),
+ meta photon.prefix_tokens = ReaderField(offset=215, name='photon.prefix_tokens', parts=[memmap([20], dtype=uint64), memmap([112, 104, 111, 116, 111, 110,  46, 112, 114, 101, 102, 105, 120,
+         95, 116, 111, 107, 101, 110, 1
+ meta photon.rank = ReaderField(offset=251, name='photon.rank', parts=[memmap([11], dtype=uint64), memmap([112, 104, 111, 116, 111, 110,  46, 114,  97, 110, 107],
+       dtype=uint8), memmap([4], dtype=uint32), memmap([1
+ meta photon.prompt_tail_tokens = ReaderField(offset=278, name='photon.prompt_tail_tokens', parts=[memmap([25], dtype=uint64), memmap([112, 104, 111, 116, 111, 110,  46, 112, 114, 111, 109, 112, 116,
+         95, 116,  97, 105, 108,  
+ meta photon.training_steps = ReaderField(offset=319, name='photon.training_steps', parts=[memmap([21], dtype=uint64), memmap([112, 104, 111, 116, 111, 110,  46, 116, 114,  97, 105, 110, 105,
+        110, 103,  95, 115, 116, 101, 
+ meta photon.calibration = ReaderField(offset=356, name='photon.calibration', parts=[memmap([18], dtype=uint64), memmap([112, 104, 111, 116, 111, 110,  46,  99,  97, 108, 105,  98, 114,
+         97, 116, 105, 111, 110], dtype=u
+ tensor photon.chunk_down shape [np.uint64(8192), np.uint64(16)] type F32
+ tensor photon.chunk_up shape [np.uint64(16), np.uint64(2048)] type F32
+ tensor photon.converter_down shape [np.uint64(2048), np.uint64(16)] type F32
+ tensor photon.converter_up shape [np.uint64(16), np.uint64(8192)] type F32
+ tensor photon.converter_bias shape [np.uint64(2048), np.uint64(4)] type F32
+ tensor photon.embedding_rms shape [np.uint64(1)] type F32
+ tensor photon.chunk_weights shape [np.uint64(64)] type F32
+ tensor photon.converter_gate shape [np.uint64(2048), np.uint64(4)] type F32
