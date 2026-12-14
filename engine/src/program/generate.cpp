@@ -179,6 +179,8 @@
 #define NOMINMAX   // gguf_reader.hpp includes windows.h
 #endif
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/photon/photon_file.hpp"
+#include "strata/photon/photon_sidecar.hpp"
 #include "strata/core/family_layout.hpp"
 #if defined(STRATA_HAVE_HY4_FLASH)
 #include "strata/hy4flash_gguf/engine.hpp"
@@ -809,6 +811,11 @@ struct Options {
     /// from the manifest.  If Python agrees with the engine on the same `R`, the head is right and the layers
     /// are wrong; if it disagrees, the head is wrong.  Nothing else in the engine can be split that cheaply.
     std::string ple_gguf;              // the ORIGINAL second GGUF shard: the PLE table is not in the pack
+    /// PHOTON (docs/photon-investigation.md): 0 = the flag is absent (the untouched path), 1 = off, 2 = a container
+    /// file, 3 = on with no container.  The hierarchy itself is Phase B; until then a container is read, checked
+    /// and reported here and nothing else changes - `off`, like the absent flag, reaches every line below as before.
+    int photon_state = 0;
+    std::string photon_file;
     bool no_ple = false;              // explicit diagnostic ablation; never a normal inference default
     bool stream_token = false;        // R2.6 experiment: ordered work on the session stream
     bool check_logits = false;        // optional full-vocabulary finite scan
@@ -1329,6 +1336,10 @@ void usage() {
                  "                       BF16 as the checkpoint ships it; mapped host memory, no VRAM)\n"
                  "  --native-dense-gguf PATH native GDN/QSA/shared projections; repeat for each source model shard\n"
                  "  --expert-cache-cpu-order  experimental GPU expert reduction matching CPU order\n"
+                 "  --photon off|on|FILE   the PHOTON (HierGen) sidecar of a model: FILE is a .photon v1\n"
+                 "                       container.  off (the default) is the untouched path; a container is\n"
+                 "                       read, its sidecar checked and the settings reported.  The hierarchy\n"
+                 "                       itself runs from Phase B on (docs/photon-investigation.md)\n"
                  "  --max-new N          tokens to generate (default 16)\n"
                  "  --max-context N      KV/state capacity (default 4096)\n"
                  "  --rope-scaling T     extend the context past the trained one: none, linear\n"
@@ -4130,6 +4141,13 @@ int main(int argc, char** argv) {
         else if (a == "--native-head-gguf") o.native_head_gguf = next("--native-head-gguf");
         else if (a == "--embd-gguf") o.embd_gguf = next("--embd-gguf");
         else if (a == "--native-dense-gguf") o.native_dense_gguf.push_back(next("--native-dense-gguf"));
+        else if (a == "--photon") {                       // off | on | <a .photon path>
+            const std::string v = next("--photon");
+            if (v == "off" || v == "0" || v == "on" || v == "1") {
+                o.photon_state = v == "off" || v == "0" ? 1 : 3;   // 3: on, but no container yet (Phase B needs one)
+            } else if (!v.empty() && v[0] == '-' && v[1] == '-') { ++i; o.photon_state = 1; }   // "--photon" with no value
+            else { o.photon_state = 2; o.photon_file = v; }
+        }
         else if (a == "--no-capture") o.no_capture = true;
         else if (a == "--no-pool") o.no_pool = true;
         else if (a == "--sync-every-layer") o.sync_every_layer = true;
@@ -5419,6 +5437,61 @@ int main(int argc, char** argv) {
         const int n = e ? std::atoi(e) : 0;
         const long long wr = w ? std::atoll(w) : 0;
         if (n > 0 && n < o.adapt_every && wr > 0) { o.adapt_warm_every = n; o.adapt_warm_rounds = wr; }
+    }
+    // PHOTON (docs/photon-investigation.md §2.4, §3.2): `--photon off` and the absent flag take the untouched path
+    // and print nothing.  A container is opened, its sidecar checked and the whole thing reported before the model
+    // is loaded; the hierarchy runs from Phase B on, so the report ends with that fact rather than with a number.
+    if (o.photon_state == 2) {
+        strata::photon::PhotonFile pf;
+        std::string perr;
+        if (!pf.open(o.photon_file, perr)) { std::fprintf(stderr, "strata generate: photon: %s\n", perr.c_str()); return 2; }
+        const strata::photon::Member* sc = pf.sidecar();
+        std::printf("photon %s: format v%llu, %zu members, sidecar %s\n", o.photon_file.c_str(),
+                    (unsigned long long) pf.version(), pf.members().size(),
+                    sc ? sc->name.c_str() : "(none)");
+        for (const strata::photon::Member& m : pf.members())
+            std::printf("  %s offset %llu size %llu\n", m.name.c_str(), (unsigned long long) m.offset,
+                        (unsigned long long) m.size);
+        std::printf("  hierarchy: chunk %llu prefix %llu tail %llu steps %llu source %s\n",
+                    (unsigned long long) pf.hierarchy().chunk_size, (unsigned long long) pf.hierarchy().prefix_tokens,
+                    (unsigned long long) pf.hierarchy().prompt_tail_tokens,
+                    (unsigned long long) pf.hierarchy().training_steps,
+                    pf.hierarchy().source_sha256.substr(0, 16).c_str());
+        if (sc) {
+            std::vector<uint8_t> bytes;
+            if (!pf.read_member(*sc, bytes, perr)) { std::fprintf(stderr, "strata generate: photon: %s\n", perr.c_str()); return 2; }
+            const std::string sidecar_path = o.photon_file + ".hierarchy.gguf";
+            {   // the GGUF reader opens a file by name, so the member is written beside the container and checked there
+                std::ofstream out(sidecar_path, std::ios::binary | std::ios::trunc);
+                if (!out) { std::fprintf(stderr, "strata generate: photon: cannot write %s\n", sidecar_path.c_str()); return 2; }
+                out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            }
+            try {
+                strata::GgufFile g(sidecar_path);
+                strata::photon::SidecarTensors want;
+                std::string cerr;
+                const std::string why = strata::photon::check_sidecar(g, want, cerr);
+                if (!why.empty()) { std::fprintf(stderr, "strata generate: photon: %s\n", why.c_str()); return 2; }
+                strata::photon::read_sidecar(g, want);
+                std::printf("  sidecar: width %llu rank %llu chunk %llu prefix %llu, %s\n",
+                            (unsigned long long) want.width, (unsigned long long) want.rank,
+                            (unsigned long long) want.chunk, (unsigned long long) want.prefix,
+                            want.weights_are_zero ? "the published zero weights (identity path)"
+                                                  : "trained weights");
+                for (const strata::photon::Member& m : pf.members())
+                    if (m.name == "base.gguf" && !pf.hierarchy().source_sha256.empty())
+                        std::printf("  base: the container's own model, sha256 %s (the sidecar names %s)\n",
+                                    m.sha256.substr(0, 16).c_str(), pf.hierarchy().source_sha256.substr(0, 16).c_str());
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "strata generate: photon: %s: %s\n", sidecar_path.c_str(), e.what());
+                return 2;
+            }
+        }
+        std::fprintf(stderr, "strata generate: note: --photon reads the container and checks the sidecar; the "
+                             "hierarchy runs from Phase B onwards (docs/photon-investigation.md)\n");
+    } else if (o.photon_state == 3) {
+        std::fprintf(stderr, "strata generate: note: --photon on needs a container (--photon <file.photon>); "
+                             "running the plain path until one is given\n");
     }
     strata::core::layer_set_shared_early(!o.shared_late);
     if (!o.native_preset.empty()) {
