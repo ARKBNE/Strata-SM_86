@@ -257,6 +257,46 @@ checked the same way for both (`engine/src/photon/photon_sidecar.cpp`, `SIDECAR_
 covers all three cases - the format's own name, `inkling2_photon` and a refusal of another architecture - and
 passes 19/19.
 
+### 2.6 The Inkling sidecar's tensor values (2026-12-14)
+
+The same figures as §2.3's table and [`tools/photon-sidecar-values.txt`](../tools/photon-sidecar-values.txt),
+for the file of §2.5 (13,283,328 bytes, sha256 `0cb860cc…`, read with `gguf-py` 0.19.0 and NumPy):
+
+```
+meta general.architecture = [8, 15, b'inkling2_photon']
+meta photon.chunk_size = [4, 1, 512]
+meta photon.prefix_tokens = [4, 1, 16]
+meta photon.rank = [4, 1, 64]
+meta photon.prompt_tail_tokens = [4, 1, 128]
+meta photon.training_steps = [4, 1, 112]
+meta photon.source_sha256 = [8, 64, b'7899c36e69527e24400ddc9c615ca11ea83158e9790b58eeb891d5bfa7a6350c']
+meta photon.training_objective = [8, 59, b'ground-truth next-token likelihood and local reconstruction']
+sha256 0cb860cc83781acb16a184d7918c193dd3d8375479043ab338f00785b6bfcd9f
+file 13283328 bytes  data_offset 992
+tensor photon.chunk_weights [512] 2048 min 0.001137 max 0.003089 mean 0.001953
+tensor photon.salience [2304] 9216 min -0.006370 max 0.005461 mean -0.000029
+tensor photon.chunk_down [9216x64] 2359296 min -0.017020 max 0.016723 mean 0.000005
+tensor photon.chunk_up [64x2304] 589824 min -0.009743 max 0.009474 mean 0.000001
+tensor photon.converter_down [2304x64] 589824 min -0.030836 max 0.030903 mean -0.000049
+tensor photon.converter_up [64x36864] 9437184 min -0.010213 max 0.010306 mean 0.000000
+tensor photon.converter_gate [2304x16] 147456 min 0.990771 max 1.008664 mean 0.999728
+tensor photon.converter_bias [2304x16] 147456 min -0.008815 max 0.008077 mean 0.000070
+tensor photon.embedding_rms [1] 4 min 0.996909 max 0.996909 mean 0.996909
+chunk_weights sum 1.00000003 min 0.00113713
+embedding_rms 0.99690878
+all-zero tensors: 0 of 9 -> none
+```
+
+**These weights are trained, not the identity path.** None of the nine tensors is all zero, the gate sits at
+0.9997 +- 0.009 around 1.0 and the projections carry real values at the 1e-2 scale; `photon.chunk_weights`
+sums to 1.0 and `photon.salience` is a real 2304-vector. So:
+
+- acceptance condition E (real-model quality and decode speed) has a **usable sidecar**: unlike §2.3's specimen,
+  this one can answer "does the hierarchy help", and the identity check of Phase A is not its only meaning;
+- the `inkling2_photon` sidecar is the file the end-to-end run should serve, since `check_sidecar` now accepts
+  it (§2.5) and its `base.gguf` is the model the container names (`photon.source_sha256 = 7899c36e…`);
+- the shapes match §2.2's contract for a 2304-wide model: width 2304 = 36 * 64, prefix 16, chunk 512.
+
 ---
 
 ### 2.4 Which program the normal Qwen4-35B-A3B run uses
