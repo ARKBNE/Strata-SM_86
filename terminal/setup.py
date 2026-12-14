@@ -12165,7 +12165,9 @@ def photon_read(source: str, *, timeout: float = 30.0) -> dict:
     except photon_container.PhotonHeaderError as exc:
         fail(str(exc), "check the address (it is the container's own download link, not a page)")
     except (OSError, ValueError) as exc:            # a dead host, a refused range, a short read: one plain sentence
-        fail(f"cannot read {url}: {exc}", "check your internet connection and run it again" + proxy_hint())
+        if str(url).startswith(("http://", "https://")):
+            fail(f"cannot read {url}: {exc}", "check your internet connection and run it again" + proxy_hint())
+        fail(f"cannot read {url}: {exc}", "it is a path to a .photon file on this PC")
     family = header.family
     if not family:
         fail(f"the container is of {header.architecture or 'an unknown architecture'}, which Strata does not run",
@@ -12186,7 +12188,7 @@ def photon_read(source: str, *, timeout: float = 30.0) -> dict:
     return {"url": url, "header": header, "family": family, "members": _PHOTON["members"]}
 
 
-def photon_fetch(a, folder: Path, info: dict | None = None) -> dict:
+def photon_fetch(a, folder: Path, info: dict | None = None, *, download=download) -> dict:
     """Take a container's members out to `folder` and hand them to the engine.
 
     The container is one file on the server, so it is downloaded whole by setup's own `download()` (resumable, a
@@ -12200,23 +12202,36 @@ def photon_fetch(a, folder: Path, info: dict | None = None) -> dict:
         fail("no PHOTON container was read", "read one first (photon_read)")
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
-    box = folder / Path(info["url"]).name
-    box_total = box.stat().st_size if box.is_file() else 0
+    url = str(info["url"])
     box_size = header.header_bytes + header.bytes_total          # the container's own size, from its member table
     plan = photon_container.member_plan(header, folder)
     todo = sum(row["todo"] for row in plan)
     if todo:
         free = free_gb(folder)
         say(f"  {len(plan)} member(s) of the container: {todo:,} bytes to extract, {free:.0f} GB free in {folder}")
-        if free * 1e9 < todo + (box_size - box_total):
+        if free * 1e9 < todo + box_size:
             fail(f"not enough free disk space in {folder}: the members need {todo:,} bytes and the container itself "
                  f"{box_size:,}, {free:.0f} GB are free",
                  "use --models-dir on a bigger drive")
-    if box_total != box_size:
-        download(photon_member_url(info["url"]), box, box.name, expect=(box_size, None))
-        if box.stat().st_size != box_size:
-            fail(f"{box.name} is {box.stat().st_size:,} bytes, the container says {box_size:,}",
+    if url.startswith(("http://", "https://")):
+        # a container on the internet is downloaded whole by setup's own downloader (resumable, progress line,
+        # parallel connections) and the members are cut out of that copy
+        box = folder / Path(url.split("?")[0]).name
+        have = box.stat().st_size if box.is_file() else 0
+        if have != box_size:
+            download(photon_member_url(url), box, box.name, expect=(box_size, None))
+            have = box.stat().st_size
+        if have != box_size:
+            fail(f"{box.name} is {have:,} bytes, the container says {box_size:,}",
                  "run it again (the download resumes where it stopped)")
+    else:
+        # a file the person already has (a path, a file:// URL): it is read where it is, nothing is copied
+        box = Path(url[7:] if url.startswith("file://") else url)
+        if not box.is_file():
+            fail(f"not found: {box}")
+        if box.parent.resolve() != folder.resolve() and free_gb(folder) * 1e9 < todo:
+            fail(f"not enough free disk space in {folder}: the members need {todo:,} bytes, "
+                 f"{free_gb(folder):.0f} GB are free", "use --models-dir on a bigger drive")
     out = {"base": None, "sidecar": None, "bytes": todo}
     for row in plan:
         member = row["member"]
@@ -12237,6 +12252,22 @@ def photon_fetch(a, folder: Path, info: dict | None = None) -> dict:
     _PHOTON["folder"] = folder
     _PHOTON["paths"] = out
     return out
+
+
+def photon_plan_only(a, source: str) -> int:
+    """`--photon FILE_OR_URL`: read the container, say what it holds and where it would go, download nothing.
+
+    The download itself is `photon_fetch()`; this is the "check it first" half of the same work, in the shape of
+    `--inspect` (headers only, nothing installed).  Returns 0 when the container is readable and runs on this Strata,
+    2 when it is not."""
+    info = photon_read(source)
+    header = info["header"]
+    folder = Path(a.models_dir) if a.models_dir else Path(a.data_dir or ".") / "models" / info["family"]
+    say(f"  {info['family']} would be installed from it; the members go to {folder}:")
+    for m in header.members:
+        say(f"    {m.name}: {m.size:,} bytes")
+    say(f"  nothing was downloaded (--photon only reads the header; the members are taken out by an install)")
+    return 0
 
 
 def photon_run_config_note(folder: Path) -> list:
@@ -15109,6 +15140,11 @@ def main() -> int:
     ap.add_argument("--inspect", nargs="+", metavar=("SOURCE", "VARIANT"),
                     help="what a GGUF is and whether Strata runs it, from its headers only (no download): a file, a "
                          "folder, a URL, ms:owner/repo (ModelScope) or hf:owner/repo, and optionally a variant name")
+    ap.add_argument("--photon", metavar="FILE_OR_URL", default=None,
+                    help="a PHOTON container (.photon): a file, a file:// URL or a download address. Its header is "
+                         "read and what it holds is shown (the model, the HierGen sidecar, the family the container "
+                         "names) without downloading anything; the members are taken out by an install "
+                         "(--family ... --model ...) once the engine takes --photon")
     ap.add_argument("--cuda", choices=["12", "13", "auto"], default=os.environ.get("STRATA_CUDA") or None,
                     help="NVIDIA: the CUDA toolkit of this model's engine. auto (default): CUDA 13, the ready-made "
                          "engine; CUDA 12 (experimental) when a chosen card is older than CUDA 13 supports (Pascal, "
@@ -15234,6 +15270,8 @@ def main() -> int:
         os.environ["STRATA_SOURCE"] = a.source
     if a.prepare_pack:                               # an Intel Arc card: the model's pack, nothing else (no engine, no download of the model)
         return prepare_pack_only(a)
+    if a.photon:                                       # a PHOTON container: its header, nothing downloaded
+        return photon_plan_only(a, a.photon)
     if a.inspect:                                      # headers only: nothing is installed
         # strata_inspect.py lives in terminal/tools/ (the 0.2.16 layout move); the top-level tools/ is the repository's
         # own checks and packaging.  Both folders exist, and the wrong one fails with a bare "can't find the file".

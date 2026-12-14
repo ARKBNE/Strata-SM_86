@@ -8,6 +8,10 @@ from __future__ import annotations
 
 import json
 import struct
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
 
 import pytest
 
@@ -168,6 +172,54 @@ def test_a_short_container_refuses_a_member_that_is_not_whole_in_it(tmp_path):
     with pytest.raises(pc.PhotonHeaderError) as exc:
         pc.extract_member(box, h, "base.gguf", tmp_path / "base.gguf")
     assert "100" in str(exc.value)
+
+
+def test_setup_reads_a_container_and_takes_its_members_out(tmp_path):
+    """The setup half, driven through its own functions: `--photon` reads the header, `photon_fetch` cuts the members."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+
+    entries = [{"name": "base.gguf", "offset": 0, "size": 4096},
+               {"name": "hierarchy.gguf", "offset": 4096, "size": 8192}]
+    header = {**published_header(), "entries": entries}
+    box = tmp_path / "sample.photon"
+    box.write_bytes(written(header, b"B" * 4096 + b"H" * 8192))
+    info = S.photon_read(str(box))
+    assert info["family"] == "inkling-2-mini"
+    assert info["header"].base.name == "base.gguf"
+
+    seen: list = []
+    got = S.photon_fetch(None, tmp_path / "out", info,
+                         download=lambda url, dst, what=None, expect=None: seen.append(dst.name))
+    assert seen == [], "a container on the disk is read where it is: nothing is downloaded for it"
+    assert got["base"].read_bytes() == b"B" * 4096
+    assert got["sidecar"].read_bytes() == b"H" * 8192
+    assert got["base"].name == "base.gguf" and got["sidecar"].name == "hierarchy.gguf"
+
+
+def test_a_container_on_the_internet_is_downloaded_whole_first(tmp_path):
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+    entries = [{"name": "base.gguf", "offset": 0, "size": 4096},
+               {"name": "hierarchy.gguf", "offset": 4096, "size": 8192}]
+    header = {**published_header(), "entries": entries}
+    raw = written(header, b"B" * 4096 + b"H" * 8192)
+    h = pc.parse_header(raw)
+    info = {"url": "https://hf.co/owner/repo/resolve/main/sample.photon", "header": h}
+    out = tmp_path / "out"
+    seen: list = []
+
+    def fake_download(url, dst, what=None, expect=None):
+        seen.append((url, expect))
+        Path(dst).write_bytes(raw)
+
+    got = S.photon_fetch(None, out, info, download=fake_download)
+    assert seen == [(info["url"], (h.header_bytes + 4096 + 8192, None))], "the whole container, its own size as the pin"
+    assert (out / "sample.photon").is_file(), "the container itself lands beside the members"
+    assert got["base"].read_bytes() == b"B" * 4096
+    assert got["sidecar"].read_bytes() == b"H" * 8192
 
 
 def test_the_alignment_matches_the_cpp_reader():

@@ -53,12 +53,19 @@ hierarchy *sidecar* bolted onto an already trained GGUF model, read from a `.pho
 | [`strata`](engine/src/program/generate.cpp) (GGUF) | wired (`1031ed2ad`) | Qwen4-35B-A3B, report only |
 | [`strata-inkling`](engine/src/inkling2) (Inkling-2-Mini) | **not wired yet** | the **main** route; planned in [docs/photon-investigation.md](docs/photon-investigation.md) §3.5.4 |
 
-**Done** (commits `46a995246`, `a85fdb809`, `b506e70a9`, `f57a909ba`, `44679cb1b`, `1031ed2ad`):
+**Done** (commits `46a995246`, `a85fdb809`, `b506e70a9`, `f57a909ba`, `44679cb1b`, `1031ed2ad`, `a2349c0f4`):
 
 - the `.photon` v1 container reader and the HierGen sidecar checks
   ([`engine/src/photon/`](engine/src/photon), the shared `strata_photon` target, 19 CPU checks in
   [`photon_sidecar_test`](engine/tests/photon/photon_sidecar_test.cpp)), and the `--photon off|on|<file>` switch in
   the two Qwen4 programs above;
+- the same container layout read in Python
+  ([`terminal/strata_control/photon_container.py`](terminal/strata_control/photon_container.py), 16 checks in
+  [`test_photon_container.py`](terminal/tests/terminal/test_photon_container.py)) and a `setup.py --photon FILE_OR_URL`
+  that reads a container's header — the model, the sidecar, the family its `runtime.source` names, the hierarchy's
+  chunk / prefix / tail — and downloads nothing
+  (`setup.py`'s `photon_read()` / `photon_fetch()`; the members are cut out at their own offsets and checked against
+  the SHA-256 the container declares);
 - the sidecar's tensor values measured from the real Inkling file, nine tensors, none of them all zero
   ([`docs/photon-investigation.md`](docs/photon-investigation.md) §2.6,
   [`tools/photon-sidecar-values.txt`](tools/photon-sidecar-values.txt));
@@ -71,8 +78,9 @@ hierarchy *sidecar* bolted onto an already trained GGUF model, read from a `.pho
 wiring — in every program, and `--photon` in `strata-inkling`. The on-card `--photon off` identity test is planned
 for once the hierarchy runs.
 
-**The order this work is going in** (the owner's, 2026-12-14): (1) `setup.py` recognises a `.photon` URL and
-range-downloads its members with each member's SHA-256 checked, saving them and recording the sidecar's path;
+**The order this work is going in** (the owner's, 2026-12-14): (1) `setup.py` reads a `.photon` — done, `--photon`
+shows its header — and downloads it, with each member's SHA-256 checked, saving the members and recording the
+sidecar's path (the download half is written, `photon_fetch()`, and is not in a menu yet);
 (2) the CUDA hierarchy — the prefill chunking, the top-down decoder and the per-chunk KV, with the geometry read
 from the sidecar; (3) only then PHOTON in the run config. The automatic activation is deliberately last: with the
 report path alone, `--photon on|<file>` would print that PHOTON is on while doing nothing.
