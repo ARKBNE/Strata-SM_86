@@ -30,10 +30,16 @@ streams the rest from RAM/SSD — that is the working mode, not an error.
 
 ## PHOTON support (work in progress)
 
-**PHOTON** — *Parallel Hierarchical Operation for Top-down Networks*
-([arXiv:2512.20687](https://arxiv.org/abs/2512.20687)) — is a per-layer hierarchy trained on top of an already
-trained model and applied at inference. This fork is working on its HierGen side for Qwen4-35B-A3B on an RTX 3090
-(sm_86). It is **incomplete**: the reader is in, the hierarchy is not.
+**PHOTON** — *Parallel Hierarchical Operation for TOp-down Networks*
+([arXiv:2512.20687](https://arxiv.org/abs/2512.20687), Ichikawa and others, Fujitsu) — is a hierarchical
+autoregressive model: a bottom-up encoder compresses tokens into low-rate latent streams, lightweight top-down
+decoders reconstruct the fine-grained token representations in parallel, and recursive generation updates only the
+coarsest latent stream. That description is the paper's abstract, which is what was read of it here.
+
+What this fork implements is **not the paper's model but the PHOTON Rebuilt format**: HierGen inference from a
+hierarchy *sidecar* bolted onto an already trained GGUF model, read from a `.photon` container
+([`docs/photon-references.md`](docs/photon-references.md) §2). The target is Qwen4-35B-A3B on an RTX 3090 (sm_86).
+It is **incomplete**: the reader is in, the hierarchy is not.
 
 **Done** (commits `46a995246`, `a85fdb809`):
 
@@ -60,8 +66,10 @@ was measured here and its five projections are **all zero** with the gate all on
 
 **One caution from outside**: [photon-scout](https://github.com/kr4ckhe4d/photon-scout), on an AMD R9700, reports a
 bolted-on PHOTON at 0.99x - 1.08x of the plain path below 64K context, 1.42x at 128K, and document Q&A dropping from
-10/10 to 5/10. **Their hardware, their measurement**, not this repository's — but the reason Phase D's gate is a
-quality measurement and not a speed one.
+10/10 to 5/10. **Their hardware, their measurement**, not this repository's — and a reason for the decision gate of
+the plan: it measures quality (document Q&A, needle-in-a-haystack) once Phase B is done and **stops before Phase C**
+if HierGen is clearly worse
+([docs/photon-investigation.md](docs/photon-investigation.md) §3.1), rather than measuring speed.
 
 The point of the section is that a 3090-generation card is where this is being attempted, with the plan, the
 measurements and the open questions written down rather than implied. The next hands are welcome.
@@ -315,7 +323,8 @@ See `docs/MAC.md`.
 ## Credits
 
 - **Upstream engine:** [Niko1221/Strata](https://github.com/Niko1221/Strata) (MIT)
-- **PHOTON / HierGen:** the paper ([arXiv:2512.20687](https://arxiv.org/abs/2512.20687)),
+- **PHOTON / HierGen:** the paper ([arXiv:2512.20687](https://arxiv.org/abs/2512.20687), Yuma Ichikawa, Naoya Takagi,
+  Takumi Nakagawa, Yuzi Kanazawa, Akira Sakai - Fujitsu; the arXiv listing shows **CC BY-NC-ND 4.0**),
   [Fujitsu's description](https://global.fujitsu/en-global/technology/research/article/topics/202606-photon-architecture),
   the reference implementation
   [kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver)

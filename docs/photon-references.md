@@ -6,7 +6,10 @@ below. This page records **what was read, when, under which licence, and whether
 record, not a plan: the plan is in the investigation note.
 
 Read on **2026-12-14** on this PC. Where a number is quoted here it is either measured by us (and says what it was
-measured on) or marked as somebody else's measurement.
+measured on) or marked as somebody else's measurement. The paper itself is recorded as "abstract page only" below:
+the abstract text and the author list were read through the arXiv API
+(`https://export.arxiv.org/api/query?id_list=2512.20687`) and the licence line off the abstract page
+(`https://arxiv.org/abs/2512.20687`). The PDF was not read here.
 
 ---
 
@@ -14,29 +17,42 @@ measured on) or marked as somebody else's measurement.
 
 | source | what it is | what was read from it | licence | code copied |
 |---|---|---|---|---|
-| [arXiv:2512.20687](https://arxiv.org/abs/2512.20687) | the PHOTON paper | the name (*Parallel Hierarchical Operation for Top-down Networks*) and the idea: a hierarchy trained on top of an already trained model and applied at inference | arXiv (the paper's own terms) | no code copied |
+| [arXiv:2512.20687](https://arxiv.org/abs/2512.20687) | *PHOTON: Hierarchical Autoregressive Modeling for Lightspeed and Memory-Efficient Language Generation*, Yuma Ichikawa, Naoya Takagi, Takumi Nakagawa, Yuzi Kanazawa, Akira Sakai (Fujitsu), arXiv v2, 2026-01-08 | **abstract page only** (the abstract text via the arXiv API, the licence line off the page): a hierarchical autoregressive model — a bottom-up encoder compresses tokens into low-rate contextual states, lightweight top-down decoders reconstruct fine-grained token representations in parallel, and recursive generation updates only the coarsest latent stream | CC BY-NC-ND 4.0 (the arXiv listing's display) | no code copied |
 | [ACL 2026, 2026.acl-long.1778](https://aclanthology.org/2026.acl-long.1778/) | the same work, published | nothing beyond the paper above; listed so the citation is findable | ACL anthology | no code copied |
 | [Fujitsu, research article](https://global.fujitsu/en-global/technology/research/article/topics/202606-photon-architecture) | the vendor's own description | nothing that this repository depends on; listed as the primary announcement | Fujitsu's page | no code copied |
 
-The paper is the reason the feature exists here. No number in this repository comes from it: the paper does not
-describe this fork's tensors, and the sidecar's own metadata (§2.3 of the investigation note) is what the loader
-reads.
+**The paper is not the model this fork runs.** PHOTON in the paper is a hierarchical autoregressive *model*. What is
+implemented here is the **PHOTON Rebuilt format**: HierGen inference from a hierarchy sidecar attached to an
+already trained GGUF model, read from a `.photon` container (§2 below). The paper is the reason the feature exists
+here and the vocabulary it uses; no number in this repository comes from it, and the tensors, shapes and constants
+the loader reads come from the sidecar's own metadata (§2.3 of the investigation note).
 
 ## 2. PHOTON Rebuilt (the format's reference implementation)
 
 - <https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver>
 - the mirror used while reading: <https://github.com/Tritlo/fujitsu-kozuchi-photon-rebuilt-ver>
 
-**Licence: PHOTON Rebuilt Noncommercial No-Fee License 1.3** - non-commercial, no fee. See the Licensing note at the
-bottom of this page.
+**Licence: PHOTON Rebuilt Noncommercial No-Fee License 1.3** - non-commercial, no fee. Checked on 2026-12-14 in that
+repository's own `LICENSE` file
+(<https://raw.githubusercontent.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver/main/LICENSE>), whose first line
+carries the same title and version; §1 of it also states that the project is an independent reconstruction, not an
+official PHOTON implementation. See the Licensing note at the bottom of this page.
 
-| file | why it was read |
-|---|---|
-| `PHOTON-FORMAT.md` | the container: the magic `b"PHOTON1\n"`, the u64 header length, the JSON header and its 4 KiB alignment, and the member table. This is what [`tools/photon_probe.py`](../tools/photon_probe.py) parses and what [`engine/include/strata/photon/photon_file.hpp`](../engine/include/strata/photon/photon_file.hpp) reproduces. |
-| `hiergen_model.h` | the **tensor contract**: the tensor names, their shapes, and the settings (`chunk`, `prefix`, `rank`, `tail`, `steps`) with their ranges. This is the table in §2.2 of the investigation note, and it is what `check_sidecar()` in [`engine/src/photon/photon_sidecar.cpp`](../engine/src/photon/photon_sidecar.cpp) enforces. |
-| the bundled `converter.py` / `bundle.py` | the validation rules the sidecar has to satisfy - `chunk_weights` non-negative with `|sum - 1| < 1e-4`, every tensor F32, `embedding_rms > 0` - and how the container is written. |
+**What was read from it** (a list, not a table: one of the rules below contains a `|` character, which a table cell
+reads as a column boundary):
 
-**Was any of it copied?** The three files above were read for names, shapes and rules, not for text. What this
+- `PHOTON-FORMAT.md` — the container: the magic `b"PHOTON1\n"`, the u64 header length, the JSON header and its
+  4 KiB alignment, and the member table. This is what
+  [`tools/photon_probe.py`](../tools/photon_probe.py) parses and what
+  [`engine/include/strata/photon/photon_file.hpp`](../engine/include/strata/photon/photon_file.hpp) reproduces.
+- `hiergen_model.h` — the **tensor contract**: the tensor names, their shapes, and the settings (`chunk`, `prefix`,
+  `rank`, `tail`, `steps`) with their ranges. This is the table in §2.2 of the investigation note, and it is what
+  `check_sidecar()` in [`engine/src/photon/photon_sidecar.cpp`](../engine/src/photon/photon_sidecar.cpp) enforces.
+- the bundled `converter.py` / `bundle.py` — the validation rules the sidecar has to satisfy (the chunk weights are
+  non-negative and add up to 1 within `1e-4`, every tensor is F32, `embedding_rms > 0`) and how the container is
+  written.
+
+**Was any of it copied?** The three items above were read for names, shapes and rules, not for text. What this
 repository writes is [`engine/src/photon/photon_file.cpp`](../engine/src/photon/photon_file.cpp) (300 lines),
 [`photon_sidecar.cpp`](../engine/src/photon/photon_sidecar.cpp) (160),
 [`photon_file.hpp`](../engine/include/strata/photon/photon_file.hpp) (153),
@@ -118,7 +134,8 @@ Inkling-2-Mini model are not this model's - and neither was inspected in detail 
 
 This fork descends from [Niko1221/Strata](https://github.com/Niko1221/Strata), which is **MIT**
 (`notices/` and `LICENSE` at the repository root). The PHOTON Rebuilt reference implementation is under the
-**PHOTON Rebuilt Noncommercial No-Fee License 1.3**, which permits non-commercial use at no fee.
+**PHOTON Rebuilt Noncommercial No-Fee License 1.3** - non-commercial use at no fee, the version number taken from the
+first line of its `LICENSE` file, fetched 2026-12-14 - and the PHOTON paper's arXiv listing shows **CC BY-NC-ND 4.0**.
 
 This is a record of what was read, not a legal opinion. The policy this repository follows is the narrow one:
 **the reference is consulted for the specification only** - tensor names, shapes, settings, container layout - and
