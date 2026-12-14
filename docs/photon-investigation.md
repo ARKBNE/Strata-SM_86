@@ -1,8 +1,11 @@
 # PHOTON (HierGen) in Strata-SM_86 - investigation and plan
 
-Status: **Phase A is in the tree** (the container reader, the sidecar checks and the `--photon off|on|<file>`
-switch, `engine/src/photon/` + `engine/tests/q4lite/photon_sidecar_test.cpp`), Phase B waits for the owner. §3.2
-records what `--photon off` is verified against and what is still open.
+Status: **Phase A is committed** (`46a995246`, the container reader, the sidecar checks and the `--photon
+off|on|<file>` switch, `engine/src/photon/` + `engine/tests/q4lite/photon_sidecar_test.cpp`). **Step B0 is done**
+(§3.3: the reference and the expected-data generator on a fixed-seed NON-ZERO sidecar). §2.4 says which program a
+normal run uses and what that means for Phase B; §3.2 records what `--photon off` is verified against; §3.4 is the
+design sketch of Phase B. **Phase B is stopped** and resumes on its two conditions (§3 Step B): a trained, non-zero
+sidecar for Qwen4-35B-A3B, and the owner's instruction.
 
 PHOTON is *Parallel Hierarchical Operation for Top-down Networks*
 ([arXiv:2512.20687](https://arxiv.org/abs/2512.20687)), a per-layer hierarchy ("HierGen") that is trained on top of
@@ -17,53 +20,54 @@ default**.
 ### 1.1 Two programs, one family
 
 - `engine/src/program/generate.cpp` (27,342 lines) builds the `strata` program: it reads the metadata of the GGUF
-  given with `--native` (or `--model`) through `strata::GgufFile` / [`gguf_split_paths()`](engine/include/strata/artifact/gguf_split.hpp),
-  derives a family with [`model_family_from_arch()`](engine/include/strata/artifact/model_family.hpp)
+  given with `--native` (or `--model`) through `strata::GgufFile` and
+  [`gguf_split_paths()`](../engine/include/strata/artifact/gguf_split.hpp), derives a family with
+  [`model_family_from_arch()`](../engine/include/strata/artifact/model_family.hpp)
   (`Unknown, Qwen4Exp, Qwen35Moe, Hy4Flash, Inkling2Loop, Ling32Air`) and dispatches to a dedicated engine
   (`qwen35::run()`, `hy4_flash::run()`, ...). That dispatch is the single place a PHOTON route belongs: a sidecar
   is not a new family of its own, it is a *wrapper around the Qwen4Exp path*.
 - `engine/src/q4lite/q4_main.cpp` is the second program (`strata-q4-lite`), the standalone host for the `.strata
-  v1.1` builds. [`ignored_flag_arity()`](engine/src/q4lite/q4_main.cpp#L108) is the table of flags this build
+  v1.1` builds. [`ignored_flag_arity()`](../engine/src/q4lite/q4_main.cpp#L108) is the table of flags this build
   accepts but ignores; a new flag has to be declared or listed there, otherwise the parser rejects it.
 - The Python side names the files and the flags:
-  [`terminal/strata_control/qwen4_family.py`](terminal/strata_control/qwen4_family.py) (`FAMILY`,
+  [`terminal/strata_control/qwen4_family.py`](../terminal/strata_control/qwen4_family.py) (`FAMILY`,
   `ARCH="qwen4exp_q4_lite"`, `SHAPE="q4_lite"`, `GGUF_PROGRAM="strata"`, `STRATA_PROGRAM="strata-q4-lite"`,
   `ENGINE_FILE_FLAGS = {"model": "--native", "ple": "--ple-gguf", "mtp": "--mtp", "vision": "--vision",
-  "loop": "--loop-adapter"}`), [`terminal/serve/qwen4_kind.py`](terminal/serve/qwen4_kind.py)
+  "loop": "--loop-adapter"}`), [`terminal/serve/qwen4_kind.py`](../terminal/serve/qwen4_kind.py)
   (`CONFIG_KEYS = ("qwen4_mtp", "qwen4_mtp_mode", "qwen4_loop")`), and
-  [`terminal/setup.py`](terminal/setup.py) (`qwen4_gguf_prepare`, `qwen4_ext_listing`, `adopt.py` for `.strata`).
+  [`terminal/setup.py`](../terminal/setup.py) (`qwen4_gguf_prepare`, `qwen4_ext_listing`, `adopt.py` for `.strata`).
 
 ### 1.2 The forward path
 
-- [`Q4Engine`](engine/src/q4lite/q4_engine.hpp): `init(GpuModel&, EngineOptions&, PleTable*, err&)` and **one**
+- [`Q4Engine`](../engine/src/q4lite/q4_engine.hpp): `init(GpuModel&, EngineOptions&, PleTable*, err&)` and **one**
   `forward()` used for decode (N=1), the verify batch (speculative) and prefill chunks. `EngineOptions` carries
   `max_tokens, max_ctx, kv_format, slots, kv_elastic, loop_*, moe_tc_*, capture, profile`.
-- [`SessionState`](engine/include/strata/core/session.hpp): GDN recurrent state, one `QsaState*` per QSA layer,
+- [`SessionState`](../engine/include/strata/core/session.hpp): GDN recurrent state, one `QsaState*` per QSA layer,
   MoE/block scratch, `R`, the layer-range carve (`layer_lo/hi`, `qsa_ord0`), and PLE kept as *sequence* state
   (`ple_prev[2]`, `ple_token`, `ple_hist`, `PleRun ple`). `session_bytes/init/release/zero`, `session_token`,
   and the captured graphs (`session_capture`, `session_replay`, `session_replay_full`) live here.
-- [`prefill`](engine/include/strata/prefill/prefill.hpp): chunked prompt processing across all 48 layers,
+- [`prefill`](../engine/include/strata/prefill/prefill.hpp): chunked prompt processing across all 48 layers,
   `PrefillStats`, expert-cache loans. Chunk size defaults by free VRAM in the host
   (>= 20 GiB -> 1024, 14-20 -> 512, else 256).
-- [`MtpDrafter`](engine/include/strata/core/mtp.hpp): the model ships one MTP layer; dense attention over seen
+- [`MtpDrafter`](../engine/include/strata/core/mtp.hpp): the model ships one MTP layer; dense attention over seen
   cells; all 512 routed experts of the drafter are kept in VRAM (708 MB). `--spec K`, `--batch-mtp`.
-- Weights: [`q4_model.hpp`](engine/src/q4lite/q4_model.hpp) (`HcWeights`, `GdnLayer`, `AttnLayer` incl. the
+- Weights: [`q4_model.hpp`](../engine/src/q4lite/q4_model.hpp) (`HcWeights`, `GdnLayer`, `AttnLayer` incl. the
   `ix_qk` indexer, `MoeLayer`, `PleLayer`), loaded through
-  [`NativeDense::load()`](engine/include/strata/core/native_dense.hpp) (`served_names()`,
+  [`NativeDense::load()`](../engine/include/strata/core/native_dense.hpp) (`served_names()`,
   `weight_bytes_for()`, `gguf_carries_q8_hc()`).
 
 ### 1.3 `--expert-cache auto` and `--parallel`
 
 - `--expert-cache auto` sizes itself from the free VRAM at start (~3.19 MiB per slot): on this card about
   **4,300-4,500 of the 10,240 (layer, expert) slots stay resident** and the rest is streamed from pinned host
-  memory (or SSD) over PCIe. [`q4_tier.hpp`](engine/src/q4lite/q4_tier.hpp) gives
+  memory (or SSD) over PCIe. [`q4_tier.hpp`](../engine/src/q4lite/q4_tier.hpp) gives
   `expert_hot_order()` and `q4_free_device_bytes()`, and the slabs are addressed through `slab_ptrs`, so a host
   slab is read in place. This is the working mode, not an error.
 - `--parallel` / `--batch` / `--slots N` set `o.parallel`, i.e. how many sessions share the weights and the KV
   budget. `terminal/strata_control/qwen4_family.py` caps it (`PARALLEL_MAX = 64`, `PARALLEL_DEFAULT_CAP = 16`,
   `PARALLEL_ENGINE_FLOOR_GIB = 0.625` per slot).
 - Related runtime switches: `--kv-resident`, `--kv-grow`, `--vram-elastic`, `--memory-limit-mib`
-  ([`docs/VRAM_ELASTIC.md`](docs/VRAM_ELASTIC.md)).
+  ([`docs/VRAM_ELASTIC.md`](VRAM_ELASTIC.md)).
 - Consequence for PHOTON: HierGen adds a per-chunk latent cache and a bounded-attention KV pool on top of the
   existing cache. Every extra buffer competes with the expert slots, so PHOTON and `--parallel`/`--expert-cache
   auto` interact. The plan says: **measure first, and answer with an explicit error where a combination is not
@@ -81,7 +85,7 @@ References (read, not copied - see §5):
 | `kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver` (GitHub repo `gh_rebuilt_*`) | the v1 format document, `hiergen_model.h`, the licence |
 | the bundled `converter.py` / `bundle.py` shipped with the HF repository | the container writer and the sidecar validation rules |
 
-### 2.1 Container (verified from the real file, [`tools/photon_probe.py`](tools/photon_probe.py))
+### 2.1 Container (verified from the real file, [`tools/photon_probe.py`](../tools/photon_probe.py))
 
 ```
 b"PHOTON1\n"  <u64 header length>  JSON header (<= 128 KiB)  padding to a 4 KiB boundary
@@ -147,8 +151,8 @@ salience dot product, then a softmax over the resulting logits.
 
 `hierarchy.gguf` (1,377,824 bytes at offset 19,622,559,744) is fetched whole by HTTP range requests, parsed with
 `gguf-py` 0.19.0, and the temporary copy is deleted again (nothing binary is committed). Raw output:
-[`tools/photon-sidecar-dump.txt`](tools/photon-sidecar-dump.txt),
-[`tools/photon-sidecar-values.txt`](tools/photon-sidecar-values.txt).
+[`tools/photon-sidecar-dump.txt`](../tools/photon-sidecar-dump.txt),
+[`tools/photon-sidecar-values.txt`](../tools/photon-sidecar-values.txt).
 
 Measured, and it **replaces** the table of §2.2:
 
@@ -188,6 +192,42 @@ Consequences for the plan:
 
 ---
 
+### 2.4 Which program the normal Qwen4-35B-A3B run uses
+
+Measured on this PC, 2026-12-14, from the running server and the tree's own tables - not from memory.
+
+- **The server that is up now (port 11072) runs `strata`, the GGUF program - not `strata-q4-lite`.**
+  `netstat -ano | findstr 11072` gives PID 20944 (`python.exe`, `terminal/serve/server.py --engine strata --config
+  <the run config of the served model> --port 11072`), and its child (PID 6652) is the component's own program:
+  `%LOCALAPPDATA%\Strata\components\shapes\q4_lite\engine\0.1.79-windows-x86_64-cuda-cuda13\strata.exe --serve
+  --pack <the pack> --native <trunk GGUF> --native-dense-gguf <the same> --ple-gguf <the PLE shard> …`
+  So: the **`q4_lite` shape component**, the program named **`strata`**, built from
+  [`engine/src/program/generate.cpp`](../engine/src/program/generate.cpp) by
+  [`engine/CMakeLists.txt`](../engine/CMakeLists.txt) (`project(strata VERSION 0.1.75.2)`, `STRATA_GEOMETRY=q4_lite`,
+  `STRATA_Q4_OPT`), reading a **GGUF** model (`--native`, `--native-dense-gguf`, `--ple-gguf`).
+- **The rule that picks it.** [`terminal/strata_control/qwen4_family.py`](../terminal/strata_control/qwen4_family.py)
+  holds one table for the whole family: `PROGRAM_BY_SOURCE_BACKEND = {("strata","cuda"): "strata-q4-lite",
+  ("gguf","cuda"): "strata", …}`, so the program follows the **source of the model**: a `.strata` build (the owner's
+  Compact / Balanced / Ultra tiers) runs on the standalone host `strata-q4-lite`, an **Unsloth-style GGUF build runs
+  on `strata`**. This PC serves GGUF builds (Q8 / Q4 / IQ quants and the external repositories), so the normal run is
+  the `strata` program. `package_has_program()` / `PACKAGE_PROGRAMS = {"cuda": ("strata", "strata-q4-lite"), …}` says
+  both programs ship in one component folder, which is why one component serves both.
+- **Both programs are in this repository, and they are different code.** `engine/CMakeLists.txt` builds `strata`
+  (and only `add_subdirectory(tests)`, `src/split`, `src/ling32`, `src/inkling2`), while
+  [`engine/src/q4lite/`](../engine/src/q4lite) is a **standalone CMake project of its own** with its own
+  `CMakeLists.txt`, producing `strata-q4-lite`. `generate.cpp` carries the `qwen4exp` native paths
+  (`--native`, `--native-dense-gguf`, `NativeDense::load()`, the `STRATA_Q4_OPT` conditionals); `q4_main.cpp`
+  carries the `.strata v1.1` host. `q4_main.cpp`'s own header says what it is: *"strata-q4-lite: the
+  Qwen4-35B-A3B **.strata** engine"*.
+- **Consequence for PHOTON (a correction of §3's plan).** Step A put `--photon` and the sidecar reader into
+  `engine/src/q4lite`, so the flag exists in the program that the `.strata` tiers use and **not** in the program the
+  normal GGUF run uses. That is why `strata-q4-lite --model <a .gguf>` answers
+  `open: Invalid .strata magic` (§3.2): the host it was tested in reads `.strata`, while the served model is GGUF.
+  Phase B therefore has to hook the hierarchy into `generate.cpp`'s `qwen4exp` path for a normal run, and keep the
+  `q4lite` copy for the `.strata` tiers - or move the shared part into `engine/src/photon/` (already the case for the
+  loader) and call it from both. The loader is program-independent; the hook is not. Recorded here so the next phase
+  does not rediscover it.
+
 ## 3. Plan (waits for approval)
 
 Design policy:
@@ -199,7 +239,7 @@ Design policy:
   weights to a new `engine/src/photon/` module.
 - Everything new lives under `engine/src/photon/` + `engine/include/strata/photon/`, mirroring the
   `q4lite`/`hy4flash_gguf` layout and the `StrataFileReader` style of
-  [`q4_file.hpp`](engine/include/strata/q4lite/q4_file.hpp).
+  [`q4_file.hpp`](../engine/include/strata/q4lite/q4_file.hpp).
 - Phase order A-E, one commit each, **stop and report after each**.
 
 - [x] **Step A - container + sidecar loading (done, 2026-12-14).** `strata::photon::PhotonFile::open()` (magic, u64
@@ -214,10 +254,17 @@ Design policy:
   `engine/include/strata/photon/photon_file.hpp`, `engine/include/strata/photon/photon_sidecar.hpp`,
   `engine/src/q4lite/q4_main.cpp`, `engine/src/q4lite/CMakeLists.txt`,
   `engine/tests/q4lite/photon_sidecar_test.cpp`
-- [ ] **Step B - hierarchical prefill.** Chunk the prompt (`chunk = 64`, `tail = 16`), coarse latent per chunk
-  (`chunk_down/chunk_up`, log `chunk_weights`), context encoder (`converter_down/up/gate/bias`, `prefix = 4`),
-  `embedding_rms` and salience pooling. Verify: a small deterministic case against a reference implementation with
-  a stated tolerance. / Target: `engine/src/photon/hiergen_prefill.*`
+- [ ] **Step B - hierarchical prefill. NOT STARTED (owner, 2026-12-14).** Chunk the prompt (`chunk = 64`,
+  `tail = 16`), coarse latent per chunk (`chunk_down/chunk_up`, the chunk weights), context encoder
+  (`converter_down/up/gate/bias`, `prefix = 4`), `embedding_rms` and salience pooling. Verify: a small
+  deterministic case against §3.3's reference with a stated tolerance.
+  **It resumes only when both are true:**
+  1. a **trained, non-zero** HierGen sidecar for Qwen4-35B-A3B exists - obtained, or built by hand with the
+     converter's calibration (§2.2's tensor contract and §2.3's constants are what a hand-built one has to fill);
+     the published one is the identity path (§2.3), so it cannot show a quality difference;
+  2. the **owner says to start**.
+  Nothing before that is a reason to open the phase: B0's data and the design of §3.4 are ready and waiting.
+  / Target: `engine/src/photon/hiergen_prefill.*`, `engine/src/program/generate.cpp` (§2.4, §3.4)
 - [ ] **Step C - top-down decoder + per-chunk KV.** Bounded attention inside a chunk, a per-chunk KV pool,
   interaction with `SessionState`'s QSA state and `--kv-*` formats. Verify: KV budget arithmetic printed against
   the free VRAM. / Target: `engine/src/photon/*`, `engine/include/strata/core/session.hpp`
@@ -229,11 +276,15 @@ Design policy:
   untouched path. Done: the flag is parsed into `Opts::photon_state` and the only code that reads it is the report
   block in `main()`, so `off` (and the absent flag) reach the pre-PHOTON code unchanged - see §3.2. Open: the
   greedy token list over a fixed prompt, which needs the card (11072 is serving; 788 MiB free of 24,576 MiB).
-- [ ] **Step B0 - reference data generator (before Phase B).** `tests/photon/` gets a Python reference
-  implementation (written ourselves, in the manner of `photon/core.py` of `adybag14-cyber/Photon-unofficial`, not
-  copied) plus a script that produces the expected outputs for a fixed small case: the sidecar tensors, the
-  chunk weights, the pooled latents and the top-k of the final logits. That data is what Phase B's C++ parity test
-  compares against.
+- [x] **Step B0 - reference data generator (done, 2026-12-14, §3.3).** `engine/tests/photon/photon_hiergen_ref.py`:
+  a Python reference implementation written from the format's own description (in the manner of `photon/core.py` of
+  `adybag14-cyber/Photon-unofficial`, not copied from it or from the licensed `hiergen_model.h`) plus a generator
+  script for the expected outputs: a **fixed-seed NON-ZERO** random sidecar at the real shapes, the chunk weights,
+  the per-token salience scores, the pooled latents, the per-chunk `down`/`up` projections, the `topk` of the
+  pooling and the whole context encoder, with the RMS of every stage, in `expected.json`. That data is what Phase
+  B's C++ parity test will compare against. **Phase B itself does not start** (owner: no trained sidecar for
+  Qwen4-35B-A3B, so the quality gate of §3.1 cannot be measured).
+  / Target: `engine/tests/photon/photon_hiergen_ref.py`
 - [ ] **Step E - MTP, expert cache, `--parallel`.** `photon.mtp_*` when present; measure the VRAM HierGen adds
   against `--expert-cache auto` and `--parallel`, and report an explicit error for a combination that does not fit.
   / Target: `engine/include/strata/core/mtp.hpp`, `engine/src/q4lite/q4_tier.hpp`, docs
@@ -256,8 +307,9 @@ Design policy:
 
 What is checked, and what is measured on this PC (2026-12-14).
 
-- **Verified by construction.** `--photon` is only read by [`parse_args()`](../engine/src/q4lite/q4_main.cpp:222)
-  into `Opts::photon_state`, and [`main()`](../engine/src/q4lite/q4_main.cpp:354) touches it in one block: state 2
+- **Verified by construction.** `--photon` is only read by [`parse_args()`](../engine/src/q4lite/q4_main.cpp)
+  (line 222) into `Opts::photon_state`, and [`main()`](../engine/src/q4lite/q4_main.cpp) (line 354) touches it in one
+  block: state 2
   (a container) prints the container's report, state 3 (`on` without a container) prints a note, and every other
   state - the flag absent, and `off` - prints nothing and runs the code that was there before. `grep -c photon
   engine/src/q4lite/q4_main.cpp` gives **20** hits and not one of them is inside the model, the engine, the KV or
@@ -283,16 +335,101 @@ What is checked, and what is measured on this PC (2026-12-14).
 
   The `--photon off` flag is parsed before the model is opened and the model is a GGUF, not a `.strata`, so this run
   stops at the open. It shows that the flag costs nothing before the model is loaded; it is not a decode run.
-- **The greedy decode run is still open, and it needs the card.** `--ids … --gen N` prints `ids:` (the greedy token
-  list, `q4_main.cpp:733`), which is the artefact condition 3 asks for. It loads the experts first, and the card is
-  full while the 11072 server is up: 23,539 MiB used of 24,576 MiB, 788 MiB free
-  (`nvidia-smi --query-gpu=memory.used,memory.free`), `strata.exe` PID 6652. So the run is either (a) with the owner
-  stopping 11072 for a few minutes, or (b) against a second copy of the engine on a different port - which does not
-  fit either: a second copy needs its own experts. The measurement stays open until the card is free; the owner
-  decides when, since stopping 11072 is his call.
-- The reference to compare against is the committed `terminal/strata.exe` (`component:strata-q4-lite`, the same
-  q4_lite geometry) or the 11072 server's own engine component; both are the pre-PHOTON engine, so the ids of the
-  new build under `--photon off` have to equal the ids the old build prints.
+- **The on-card identity test moves to `strata` (the `generate.cpp` program). Owner's decision, 2026-12-14.**
+  A `strata-q4-lite` run proves nothing about the normal route, because §2.4 measured that a normal run does not use
+  it: the served model is a GGUF build and runs on `strata`. So the greedy comparison is **not** run on
+  `strata-q4-lite` at all - it waits until `--photon` exists in `strata` (`engine/src/program/generate.cpp`), and
+  only then is `strata --ids … --gen N` with and without `--photon off` compared token for token.
+  The card is not the obstacle any more: 11072 keeps serving (`strata.exe` PID 6652, 23,539 MiB used of 24,576,
+  788 MiB free at the time of writing) and the owner's rule is that **11072 is not stopped** for this.
+  The reference to compare against is the pre-PHOTON `strata` of the same component folder
+  (`AppData\Local\Strata\components\shapes\q4_lite\engine\…\strata.exe`), so the ids of the new build under
+  `--photon off` have to equal the ids the old build prints.
+
+### 3.3 Step B0 - the reference and its data (done, 2026-12-14)
+
+[`engine/tests/photon/photon_hiergen_ref.py`](../engine/tests/photon/photon_hiergen_ref.py): the HierGen reference
+plus the generator of the expected data, in the manner of
+[`engine/tests/q4lite/q4_attn_ref.py`](../engine/tests/q4lite/q4_attn_ref.py) (numpy/torch float64 truth, `gen` /
+`selftest` subcommands, a `manifest.json` of shapes and raw little-endian files). Written from the format's own
+description (§2.2, §2.3), not copied from `photon/core.py` or from the licensed `hiergen_model.h`.
+
+**The sidecar it runs on is a fixed-seed NON-ZERO random one** (`make_sidecar`, `default_rng(seed + i)`, one stream
+per tensor, `chunk_weights` uniform 0.5..1.5 normalised to sum 1, the gate `+ 1.0` so it is not all one, and
+`embedding_rms = 0.0084076` - the real file's own constant). §2.3 makes this a requirement, not a preference: with
+the published all-zero sidecar every projection vanishes, so a transposed axis or a wrong tensor order stays
+invisible and the test passes with any arithmetic at all.
+
+The steps of `hiergen()` and where each one takes its shape from:
+
+| step | what it computes | shape it produces |
+|---|---|---|
+| embeddings | `default_rng(seed + 999).uniform(-1, 1, (1 << 16, width))`, one row per token id | `(n, width)` |
+| chunking | `chunk` tokens per chunk, the last `tail` of the prompt kept token by token, a short last chunk zero padded | `n_chunks` |
+| pooling | `group_size = chunk / groups`, the group means, one salience score per token, a softmax over the chunk | `(groups, width)`, `(1, chunk)` |
+| projections | the group means flattened to `groups * width` through `chunk_down` `(width * 4, rank)` and back through `chunk_up` `(rank, width)` | `(rank,)`, `(width,)` |
+| context | every chunk's latents through `converter_down` `(width, rank)` and `converter_up` `(rank, width * prefix)`, gated by `converter_gate` and `converter_bias` with `prefix_gain`, scaled by `embedding_rms`, RMS-normed | `(width, prefix)` → the `prefix`-long context |
+
+Every intermediate carries the shape it has, and every step `assert`s it, so a disagreement says **which** step
+disagrees. `pooling_slope` and `prefix_gain` come from `photon.calibration`, as §2.3 says they must.
+
+**Measured:**
+
+| command | result |
+|---|---|
+| `python -X utf8 -I engine/tests/photon/photon_hiergen_ref.py selftest` | 3 / 3 checks passed |
+| `… gen --out engine/build-photon/photon_ref --tokens 48` (64 / 4 / 8 / 2 / 2) | 6 chunks, `group_size` 2, `weights_sum` 1.0, ctx `[-1.043961, 1.192534]`, `embeddings.f32` (6, 8, 64) rms 0.579158 |
+| `… gen --out engine/build-photon/photon_ref_real --real --tokens 300` (2048 / 16 / 64 / 4 / 16) | 5 chunks, `group_size` 16, ctx `[0.09313, -1.908438, 0.058569, 0.099184]`, tensor shapes `(64,) (8192,16) (16,2048) (2048,16) (16,8192) (2048,4) (2048,4) (1,)`, `embeddings.f32` (5, 64, 2048) rms 0.558443 |
+
+The third check is the one that matters: **transposing `photon.chunk_up` changes the answer**, which an all-zero
+sidecar would not. The generated files are `sidecar.gguf` (GGUF v3, this repository's own layout, the settings as
+U32 metadata so `meta_u64` can read them), one `photon.*.f32` per tensor, `tokens.i32`, `embeddings.f32` (the rows
+the reference used, so a C++ run reads them instead of rebuilding a table and hoping), `expected.json` (every
+intermediate) and `manifest.json` (shapes, seed, `rel_l2 1e-5`, `max_abs 1e-4`). Both output folders are under
+`engine/build-photon/`, which is git-ignored.
+
+**Not done in B0, by the owner's decision:** the C++ side does not read these files yet (no parity test runs
+against them), and Phase B (the hierarchical prefill) does not start - there is no trained sidecar for
+Qwen4-35B-A3B, so the quality gate of §3.1 cannot be measured. Phase B resumes when §3 Step B's two conditions hold.
+
+### 3.4 Design sketch for Phase B (no code yet, owner's request of 2026-12-14)
+
+Two things are written down so that Phase B starts from a decision instead of from a blank page. Neither is
+approved work; both are proposals.
+
+**a. The sidecar / container loader becomes one library, called from both programs.**
+
+Today the loader is `engine/src/photon/{photon_file,photon_sidecar}.cpp` and it is compiled into
+`engine/src/q4lite`'s own CMake target only, because that is where Step A was wired (§2.4). The proposal:
+
+- one CMake target, `strata_photon`, from `engine/src/photon/`, built from the same sources the
+  `photon_sidecar_test` checks already cover - no new code, only a target of its own;
+- `engine/src/q4lite/CMakeLists.txt` links it instead of listing the two `.cpp` files (its target compiles them
+  today);
+- `engine/CMakeLists.txt` adds `add_subdirectory(src/photon)` next to `src/split`, `src/ling32` and
+  `src/inkling2`, and links the target into the `strata` program - the one a normal run uses;
+- the interface stays the one Phase A fixed and `check_sidecar` already enforces: `PhotonFile::open()`,
+  `read_member()`, `check_sidecar()`, `read_sidecar()`, `sidecar_report()`. Both programs then print the same
+  report, so `--photon <file> --info` reads the same lines whichever program runs it. That is what makes the two
+  routes testable against each other instead of against memory.
+
+What this does NOT do: share the *arithmetic*. The hierarchy itself (chunking, pooling, the projections) stays one
+module in `engine/src/photon/` that both programs call, so `--photon off` means the same thing in either.
+
+**b. Where `generate.cpp`'s `qwen4exp` path would be hooked.** The line numbers are from the tree of 2026-12-14 in a
+27,000-line file: they are a map, not a contract.
+
+| hook | what is there | what HierGen needs |
+|---|---|---|
+| prompt chunking | `Opts::prefill_chunk` / `prefill_auto` (parsing around 4210, the chunk search around 25440-25600), `strata::prefill::Prefill::init()` around 25744, `PrefillStats` around 25860 | the sidecar's `chunk = 64` is a different number from the prompt chunk, so the hierarchy runs on its own grid inside a prompt chunk and the two must not be confused. The VRAM question of §4 is priced per prompt chunk: that is where a per-chunk latent cache has to be added |
+| the running state | `strata::core::SessionState ss` (around 6531), captured through `session_capture` (around 11230), `session_capture_token` (around 11759), `session_token` (around 25939) | the per-chunk latent cache and the bounded-attention pool are per-session state: beside the QSA and GDN state, under the same layer carve a split uses, and `session_bytes` has to price them or `--expert-cache auto` sizes itself against a cache that does not exist |
+| KV | `--kv` / `--kv-resident` / `--kv-grow`, `strata::core::ExpertCache`, the QSA K/V handling inside the session | a per-chunk KV pool competes with the expert slots on the same card (§1.3). Phase E's rule applies: a combination that does not fit answers with an explicit error naming the switches |
+| the decode loop | the serial decode window (around 23094-24250) and the pipelined `--pipeline-windows` variant (around 23218), with `session_replay` around 11568 | the top-down decode (Phase C) has to sit below BOTH loops, or a hook is right half of the time |
+| the switch | the option table (around 875-1400) and the usage text | `--photon off|on|<file>` as it exists in [`q4_main.cpp`](../engine/src/q4lite/q4_main.cpp), declared where this program's parser accepts it |
+
+The order this gives: (1) the shared loader target of a., (2) `--photon` in `generate.cpp` with the report block,
+still off by default, (3) the identity test of §3.2 on `strata`, (4) the hierarchy module and the parity test
+against §3.3's `expected.json`. Steps 1-3 need no trained sidecar; step 4 does.
 
 Verification deliverables (whole PHOTON work): one script per check, a results table (prefill/decode tok/s at
 8K/32K/64K/128K, on vs off, measured on this card), and a final honest report of where PHOTON helped and where it
