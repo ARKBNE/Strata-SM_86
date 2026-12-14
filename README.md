@@ -31,7 +31,9 @@ streams the rest from RAM/SSD — that is the working mode, not an error.
 ## PHOTON support (work in progress)
 
 **PHOTON** — *Parallel Hierarchical Operation for TOp-down Networks*
-([arXiv:2512.20687](https://arxiv.org/abs/2512.20687), Ichikawa and others, Fujitsu) — is a hierarchical
+([arXiv:2512.20687](https://arxiv.org/abs/2512.20687), Yuma Ichikawa and others, of Fujitsu's Artificial
+Intelligence Research Institute — the arXiv listing names no affiliation; that one is from
+[docs/photon-references.md](docs/photon-references.md) §1) — is a hierarchical
 autoregressive model: a bottom-up encoder compresses tokens into low-rate latent streams, lightweight top-down
 decoders reconstruct the fine-grained token representations in parallel, and recursive generation updates only the
 coarsest latent stream. That description is the paper's abstract, which is what was read of it here.
@@ -46,7 +48,7 @@ It is **incomplete**: the reader is in, the hierarchy is not.
 - the `.photon` v1 container reader and the HierGen sidecar checks
   ([`engine/src/photon/`](engine/src/photon), 14 CPU checks in
   [`photon_sidecar_test`](engine/tests/q4lite/photon_sidecar_test.cpp)), and a `--photon off|on|<file>` switch
-  that defaults to `off`;
+  that defaults to `off` **(in `strata-q4-lite` only** — the `.strata` host; see *Not done* below**)**;
 - a Python reference implementation of the hierarchy and an expected-data generator over a **fixed-seed non-zero
   random sidecar** ([`engine/tests/photon/photon_hiergen_ref.py`](engine/tests/photon/photon_hiergen_ref.py),
   `selftest` 3/3). A zero sidecar is not usable as a reference: every projection vanishes, so a transposed axis stays
@@ -324,7 +326,8 @@ See `docs/MAC.md`.
 
 - **Upstream engine:** [Niko1221/Strata](https://github.com/Niko1221/Strata) (MIT)
 - **PHOTON / HierGen:** the paper ([arXiv:2512.20687](https://arxiv.org/abs/2512.20687), Yuma Ichikawa, Naoya Takagi,
-  Takumi Nakagawa, Yuzi Kanazawa, Akira Sakai - Fujitsu; the arXiv listing shows **CC BY-NC-ND 4.0**),
+  Takumi Nakagawa, Yuzi Kanazawa, Akira Sakai — the listing shows no affiliation, and Yuma Ichikawa is the Fujitsu
+  researcher named in PHOTON Rebuilt's own README; the arXiv listing shows **CC BY-NC-ND 4.0**),
   [Fujitsu's description](https://global.fujitsu/en-global/technology/research/article/topics/202606-photon-architecture),
   the reference implementation
   [kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver)

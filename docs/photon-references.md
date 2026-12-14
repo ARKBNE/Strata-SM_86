@@ -17,9 +17,16 @@ the abstract text and the author list were read through the arXiv API
 
 | source | what it is | what was read from it | licence | code copied |
 |---|---|---|---|---|
-| [arXiv:2512.20687](https://arxiv.org/abs/2512.20687) | *PHOTON: Hierarchical Autoregressive Modeling for Lightspeed and Memory-Efficient Language Generation*, Yuma Ichikawa, Naoya Takagi, Takumi Nakagawa, Yuzi Kanazawa, Akira Sakai (Fujitsu), arXiv v2, 2026-01-08 | **abstract page only** (the abstract text via the arXiv API, the licence line off the page): a hierarchical autoregressive model — a bottom-up encoder compresses tokens into low-rate contextual states, lightweight top-down decoders reconstruct fine-grained token representations in parallel, and recursive generation updates only the coarsest latent stream | CC BY-NC-ND 4.0 (the arXiv listing's display) | no code copied |
+| [arXiv:2512.20687](https://arxiv.org/abs/2512.20687) | *PHOTON: Hierarchical Autoregressive Modeling for Lightspeed and Memory-Efficient Language Generation*, Yuma Ichikawa, Naoya Takagi, Takumi Nakagawa, Yuzi Kanazawa, Akira Sakai, arXiv v2, 2026-01-08. **No affiliation is shown on the arXiv page** - see the note under the table. | **abstract page only** (the abstract text via the arXiv API, the licence line off the page): a hierarchical autoregressive model — a bottom-up encoder compresses tokens into low-rate contextual states, lightweight top-down decoders reconstruct fine-grained token representations in parallel, and recursive generation updates only the coarsest latent stream | CC BY-NC-ND 4.0 (the arXiv listing's display) | no code copied |
 | [ACL 2026, 2026.acl-long.1778](https://aclanthology.org/2026.acl-long.1778/) | the same work, published | nothing beyond the paper above; listed so the citation is findable | ACL anthology | no code copied |
-| [Fujitsu, research article](https://global.fujitsu/en-global/technology/research/article/topics/202606-photon-architecture) | the vendor's own description | nothing that this repository depends on; listed as the primary announcement | Fujitsu's page | no code copied |
+| [Fujitsu, research article](https://global.fujitsu/en-global/technology/research/article/topics/202606-photon-architecture) | the vendor's own description | the announcement only. It did **not** yield an author affiliation on 2026-12-14: fetching it from here returned a Vercel security page, so no sentence of it is quoted below | Fujitsu's page | no code copied |
+
+**On the authors' affiliation**: the arXiv API and the abstract page list the five names and no institution, so no
+affiliation is claimed for any of them here. The one that is known is Yuma Ichikawa, and the source for it is
+PHOTON Rebuilt's own README (<https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver>), read 2026-12-14,
+which opens: *"Dr. Yuma Ichikawa of Fujitsu's Artificial Intelligence Research Institute granted permission to
+publish this independent implementation for noncommercial, no-fee use only."* Nothing else in this repository
+attributes a person to an institution.
 
 **The paper is not the model this fork runs.** PHOTON in the paper is a hierarchical autoregressive *model*. What is
 implemented here is the **PHOTON Rebuilt format**: HierGen inference from a hierarchy sidecar attached to an
@@ -111,7 +118,8 @@ An evaluation of PHOTON added after training, on an **AMD R9700**. Its numbers, 
 
 **These are its numbers on its hardware, not this repository's.** Nothing here has been re-measured, and the 3090
 runs of this fork have no PHOTON decode measurement at all yet (§3.2 of the investigation note). The method -
-document Q&A and a needle-in-a-haystack, on and off - is what Phase D's quality gate copies.
+document Q&A and a needle-in-a-haystack, on and off - is what the decision gate after Phase B copies (§3.1 of the
+investigation note).
 
 ## 6. Public sidecars with trained weights (both are Inkling-2-Mini)
 
