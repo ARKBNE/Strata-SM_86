@@ -19,8 +19,11 @@
 #include "ink_serve.h"
 #include "ink_tail_kl.h"
 #include "ink_vision.h"
+#include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/device_error_exit.hpp"
 #include "strata/core/volta_forever.hpp"
+#include "strata/photon/photon_file.hpp"
+#include "strata/photon/photon_sidecar.hpp"
 #if defined(__linux__) && defined(INKLING_ENABLE_HIP)
 #include "strata/platform/numa_balancing.hpp"
 #endif
@@ -1067,6 +1070,13 @@ int main(int argc, char** argv) {
     bool slot_cache_given = false;
     std::string info_file, export_file, export_dir, kld_ref, dump_ref, prompt_ids_str;
     std::string tkl_corpus, tkl_cfgs, tkl_out, tkl_only, tgen_in, tgen_out, tgen_stop, tkl_calib, turbo_preset;
+    /// PHOTON (docs/photon-investigation.md §3.5.4): 0 = the flag is absent (the untouched path), 1 = off,
+    /// 2 = a container file, 3 = on with no container.  The same shape `strata` (generate.cpp) and the
+    /// q4lite host use; the hierarchy itself is Phase B, so until then a container is read, its sidecar
+    /// checked and reported, and nothing else changes.  `off`, like the absent flag, reaches every line
+    /// below as before.
+    int photon_state = 0;
+    std::string photon_file;
     bool fast_kernels_flag = false;   // --fast-kernels: the card's opt-in fast kernel set (STRATA_INK_FAST_KERNELS=1)
     int tkl_chunk = 2048;
     int bench_prompt = 64, bench_gen = 32, spec_check_n = 0, ring_check_stride = 0, batch_check_n = 0;
@@ -1121,6 +1131,12 @@ int main(int argc, char** argv) {
             tkl_calib = next();
         } else if (a == "--tail-only") {
             tkl_only = next();
+        } else if (a == "--photon") {                            // off | on | <a .photon path>
+            const std::string v = next();
+            if (v == "off" || v == "0" || v == "on" || v == "1") {
+                photon_state = (v == "off" || v == "0") ? 1 : 3;   // 3: on, but no container yet (Phase B needs one)
+            } else if (!v.empty() && v[0] == '-' && v[1] == '-') { photon_state = 1; }   // "--photon" with no value
+            else { photon_state = 2; photon_file = v; }
         } else if (a == "--native" || a == "--model") {
             cfg.model_path = next();
         } else if (a == "--vision") {
@@ -1260,6 +1276,11 @@ int main(int argc, char** argv) {
                    "  --bench --native PATH [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--ep-split F] [--vram-experts-gb F] [--ram-experts-gb F] [--ssd-experts] [--vram-reserve-mib N] [--cpu-threads N] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--prompt-len N] [--gen N]\n"
                    "  --turbo | --turbo-max   opt-in speed presets (answers differ slightly; CUDA, HIP, Intel Arc B-series; see docs/INKLING_TURBO.md)\n"
                    "  --fast-kernels   this GPU's opt-in fast kernel set, the faster mode (answers differ slightly; STRATA_INK_FAST_KERNELS=1). HIP Radeon AI PRO R9700: Q8 trunk, GQA4 attention, K-coalesced MoE, Q4 unembed screen, DFlash 2 fast path, candidate rows. The default keeps the 0.2.23 answers with 512-token prompt steps above 4 slots or when VRAM is short. Any other GPU: one line, nothing changes\n"
+                   "  --photon off|on|FILE   the PHOTON (HierGen) sidecar of a model: FILE is a .photon v1\n"
+                   "                       container.  off (the default) is the untouched path; a container is\n"
+                   "                       read, its sidecar checked and the settings reported, the way the\n"
+                   "                       `strata` program does it.  The hierarchy itself runs from Phase B\n"
+                   "                       on (docs/photon-investigation.md §3.5.4)\n"
                    "  --kld-eval REF.bin --native PATH\n"
                    "  --kv auto (the default): NVIDIA fp8 (half the bytes of fp16); AMD fp16, fp8 from 16 slots on a card of 36 GiB or less; Mac fp16; Intel fp16, fp8 from 16 slots. fp8 is --kv fp8 anywhere; k8v8 (int8 K and V, the bytes of fp8) and k8v4 (4-bit V) only when asked for (NVIDIA / CPU). An explicit --kv always wins. The start-up line [kv] says what was chosen and why.\n"
                    "  --kv-prealloc   (NVIDIA, one slot) map the K/V of the whole context the card holds (at most --max-context) at start-up so nothing grows while a request runs; the start refuses, with a message, if the mapping fails (STRATA_INK_KV_PREALLOC=1). Without it the K/V grows through virtual memory with no copy, and the context is set to what the card holds once the drafter is loaded.\n"
@@ -1382,6 +1403,65 @@ int main(int argc, char** argv) {
         fprintf(stderr, "[inkling] --layer-split %s is ignored: only the CUDA engine splits the layers over several cards (with --gpus N the SYCL and HIP engines share the experts, --ep-split)\n",
                 cfg.bopts.layer_split.c_str());
 #endif
+
+    // PHOTON (docs/photon-investigation.md §3.5.4): `--photon off` and the absent flag take the untouched
+    // path and print nothing.  A container is opened, its sidecar checked and the whole thing reported
+    // before the model is loaded, the way the `strata` program does it.  The hierarchy runs from Phase B
+    // on, so the report ends with that fact rather than with a number.  It sits with the other read-only
+    // commands: the report needs no card and no model, so `--info` and `--selfcheck` answer the same way
+    // with or without a container.
+    if (photon_state == 2) {
+        strata::photon::PhotonFile pf;
+        std::string perr;
+        if (!pf.open(photon_file, perr)) { fprintf(stderr, "strata-inkling: photon: %s\n", perr.c_str()); return 2; }
+        const strata::photon::Member* sc = pf.sidecar();
+        printf("photon %s: format v%llu, %zu members, sidecar %s\n", photon_file.c_str(),
+               (unsigned long long) pf.version(), pf.members().size(),
+               sc ? sc->name.c_str() : "(none)");
+        for (const strata::photon::Member& m : pf.members())
+            printf("  %s offset %llu size %llu\n", m.name.c_str(), (unsigned long long) m.offset,
+                   (unsigned long long) m.size);
+        printf("  hierarchy: chunk %llu prefix %llu tail %llu steps %llu source %s\n",
+               (unsigned long long) pf.hierarchy().chunk_size, (unsigned long long) pf.hierarchy().prefix_tokens,
+               (unsigned long long) pf.hierarchy().prompt_tail_tokens,
+               (unsigned long long) pf.hierarchy().training_steps,
+               pf.hierarchy().source_sha256.substr(0, 16).c_str());
+        if (sc) {
+            std::vector<uint8_t> bytes;
+            if (!pf.read_member(*sc, bytes, perr)) { fprintf(stderr, "strata-inkling: photon: %s\n", perr.c_str()); return 2; }
+            const std::string sidecar_path = photon_file + ".hierarchy.gguf";
+            {   // the GGUF reader opens a file by name, so the member is written beside the container and checked there
+                std::ofstream out(sidecar_path, std::ios::binary | std::ios::trunc);
+                if (!out) { fprintf(stderr, "strata-inkling: photon: cannot write %s\n", sidecar_path.c_str()); return 2; }
+                out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            }
+            try {
+                strata::GgufFile g(sidecar_path);
+                strata::photon::SidecarTensors want;
+                std::string cerr;
+                const std::string why = strata::photon::check_sidecar(g, want, cerr);
+                if (!why.empty()) { fprintf(stderr, "strata-inkling: photon: %s\n", why.c_str()); return 2; }
+                strata::photon::read_sidecar(g, want);
+                printf("  sidecar: width %llu rank %llu chunk %llu prefix %llu, %s\n",
+                       (unsigned long long) want.width, (unsigned long long) want.rank,
+                       (unsigned long long) want.chunk, (unsigned long long) want.prefix,
+                       want.weights_are_zero ? "the published zero weights (identity path)"
+                                             : "trained weights");
+                for (const strata::photon::Member& m : pf.members())
+                    if (m.name == "base.gguf" && !pf.hierarchy().source_sha256.empty())
+                        printf("  base: the container's own model, sha256 %s (the sidecar names %s)\n",
+                               m.sha256.substr(0, 16).c_str(), pf.hierarchy().source_sha256.substr(0, 16).c_str());
+            } catch (const std::exception& e) {
+                fprintf(stderr, "strata-inkling: photon: %s: %s\n", sidecar_path.c_str(), e.what());
+                return 2;
+            }
+        }
+        fprintf(stderr, "strata-inkling: note: --photon reads the container and checks the sidecar; the "
+                        "hierarchy runs from Phase B onwards (docs/photon-investigation.md)\n");
+    } else if (photon_state == 3) {
+        fprintf(stderr, "strata-inkling: note: --photon on needs a container (--photon <file.photon>); "
+                        "running the plain path until one is given\n");
+    }
 
     if (mode_info) return cmd_info(info_file, cfg.vision_path, cfg.bopts.dspark_path);
     if (mode_export) return cmd_export_tokenizer(export_file, export_dir);

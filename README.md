@@ -51,14 +51,15 @@ hierarchy *sidecar* bolted onto an already trained GGUF model, read from a `.pho
 |---|---|---|
 | [`strata-q4-lite`](engine/src/q4lite) (`.strata` v1.1) | wired (`46a995246`) | Qwen4-35B-A3B, report only |
 | [`strata`](engine/src/program/generate.cpp) (GGUF) | wired (`1031ed2ad`) | Qwen4-35B-A3B, report only |
-| [`strata-inkling`](engine/src/inkling2) (Inkling-2-Mini) | **not wired yet** | the **main** route; planned in [docs/photon-investigation.md](docs/photon-investigation.md) §3.5.4 |
+| [`strata-inkling`](engine/src/inkling2) (Inkling-2-Mini) | wired (this session) | the **main** route; the plan and the hooks are in [docs/photon-investigation.md](docs/photon-investigation.md) §3.5.4 |
 
-**Done** (commits `46a995246`, `a85fdb809`, `b506e70a9`, `f57a909ba`, `44679cb1b`, `1031ed2ad`, `a2349c0f4`):
+**Done** (commits `46a995246`, `a85fdb809`, `b506e70a9`, `f57a909ba`, `44679cb1b`, `1031ed2ad`, `a2349c0f4`, and this
+session's `strata-inkling` wiring):
 
 - the `.photon` v1 container reader and the HierGen sidecar checks
   ([`engine/src/photon/`](engine/src/photon), the shared `strata_photon` target, 19 CPU checks in
   [`photon_sidecar_test`](engine/tests/photon/photon_sidecar_test.cpp)), and the `--photon off|on|<file>` switch in
-  the two Qwen4 programs above;
+  all three programs above;
 - the same container layout read in Python
   ([`terminal/strata_control/photon_container.py`](terminal/strata_control/photon_container.py), 16 checks in
   [`test_photon_container.py`](terminal/tests/terminal/test_photon_container.py)) and a `setup.py --photon FILE_OR_URL`
@@ -75,8 +76,7 @@ hierarchy *sidecar* bolted onto an already trained GGUF model, read from a `.pho
   invisible.
 
 **Not done**: Phases B and later — hierarchical prefill, the top-down decoder, the generation loop and the server
-wiring — in every program, and `--photon` in `strata-inkling`. The on-card `--photon off` identity test is planned
-for once the hierarchy runs.
+wiring — in every program. The on-card `--photon off` identity test is planned for once the hierarchy runs.
 
 **The order this work is going in** (the owner's, 2026-12-14): (1) `setup.py` reads a `.photon` — done, `--photon`
 shows its header — and downloads it, with each member's SHA-256 checked, saving the members and recording the

@@ -180,6 +180,27 @@ add_executable(strata-inkling
   ${CMAKE_CURRENT_SOURCE_DIR}/ink_main.cpp
 )
 target_link_libraries(strata-inkling PRIVATE strata_inkling_core)
+
+# ---- PHOTON (--photon off|on|<file>, docs/photon-investigation.md §3.5.4) ---------------------------------------
+# `strata-inkling` is the main route for a PHOTON Inkling model, and it reads a container the way the `strata`
+# program and the q4lite host do - the same two translation units, the same check_sidecar / read_sidecar - so the
+# three cannot drift apart on the tensor names, the shapes or the accepted architectures.
+#
+# The target is declared here in the same guarded way engine/CMakeLists.txt does it for the tests, and it keeps the
+# name the GPU macro's declaration uses, so all three share one target and one set of sources.  The macro runs
+# before this add_subdirectory (its call sits higher up in engine/CMakeLists.txt), and the test block below it
+# (`STRATA_BUILD_TESTS AND NOT TARGET strata_photon`) then finds it already declared and does nothing.
+if(NOT TARGET strata_photon)
+  add_library(strata_photon STATIC
+    ${_ink_engine_root}/src/photon/photon_file.cpp
+    ${_ink_engine_root}/src/photon/photon_sidecar.cpp
+  )
+  target_include_directories(strata_photon PUBLIC ${_ink_engine_root}/include)
+  if(TARGET strata_warnings)
+    target_link_libraries(strata_photon PUBLIC strata_warnings)
+  endif()
+endif()
+target_link_libraries(strata-inkling PRIVATE strata_photon)
 if(COMMAND strata_utf8_manifest)
   strata_utf8_manifest(strata-inkling)
 endif()
