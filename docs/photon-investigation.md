@@ -2,10 +2,12 @@
 
 Status: **Phase A is committed** (`46a995246`, the container reader, the sidecar checks and the `--photon
 off|on|<file>` switch, `engine/src/photon/` + `engine/tests/q4lite/photon_sidecar_test.cpp`). **Step B0 is done**
-(§3.3: the reference and the expected-data generator on a fixed-seed NON-ZERO sidecar). §2.4 says which program a
-normal run uses and what that means for Phase B; §3.2 records what `--photon off` is verified against; §3.4 is the
-design sketch of Phase B. **Phase B is stopped** and resumes on its two conditions (§3 Step B): a trained, non-zero
-sidecar for Qwen4-35B-A3B, and the owner's instruction.
+(§3.3: the reference and the expected-data generator on a fixed-seed NON-ZERO sidecar). **The sidecar probe is
+settled** (§2.5: `gguf-py` reads both published sidecars completely, the fixed header layout is written down and
+verified by three consistency checks, and `check_sidecar` accepts both architecture names). §2.4 says which
+program a normal run uses and what that means for Phase B; §3.2 records what `--photon off` is verified against;
+§3.4 is the design sketch of Phase B. **Phase B is stopped** and resumes on its two conditions (§3 Step B): a
+trained, non-zero sidecar for Qwen4-35B-A3B, and the owner's instruction.
 
 PHOTON is *Parallel Hierarchical Operation for Top-down Networks*
 ([arXiv:2512.20687](https://arxiv.org/abs/2512.20687)), a per-layer hierarchy ("HierGen") that is trained on top of
@@ -185,10 +187,75 @@ Consequences for the plan:
    cannot be measured with it. A trained sidecar is a prerequisite for Phases B-E and is an owner decision.
 3. `pooling_slope = -0.35` and `prefix_gain = 1.0` are calibration constants that a Phase B implementation needs
    (they are in the metadata, not in the tensors), so the loader must read `photon.calibration` too.
-4. `tools/photon_probe.py` still cannot parse a member's own GGUF header (`hierarchy.gguf: header not readable`);
-   the dump above comes from `gguf-py`. The probe is kept for the container header and the `runtime` manifest only.
+4. `tools/photon_probe.py` reads a member's own GGUF header (§2.5): both published sidecars parse with the one
+   fixed layout below, over HTTP range requests, without downloading a member.
 5. The **base model is `Qwen4-35B-A3B-FP8`** (the repository's tag). On this card the served models are the
    Q8 / Q4 builds, so the FP8 bundle is a format reference, not the run target.
+
+### 2.5 The sidecar's GGUF header - the fixed layout (S-probe, 2026-12-14)
+
+The owner's instruction for the sidecar probe: read the real file with `gguf-py` first; if that fails, treat the
+file as a non-standard GGUF and parse a **measured, fixed** layout - no width brute force - and verify the result
+against the file itself.
+
+**What was read** (all four by HTTP range requests, no whole-file download):
+
+| file | member | bytes | sha256 | read with |
+|---|---|---|---|---|
+| <https://huggingface.co/Kiyo1130/Inkling2-mini-unlock-PHOTON/resolve/main/Inkling2-mini-unlock-PHOTON.photon> | `hierarchy.gguf` (offset 17629761536) | 13,283,328 | `0cb860cc…` | `gguf-py` 0.19.0 `GGUFReader`, and the fixed layout below |
+| the same container | `base.gguf` | 17,629,760,704 | `7899c36e…` | header only (`tools/photon_probe.py`) |
+| <https://huggingface.co/NDTNHT4/Qwen4-35B-A3B-FP8-Abliterated-IQ4_XS-PHOTON/resolve/main/Qwen4-35B-A3B-FP8-Abliterated-IQ4_XS.photon> | `hierarchy.gguf` (offset 19622559744) | 1,377,824 | `38018038…` | `gguf-py` 0.19.0 `GGUFReader`, and the fixed layout below |
+| the same container | `base.gguf` | 19,622,558,304 | `c92d0c24…` | header only |
+
+Both member copies were fetched to `build/photon-hier/hierarchy.gguf` and
+`build/photon-hier/hierarchy-qwen4.gguf` (gitignored) and their sha256 matched the container entry.
+
+**gguf-py reads both files completely.** `GGUFReader` on the Inkling member gives 8 metadata fields and 9
+tensors, every tensor's data inside the file, `data_offset = 992`; on the Qwen4 member 11 fields and 8 tensors,
+`data_offset = 1280`. So item 1 of the instruction is satisfied and the fixed layout is written down as a
+description of what those readers see, not as a fallback.
+
+**The layout** (little endian; `tools/photon_probe.py` parses exactly this, `build/photon-hier/check_layout.py`
+walks it byte for byte and compares every entry with `gguf-py`):
+
+```
+magic "GGUF" | u32 version (3) | u64 n_tensors | u64 n_kv
+metadata, n_kv entries:   u64 name length | name | u32 value type | value
+    4 = uint32:  four bytes
+    8 = string:  u64 byte count | bytes
+    1 = array:   u32 element type | u64 element count, and NO payload - the values are tensor data
+tensor infos, n_tensors entries:
+    u64 name length | name | u32 n_dims | u64 dims[n_dims] | u32 ggml type | u64 data offset
+padding to a 32-byte boundary, then the tensor data
+```
+
+Measured on the Inkling member: the eight metadata entries run from byte 24 to **461**
+(`general.architecture = inkling2_photon`, `photon.chunk_size = 512`, `prefix_tokens = 16`, `rank = 64`,
+`training_steps = 112`, `prompt_tail_tokens = 128`, `source_sha256`, `training_objective`); the nine tensor
+infos run from **461 to 966** and the tensor data starts at **992**. The Qwen4 member has the same layout with
+eight metadata entries, eight tensors and data at **1280**.
+
+**The three consistency checks** (all on the Inkling member, `build/photon-hier/check_layout.py`):
+
+1. *offsets, sizes, alignment and the file length* - every tensor's bytes lie inside the file, every data
+   offset is a multiple of 4 and the data region starts on a 32-byte boundary. The last tensor ends at
+   13,283,300 of 13,283,328 bytes. **PASS.**
+2. *the metadata end against the tensor-data start* - the metadata ends at 461, the first tensor info starts
+   there, the infos end at 966 and the data at 992; the first tensor's own offset is 0, so its data is at
+   992 + 0. **PASS.**
+3. *the tensors against the `photon.*` settings* - width 2304 (from `photon.salience`), chunk 512, rank 64,
+   prefix 16, tail 128 < chunk, steps 112 > 0, and every shape as §2.2 states it:
+   `(512,)`, `(2304,)`, `(9216, 64)`, `(64, 2304)`, `(2304, 64)`, `(64, 36864)`, `(2304, 16)`, `(2304, 16)`,
+   `(1,)`; all nine tensors are F32. **PASS.**
+
+The same walk compared entry by entry with `gguf-py`'s own `ReaderField`/`ReaderTensor` gives **0 mismatches**
+on both files (8 metadata entries and 9 tensors on the Inkling member).
+
+**`check_sidecar`** now accepts both architecture names the published sidecars carry, `photon_hiergen` and
+`inkling2_photon`, and nothing else is relaxed: the settings' ranges, every tensor shape and the F32 rule are
+checked the same way for both (`engine/src/photon/photon_sidecar.cpp`, `SIDECAR_ARCHS`). `photon_sidecar_test`
+covers all three cases - the format's own name, `inkling2_photon` and a refusal of another architecture - and
+passes 19/19.
 
 ---
 
@@ -318,13 +385,16 @@ What is checked, and what is measured on this PC (2026-12-14).
   `engine/src/q4lite/CMakeLists.txt` is the two `photon_*.cpp` files added to `q4lite_core` and the test target;
   the diff of `q4_main.cpp` is the include, the namespace alias, the three `Opts` fields, the argument parsing and
   the report block - five hunks, nothing else.
-- **Verified on the CPU test** (`photon_sidecar_test`, 14 checks, all pass, exit 0): the container, the member
+- **Verified on the CPU test** (`photon_sidecar_test`, 19 checks, all pass, exit 0): the container, the member
   offsets, the hierarchy, the sidecar's bytes, `check_sidecar`, the width, the five settings, `chunk_weights`
-  summing to 1 and the tensor sizes. The test writes its own sidecar with fixed-seed non-zero random weights
-  (`std::mt19937 rng(12345)`, uniform -0.5..0.5, `chunk_weights` normalised to sum 1), so a transposed axis or a
-  wrong tensor order shows up as a failure instead of passing quietly - the reason the owner asked for non-zero
-  weights in Step B0 as well. Run with `photon_sidecar_test.exe [a .photon path]`: the optional argument adds the
-  real-file report (members, hierarchy, calibration). See `engine/tests/q4lite/photon_sidecar_test.cpp`.
+  summing to 1 and the tensor sizes, plus the three architecture cases of §2.5 - `photon_hiergen` accepted,
+  `inkling2_photon` accepted and read, another architecture refused with the file's own name in the message. The
+  test writes its own sidecar with fixed-seed non-zero random weights (`std::mt19937 rng(12345)`, uniform
+  -0.5..0.5, `chunk_weights` normalised to sum 1), so a transposed axis or a wrong tensor order shows up as a
+  failure instead of passing quietly - the reason the owner asked for non-zero weights in Step B0 as well. Run with
+  `photon_sidecar_test.exe [a .photon path]`: the optional argument adds the real-file report (members, hierarchy,
+  calibration) and runs `check_sidecar` on the member it finds. See
+  `engine/tests/q4lite/photon_sidecar_test.cpp`.
 - **Verified at run time on this card** (both invocations of `strata-q4-lite 0.1.75.2`, `engine/build-photon/`,
   CUDA 13.3 + MSVC, sm_86):
 

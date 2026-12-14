@@ -64,10 +64,22 @@ bool shape_is(const TensorInfo* t, std::initializer_list<uint64_t> dims) {
 
 }  // namespace
 
+/// The two architectures the published sidecars name themselves.  `photon_hiergen` is the format's own name;
+/// `inkling2_photon` is what Kiyo1130/Inkling2-mini-unlock-PHOTON's `hierarchy.gguf` carries.  Nothing else is
+/// relaxed by the second one: the settings and every tensor shape are checked the same way (owner, 2026-12-14).
+const char* const SIDECAR_ARCHS[] = {"photon_hiergen", "inkling2_photon"};
+
+bool sidecar_arch_ok(const GgufFile& g) {
+    const std::string arch = meta_str(g, "general.architecture");
+    for (const char* a : SIDECAR_ARCHS)
+        if (arch == a) return true;
+    return false;
+}
+
 std::string check_sidecar(const GgufFile& g, const SidecarTensors& want, std::string& err) {
     (void)want;   // the shapes of the real sidecar are the ones checked below; `want` is the caller's expectation
-    if (meta_str(g, "general.architecture") != "photon_hiergen") {
-        err = "the sidecar is not general.architecture photon_hiergen (it is " +
+    if (!sidecar_arch_ok(g)) {
+        err = "the sidecar is not general.architecture photon_hiergen or inkling2_photon (it is " +
               meta_str(g, "general.architecture") + ")";
         return err;
     }

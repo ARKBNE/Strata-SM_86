@@ -6,6 +6,19 @@ boundary + two payloads (`base.gguf`, `hierarchy.gguf`), each 4 KiB aligned.  A 
 reads only those leading bytes with HTTP range requests, so a 20 GiB container's sidecar (names, shapes,
 types and the `photon.*` settings) can be checked over the network without the download.
 
+The header layout is the one measured from the published sidecars, not guessed (owner, 2026-12-14):
+
+    magic "GGUF" | u32 version | u64 n_tensors | u64 n_kv
+    metadata, n_kv entries:   u64 name length | name | u32 value type | value
+        4 = uint32:  four bytes                8 = string: u64 byte count | bytes
+        1 = array:   u32 element type | u64 element count, and NO payload (the values are tensor data)
+    tensor infos, n_tensors entries:  u64 name length | name | u32 n_dims | u64 dims[n] | u32 ggml type | u64 offset
+    padding to the alignment, then the tensor data.
+
+`NDTNHT4/Qwen4-35B-A3B-FP8-Abliterated-IQ4_XS-PHOTON`'s sidecar is written by gguf-py, which uses the same
+widths; the Inkling sidecar is the one whose two array metadata entries carry no payload.  A file that does
+not read this way is reported, not walked for other widths.
+
     python -X utf8 tools/photon_probe.py https://huggingface.co/<owner>/<repo>/resolve/main/<file>.photon
 """
 from __future__ import annotations
@@ -20,8 +33,13 @@ from pathlib import Path
 MAGIC = b"PHOTON1\n"
 ALIGNMENT = 4096
 HEADER_LIMIT = 128 * 1024
+#: more KV pairs (or tensors) than this in a header means the counts were read at the wrong offset
+MAX_KV = 4096
+MAX_TENSORS = 65536
+#: the tensor data of a sidecar sits on a 32-byte boundary (gguf-py's own alignment)
+DATA_ALIGNMENT = 32
 
-# The ggml tensor types by id, as gguf-py names them (only the ids a header can carry here)
+# The ggml tensor types by id, as gguf-py names them (only the ids a sidecar carries here)
 TYPES = {0: "F32", 1: "F16", 2: "Q4_0", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 9: "Q8_1", 10: "Q2_K", 11: "Q3_K",
          12: "Q4_K", 13: "Q5_K", 14: "Q6_K", 15: "Q8_K", 16: "IQ2_XXS", 17: "IQ2_XS", 18: "IQ2_S", 20: "IQ3_XXS",
          21: "IQ3_XS", 22: "IQ3_S", 23: "IQ3_XXS2", 24: "IQ4_XS", 25: "IQ4_NL", 26: "IQ1_S", 27: "IQ1_M",
@@ -71,108 +89,128 @@ def read_u64(b: bytes) -> int:
     return struct.unpack_from("<Q", b, 0)[0]
 
 
-def aligned(x: int) -> int:
-    return (x + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT
+def aligned(x: int, on: int = ALIGNMENT) -> int:
+    return (x + on - 1) // on * on
 
 
 class Header:
-    """A GGUF header read through a growing window: `take` hands out bytes and moves the cursor."""
+    """The bytes of one member's header, read in windows and handed out one at a time.
 
-    def __init__(self, g: RangeGet, at: int):
+    `limit` bounds the whole walk: a metadata value whose length runs past it holds a number that was read
+    wrong (an off-by-one in the layout, a type that is not the one assumed), and reading it out would be
+    gigabytes, not a header.
+    """
+
+    def __init__(self, g: RangeGet, at: int, limit: int):
         self.g = g
         self.at = at                       # the absolute offset of the first byte after the counts
-        self.window = bytearray(g.get(at, 64 << 10))
+        self.limit = limit
         self.p = 0
 
     def take(self, n: int) -> bytes:
-        # grow by the room asked for, never by less: a short read must not loop for ever
-        guard = 0
-        while self.p + n > len(self.window):
-            self.window.extend(self.g.get(self.at + len(self.window), max(64 << 10, n)))
-            guard += 1
-            if guard > 64:
-                raise ValueError("the GGUF header runs past 4 MiB")
-        out = bytes(self.window[self.p:self.p + n])
+        # one request per take, and never more than the walk is allowed to read
+        if n <= 0:
+            raise ValueError("the GGUF header asks for no bytes")
+        if self.p + n > self.limit:
+            raise ValueError(f"the GGUF header needs more than {self.limit} bytes (at {self.p} + {n})")
+        out = self.g.get(self.at + self.p, n)
+        if len(out) != n:
+            raise ValueError(f"the GGUF header ends after {self.p + len(out)} bytes (wanted {n} at {self.at + self.p})")
         self.p += n
         return out
 
     def take_u64(self) -> int:
         return read_u64(self.take(8))
 
+    def take_u32(self) -> int:
+        return struct.unpack("<I", self.take(4))[0]
+
+    def take_str(self) -> str:
+        """A name or a string value: a u64 length, then that many bytes."""
+        n = self.take_u64()
+        if n > self.limit - self.p:
+            raise ValueError(f"a string of {n} bytes does not fit in the {self.limit - self.p} bytes left")
+        return self.take(n).decode("utf-8", "replace")
+
 
 class Reader:
-    """The GGUF header of a file: magic, version, counts, KV metadata and tensor infos."""
+    """The GGUF header of a file: magic, version, counts, KV metadata and tensor infos.
 
-    def __init__(self, g: RangeGet):
+    The layout is fixed (see the module docstring); a value whose type or length is nonsense stops the walk
+    (`truncated` says why) instead of reading gigabytes on the strength of one mis-read number.
+    """
+
+    def __init__(self, g: RangeGet, limit: int = 4 << 20, verbose: bool = False):
         self.g = g
         head = g.get(0, 4096)
+        if verbose:
+            sys.stderr.write(f"[probe] source={g.source} base={g.base} size={g.size}\n")
+            sys.stderr.write(f"[probe] head[0:32]={head[:32].hex(' ')}\n")
         if head[:4] != b"GGUF":
             raise ValueError("not a GGUF (bad magic)")
-        self.version = struct.unpack_from("<I", head, 4)[0]     # 1, 2 or 3; 3 carries no alignment field
+        self.version = struct.unpack_from("<I", head, 4)[0]     # 1, 2 or 3
         if self.version not in (1, 2, 3):
             raise ValueError(f"unsupported GGUF version {self.version}")
-        off = 8 if self.version == 3 else 24
-        if self.version >= 2:
-            n_kv = read_u64(head[off:off + 8])
-            n_tensors = read_u64(head[off + 8:off + 16])
-            off += 16
-        else:
-            n_kv = struct.unpack_from("<I", head, off)[0]
-            n_tensors = struct.unpack_from("<I", head, off + 4)[0]
-            off += 8
+        # The counts are u64 in every version and both are small: the tensor count first, then the metadata
+        # count.  A file that puts a big number where the tensor count should be has a layout this reader does
+        # not know, and says so instead of guessing.
+        n_tensors = read_u64(head[8:16])
+        n_kv = read_u64(head[16:24])
+        if n_tensors > MAX_TENSORS or n_kv > MAX_KV:
+            raise ValueError(f"implausible GGUF counts (n_tensors={n_tensors}, n_kv={n_kv})")
+        off = 24 if self.version == 3 else 32   # v3 has no `general.alignment` field, v1/v2 carry one
+        self.limit = limit
         self.n_kv, self.n_tensors = n_kv, n_tensors
-        h = Header(g, off)
         self.meta: dict = {}
-        for _ in range(n_kv):
-            name = h.take(h.take_u64()).decode("utf-8", "replace")
-            vt = h.take(1)[0]
-            self.meta[name] = read_value(h, vt)
         self.tensors: list = []
-        for _ in range(n_tensors):
-            name = h.take(h.take_u64()).decode("utf-8", "replace")
-            n_dims = h.take(1)[0]
-            shape = list(struct.unpack("<" + "Q" * n_dims, h.take(8 * n_dims)))
-            if self.version >= 3:                       # v3: the type is a string
-                ttype = h.take(h.take_u64()).decode("utf-8", "replace")
-            else:
-                ttype = type_name(struct.unpack("<I", h.take(4))[0])
-            offset = h.take_u64()
-            self.tensors.append({"name": name, "shape": shape, "type": ttype, "offset": offset})
-        # the tensor data starts at the next 4 KiB boundary after the tensor-info block
-        self.data_start = aligned(off + h.p)
+        self.truncated: str | None = None
+        if verbose:
+            sys.stderr.write(f"[probe] version={self.version} off={off} n_kv={n_kv} n_tensors={n_tensors}\n")
+        h = Header(g, off, limit)
+        try:
+            for _ in range(n_kv):
+                name = h.take_str()
+                vt = h.take_u32()
+                self.meta[name] = self._value(h, name, vt)
+                if verbose:
+                    sys.stderr.write(f"[probe] kv {name!r} type={vt} p={h.p}\n")
+            for _ in range(n_tensors):
+                name = h.take_str()
+                n_dims = h.take_u32()
+                if n_dims > 8:
+                    raise ValueError(f"{name} has {n_dims} dimensions")
+                shape = list(struct.unpack("<" + "Q" * n_dims, h.take(8 * n_dims))) if n_dims else []
+                ttype = type_name(h.take_u32())
+                doff = h.take_u64()
+                self.tensors.append({"name": name, "shape": shape, "type": ttype, "offset": doff})
+        except (ValueError, struct.error) as e:
+            self.truncated = str(e)
+            if verbose:
+                sys.stderr.write(f"[probe] stopped: {self.truncated}\n")
+        # the tensor data starts on the next alignment boundary after the tensor-info block
+        self.meta_end = off if self.truncated else None
+        self.infos_end = h.p
+        self.data_start = aligned(off + h.p, DATA_ALIGNMENT)
+
+    @staticmethod
+    def _value(h: Header, name: str, vt: int):
+        """One metadata value.  4 = uint32 (four bytes), 8 = string (u64 length + bytes),
+        1 = array (a u32 element type and a u64 element count, and no payload: the values are tensor data)."""
+        if vt == 4:
+            return h.take_u32()
+        if vt == 8:
+            return h.take_str()
+        if vt == 1:
+            ele = h.take_u32()
+            count = h.take_u64()
+            return {"element_type": type_name(ele), "count": count}
+        raise ValueError(f"{name} has value type {vt}")
 
     def find(self, name: str):
         for t in self.tensors:
             if t["name"] == name:
                 return t
         return None
-
-
-def read_value(h: Header, vt: int):
-    """One GGUF value; an array's element type is the next byte, its length the u64 after it."""
-    name = {0: "uint8", 1: "int8", 2: "uint16", 3: "int16", 4: "uint32", 5: "int32", 6: "float32", 7: "bool",
-            8: "string", 9: "array", 10: "uint64", 11: "int64", 12: "float64"}.get(vt, f"type{vt}")
-    if name == "string":
-        return h.take(h.take_u64()).decode("utf-8", "replace")
-    if name == "array":
-        ele = h.take(1)[0]
-        n = h.take_u64()
-        return [read_value(h, ele) for _ in range(n)]
-    if name == "bool":
-        return bool(h.take(1)[0])
-    if name == "float32":
-        return struct.unpack("<f", h.take(4))[0]
-    if name == "float64":
-        return struct.unpack("<d", h.take(8))[0]
-    if name in ("int8", "uint8"):
-        return h.take(1)[0]
-    if name in ("int16", "uint16"):
-        return struct.unpack("<" + ("h" if name == "int16" else "H"), h.take(2))[0]
-    if name in ("int32", "uint32"):
-        return struct.unpack("<" + ("i" if name == "int32" else "I"), h.take(4))[0]
-    if name in ("int64", "uint64"):
-        return h.take_u64()
-    raise ValueError(f"unknown GGUF value type {vt}")
 
 
 def photon_header(g: RangeGet) -> tuple[dict, int]:
@@ -226,8 +264,10 @@ def main() -> int:
         entry = next(e for e, n in zip(header["entries"], names) if n == name)
         log(f"[read] {name} {entry['size']} bytes\n")
         try:
-            r = Reader(photon_payload(g, entry, start + entry["offset"]))
-            print(f"\n{name}: gguf v{r.version} kv={r.n_kv} tensors={r.n_tensors} data_start={r.data_start}")
+            pay = photon_payload(g, entry, start + entry["offset"])
+            r = Reader(pay)
+            print(f"\n{name}: gguf v{r.version} kv={r.n_kv} tensors={r.n_tensors} data_start={r.data_start}"
+                  + (f"  TRUNCATED: {r.truncated}" if r.truncated else ""))
             for k, v in r.meta.items():
                 print(f"  meta {k} = {json.dumps(v, ensure_ascii=False)}")
             shown = r.tensors if len(r.tensors) <= 20 else r.tensors[:20]

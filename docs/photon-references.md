@@ -128,7 +128,13 @@ investigation note).
 
 Listed as the existence proof that a **non-zero** sidecar is buildable, and as the shape of a file to compare a
 hand-built Qwen4 sidecar against. **Neither is usable for Qwen4-35B-A3B** - the width, rank and chunk of an
-Inkling-2-Mini model are not this model's - and neither was inspected in detail here.
+Inkling-2-Mini model are not this model's.
+
+The Kiyo1130 container was read on 2026-12-14 (§2.5 of the investigation note): its `hierarchy.gguf` member
+(13,283,328 bytes at offset 17,629,761,536, sha256 `0cb860cc…`) was fetched by HTTP range requests and read
+completely with `gguf-py` 0.19.0 - 8 metadata entries (`general.architecture = inkling2_photon`, chunk 512,
+prefix 16, rank 64, steps 112, tail 128) and 9 F32 tensors whose shapes match the format's own table for width
+2304. The second repository was not opened.
 
 ## 7. A related engine (not used)
 

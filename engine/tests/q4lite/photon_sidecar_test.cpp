@@ -214,7 +214,55 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 3. a real file, when one is given
+    // 3. the published sidecar's own architecture name, accepted and rejected by `check_sidecar`
+    {
+        std::vector<uint8_t> inkling = gguf_of(tensors, {{"general.architecture", "inkling2_photon"},
+                                                         {"photon.chunk_size", "64"}, {"photon.prefix_tokens", "4"},
+                                                         {"photon.rank", "16"}, {"photon.prompt_tail_tokens", "16"},
+                                                         {"photon.training_steps", "8"}});
+        const char* tmp3 = "photon_test_sidecar_inkling.gguf";
+        {
+            std::ofstream f3(tmp3, std::ios::binary);
+            f3.write(reinterpret_cast<const char*>(inkling.data()), static_cast<std::streamsize>(inkling.size()));
+        }
+        try {
+            strata::GgufFile g(tmp3);
+            SidecarTensors want;
+            std::string cerr;
+            check(check_sidecar(g, want, cerr).empty(), "check_sidecar accepts inkling2_photon: " + cerr);
+            check(cerr.empty() || cerr.find("inkling2_photon") != std::string::npos,
+                  "the message names the architecture");
+            SidecarTensors got;
+            read_sidecar(g, got);
+            check(got.width == width && got.chunk == 64, "the inkling2_photon sidecar is read");
+        } catch (const std::exception& e) {
+            std::printf("  exception: %s\n", e.what()); std::fflush(stdout);
+            ++g_fail;
+        }
+    }
+    {   // an architecture of another family is still refused
+        std::vector<uint8_t> other = gguf_of(tensors, {{"general.architecture", "qwen4_mtp"},
+                                                       {"photon.chunk_size", "64"}, {"photon.prefix_tokens", "4"},
+                                                       {"photon.rank", "16"}, {"photon.prompt_tail_tokens", "16"},
+                                                       {"photon.training_steps", "8"}});
+        const char* tmp4 = "photon_test_sidecar_other.gguf";
+        {
+            std::ofstream f4(tmp4, std::ios::binary);
+            f4.write(reinterpret_cast<const char*>(other.data()), static_cast<std::streamsize>(other.size()));
+        }
+        try {
+            strata::GgufFile g(tmp4);
+            SidecarTensors want;
+            std::string cerr;
+            check(!check_sidecar(g, want, cerr).empty(), "check_sidecar refuses another architecture");
+            check(cerr.find("qwen4_mtp") != std::string::npos, "the refusal names what the file says");
+        } catch (const std::exception& e) {
+            std::printf("  exception: %s\n", e.what()); std::fflush(stdout);
+            ++g_fail;
+        }
+    }
+
+    // 4. a real file, when one is given
     if (argc > 1) {
         PhotonFile real;
         std::string rerr;
@@ -227,6 +275,30 @@ int main(int argc, char** argv) {
                     (unsigned long long)real.hierarchy().prompt_tail_tokens,
                     (unsigned long long)real.hierarchy().training_steps,
                     real.hierarchy().calibration.empty() ? "(none)" : "yes");
+        if (const Member* m = real.sidecar()) {   // the published sidecar, checked the way the engine checks it
+            std::vector<uint8_t> bytes;
+            if (real.read_member(*m, bytes, rerr)) {
+                const char* tmp5 = "photon_test_sidecar_real.gguf";
+                {
+                    std::ofstream f5(tmp5, std::ios::binary);
+                    f5.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+                }
+                try {
+                    strata::GgufFile g(tmp5);
+                    SidecarTensors want;
+                    std::string cerr;
+                    check(check_sidecar(g, want, cerr).empty(), std::string("check_sidecar on ") + m->name + ": " + cerr);
+                    SidecarTensors got;
+                    read_sidecar(g, got);
+                    std::printf("  %s: width %llu rank %llu chunk %llu prefix %llu\n", m->name.c_str(),
+                                (unsigned long long)got.width, (unsigned long long)got.rank,
+                                (unsigned long long)got.chunk, (unsigned long long)got.prefix);
+                } catch (const std::exception& e) {
+                    std::printf("  exception: %s\n", e.what()); std::fflush(stdout);
+                    ++g_fail;
+                }
+            }
+        }
     }
 
     std::printf("%s (%d failed)\n", g_fail ? "FAILURES" : "all checks passed", g_fail);
