@@ -1,7 +1,10 @@
 # PHOTON (HierGen) in Strata-SM_86 - investigation and plan
 
 Status: **Phase A is committed** (`46a995246`, the container reader, the sidecar checks and the `--photon
-off|on|<file>` switch, `engine/src/photon/` + `engine/tests/photon/photon_sidecar_test.cpp`). **Step B0 is done**
+off|on|<file>` switch, `engine/src/photon/` + `engine/tests/photon/photon_sidecar_test.cpp`); the reader is one shared
+target, `strata_photon` (`44679cb1b`), and the flag is in **both** programs (`1031ed2ad`, `generate.cpp`).
+**§3.5 is the Inkling path**: which program runs a Kiyo1130 `base.gguf` and where its PHOTON hooks are.
+**Step B0 is done**
 (§3.3: the reference and the expected-data generator on a fixed-seed NON-ZERO sidecar). **The sidecar probe is
 settled** (§2.5: `gguf-py` reads both published sidecars completely, the fixed header layout is written down and
 verified by three consistency checks, and `check_sidecar` accepts both architecture names). §2.4 says which
@@ -309,9 +312,9 @@ Measured on this PC, 2026-12-14, from the running server and the tree's own tabl
   `%LOCALAPPDATA%\Strata\components\shapes\q4_lite\engine\0.1.79-windows-x86_64-cuda-cuda13\strata.exe --serve
   --pack <the pack> --native <trunk GGUF> --native-dense-gguf <the same> --ple-gguf <the PLE shard> …`
   So: the **`q4_lite` shape component**, the program named **`strata`**, built from
-  [`engine/src/program/generate.cpp`](../engine/src/program/generate.cpp) by
-  [`engine/CMakeLists.txt`](../engine/CMakeLists.txt) (`project(strata VERSION 0.1.75.2)`, `STRATA_GEOMETRY=q4_lite`,
-  `STRATA_Q4_OPT`), reading a **GGUF** model (`--native`, `--native-dense-gguf`, `--ple-gguf`).
+  [`engine/src/program/generate.cpp`](../engine/src/program/generate.cpp) - the `q4_lite` geometry it is compiled
+  with (`STRATA_GEOMETRY=q4_lite`, `STRATA_Q4_OPT`; the CMake project line is what pins the version) - reading a
+  **GGUF** model (`--native`, `--native-dense-gguf`, `--ple-gguf`).
 - **The rule that picks it.** [`terminal/strata_control/qwen4_family.py`](../terminal/strata_control/qwen4_family.py)
   holds one table for the whole family: `PROGRAM_BY_SOURCE_BACKEND = {("strata","cuda"): "strata-q4-lite",
   ("gguf","cuda"): "strata", …}`, so the program follows the **source of the model**: a `.strata` build (the owner's
@@ -320,7 +323,8 @@ Measured on this PC, 2026-12-14, from the running server and the tree's own tabl
   the `strata` program. `package_has_program()` / `PACKAGE_PROGRAMS = {"cuda": ("strata", "strata-q4-lite"), …}` says
   both programs ship in one component folder, which is why one component serves both.
 - **Both programs are in this repository, and they are different code.** `engine/CMakeLists.txt` builds `strata`
-  (and only `add_subdirectory(tests)`, `src/split`, `src/ling32`, `src/inkling2`), while
+  (`project(strata VERSION 0.1.75.2)` at its line 13) and only `add_subdirectory(tests)`, `src/split`,
+  `src/ling32` and `src/inkling2` beside it, while
   [`engine/src/q4lite/`](../engine/src/q4lite) is a **standalone CMake project of its own** with its own
   `CMakeLists.txt`, producing `strata-q4-lite`. `generate.cpp` carries the `qwen4exp` native paths
   (`--native`, `--native-dense-gguf`, `NativeDense::load()`, the `STRATA_Q4_OPT` conditionals); `q4_main.cpp`
@@ -371,7 +375,8 @@ Design policy:
      the published one is the identity path (§2.3), so it cannot show a quality difference;
   2. the **owner says to start**.
   Nothing before that is a reason to open the phase: B0's data and the design of §3.4 are ready and waiting.
-  / Target: `engine/src/photon/hiergen_prefill.*`, `engine/src/program/generate.cpp` (§2.4, §3.4)
+  / Target: `engine/src/photon/hiergen_prefill.*`, `engine/src/program/generate.cpp`,
+  `engine/src/inkling2/ink_main.cpp` and `engine/src/inkling2/cuda/ink_cuda_backend.cu` (§3.5)
 - [ ] **Step C - top-down decoder + per-chunk KV.** Bounded attention inside a chunk, a per-chunk KV pool,
   interaction with `SessionState`'s QSA state and `--kv-*` formats. Verify: KV budget arithmetic printed against
   the free VRAM. / Target: `engine/src/photon/*`, `engine/include/strata/core/session.hpp`
@@ -557,6 +562,94 @@ Risks:
    parallel count and say so in the docs.
 5. **Pre-existing reds** (`getrandom` vision fallback, py-tools exit-6 flake, snapshot timeout, cmake-cpu not
    re-run) stay red; `tools/check` must not gain new ones.
+
+---
+
+## 3.5 The Inkling path: which program runs a Kiyo1130 `base.gguf`, and where PHOTON hooks into it
+
+Added 2026-12-14, before the Phase B kernels, at the owner's request.  §3.4 is the Qwen4 design sketch; this section
+is read from the Inkling-2-Mini engine and does not reuse it.
+
+Read from the tree of 2026-12-14 (the line numbers of the files named below). The container of §2.5 / §2.6 names
+`runtime.source.architecture = inkling2_loop`, `width 2304`, `embedding_rows 201024`, `embedding_type q8_0`,
+`tensor_count 744` and `runtime.hierarchy` chunk 512 / prefix 16 / steps 112 / tail 128 / retrieval 32 / tool 768 /
+active 384 (`build/photon-hier/container-header.json`, printed from the real
+`Kiyo1130/Inkling2-mini-unlock-PHOTON/resolve/main/Inkling2-mini-unlock-PHOTON.photon`).
+
+### 3.5.1 The program is `strata-inkling`, not `strata`
+
+- **The engine.** `add_executable(strata-inkling …/ink_main.cpp)` in
+  [`engine/src/inkling2/CMakeLists.txt`](../engine/src/inkling2/CMakeLists.txt), registered from
+  [`engine/CMakeLists.txt`](../engine/CMakeLists.txt) `option(STRATA_BUILD_INKLING2 … ON)` /
+  `option(STRATA_BUILD_INKLING … ON)` (lines 1091-1094). The CUDA plug-in is
+  [`engine/src/inkling2/cuda/CMakeLists.txt`](../engine/src/inkling2/cuda/CMakeLists.txt): `strata_inkling_cuda`
+  (`ink_cuda_backend.cu`, plus `../../core/vmm.cpp` for the growing K/V) and the sm_120a/121a unit
+  `strata_inkling_cuda_sm120` (`ink_moe_fp4_sm120.cu`), both linked into `strata-inkling` with
+  `INKLING_ENABLE_CUDA=1`. The CUDA arch list defaults from `CMAKE_CUDA_ARCHITECTURES`, else from the toolkit
+  (`CUDA >= 13` -> `75;80;86;89;120`), overridable with `STRATA_INK_CUDA_ARCHS`.
+- **`strata` does not run this architecture.** `generate.cpp`'s `model_family_from_arch()`
+  ([`engine/include/strata/artifact/model_family.hpp`](../engine/include/strata/artifact/model_family.hpp)) maps
+  `inkling2`, `inkling2_loop` and `inkling2_loop_text` to `ModelFamily::Inkling2Loop`, and that is only used to
+  read the metadata of a GGUF - the `strata` program's own engines are the Qwen4/Qwen3.5/Hy4/Ling32 paths.
+  The Inkling-2-Mini arithmetic lives in `engine/src/inkling2/`, which `engine/CMakeLists.txt` adds as its own
+  subdirectory and whose `strata-inkling` target shares no code with `strata`.
+- **How the host names it.**
+  [`terminal/strata_control/inkling_family.py`](../terminal/strata_control/inkling_family.py):
+  `ARCH = "inkling2_loop"`, `SHAPE = "inkling2"`, `COMPONENT = "strata-inkling"`,
+  `EXE = "strata-inkling.exe"` (Windows) / `strata-inkling`, `TAG = "inkling-2-mini-"` (the run config file
+  `strata-inkling-2-mini-sq-20.json`). [`shape_engine.py`](../terminal/strata_control/shape_engine.py)
+  `component_id("inkling2") -> "strata-inkling"`, `reference()` -> `"component:strata-inkling"` in a run config's
+  `exe`, and
+  [`updater.py`](../terminal/strata_control/updater.py) `_config_component_id` maps the arch `inkling2` /
+  `inkling2_loop` to that component. [`serve/inkling_kind.py`](../terminal/serve/inkling_kind.py) reads the same
+  `ARCH` / `EXE_PREFIX` to decide that a server is Inkling.
+- **The model file.** `InkModelFile::open()`
+  ([`engine/src/inkling2/ink_manifest.h`](../engine/src/inkling2/ink_manifest.h) 457-515) picks its loader from the
+  file: safetensors first, then `GgufAdapter::is_gguf_path()` (the GGUF magic), else `.strata`. The GGUF loader is
+  [`engine/src/inkling2/ink_gguf_loader.h`](../engine/src/inkling2/ink_gguf_loader.h) (`struct GgufAdapter`, 319),
+  and it **refuses any other architecture** - line 391: `general.architecture` must be `inkling2` or
+  `inkling2_loop`, otherwise `open` returns `"GGUF architecture is '<x>', expected 'inkling2' or 'inkling2_loop'"`.
+  Its metadata reading (lines 431-488) takes `block_count`, `embedding_length`, `expert_feed_forward_length`, the
+  attention heads, `expert_count`, `expert_used_count`, `sliding_window`, the loop keys and
+  `unpadded_vocab_size`, and builds the visit schedule.
+- **Consequence for a `.photon` container.** The container's `base.gguf` is an ordinary GGUF with
+  `architecture = inkling2_loop` and the width the sidecar says (2304), i.e. a file this loader accepts; the
+  container itself is not one, and `InkModelFile::open()` has no branch for it. The `.photon` member has to be
+  written out and handed over as the `--native` path (or the loader has to grow a container branch).
+
+### 3.5.2 The model's shape, from the loader's own reading
+
+The Inkling-2-Mini constants are fixed in
+[`engine/src/inkling2/cuda/ink_cuda.cuh`](../engine/src/inkling2/cuda/ink_cuda.cuh) 174-203: 24 physical layers,
+48 visits, core 6..18 run `num_passes = 3` times, hidden 2304, inter 1152, 24 query / 8 KV heads of 128
+(KV dim 1024), SWA window 1024, 128 experts, top-k 8, padded vocab 201024 / unpadded 200058, ShortConv channels
+6656. `InkCfg` and `build_visit_schedule()`
+([`ink_manifest.h`](../engine/src/inkling2/ink_manifest.h) 95-167) turn that into the visit map:
+`n_visits = core_start + num_passes * core_len + (n_phys - core_end)`, and per visit `visit_is_swa` /
+`visit_kv_slot` -> **40 sliding-window visits and 8 global visits**. The sidecar of §2.6 is `rank 64`, width 2304,
+`chunk 512`, `prefix 16`, i.e. it was trained on the same width - the tensors it holds
+(`photon.chunk_down [9216x64]`, `photon.converter_up [64x36864]` with 36864 = 16 * 2304) match `rank * hidden` and
+`prefix * hidden`.
+
+### 3.5.3 The hook positions (read from `strata-inkling`'s code, not from §3.4)
+
+| hook | what is there today | what HierGen needs |
+|---|---|---|
+| the switch | [`ink_main.cpp`](../engine/src/inkling2/ink_main.cpp) `main()` 1075-1273 is the whole parser; the model arrives as `--native` / `--model` -> `cfg.model_path` (1124-1125) and is opened at 1428-1434 | `--photon off\|on\|<file>` parsed into `ServeConfig`, and the container's `base.gguf` written out and passed as `--native`. `unknown option` (1269-1271) is a hard refusal today, so a new flag must be declared here |
+| prefill | `backend->forward_batch(batch, logits, taps, err)` is the one entry point for every step (`ink_main.cpp` 1478 for the prompt, 1505 for each decode token). Inside the CUDA backend, [`ink_cuda_backend.cu`](../engine/src/inkling2/cuda/ink_cuda_backend.cu) `forward_batch_impl` (1416) splits a prompt into `eff_chunk_run_` tokens and can take the macro paths `forward_seq_allvram_macro` (`ink_runner.cuh` 6701, 8704 tokens) and `forward_seq_layer_major` (7030); the chunk itself is chosen by `plan_prefill_chunk()` (264) | the sidecar's `chunk = 512` is its own grid, not the prompt chunk: the hierarchy runs on it inside one prompt chunk, so the two must not be confused. A per-chunk latent cache has to be sized before the experts are placed, because `plan_vram_reserve()` / `plan_prefill_chunk()` are the only place that sizes memory |
+| the decode loop | the same `forward_batch` with `M = 1`, plus the backends' speculative hooks (`dspark_draft`, `dspark_spec_step_greedy`, `dspark_spec_step_batched_greedy`) and `--fast-kernels` / `--turbo` presets that change the kernel set | the top-down decode has to sit under all of them, or a hook is right part of the time. `ink_runner.cuh`'s `InkCudaRunner` (2953) is where a visit loop actually runs |
+| KV | `ink_batch.h`: `KvDtype` FP16 / FP8_E4M3 / K8V8 / K8V4 (16-32 KiB per token for the 8 global visits), `kKvPageTokens = 64`, `SlotKvPages` (206), `SlotMemBudget` (134). `InkCudaBackend::forward_batch_impl` grows the global K/V through `runner_->ensure_global_kv_cap()` (`ink_runner.cuh` 4304, CUDA virtual memory, `--kv-prealloc` maps the whole context up front), and `--kv-offload` spills it to mapped host RAM | a per-chunk KV pool is new memory beside that: it competes with the expert slots on the same card, exactly as §1.3 says for the Qwen path. `kv_bytes_per_position()` (324) is where the per-token cost is priced today |
+| session state | the per-slot state is `SlotShortConvState` (`ink_batch.h` 431: 48 visits x 3 lags x 6656 channels, 3.83 MB per slot) plus the two K/V pools; `alloc_slot` / `reset_slot` / `snapshot_slot` / `rollback_slot` / `save_prompt_checkpoint` / `restore_prompt_checkpoint` are the ABI's state hooks (`ink_backend.h` 105-121), the CUDA backend's prompt checkpoint copies the ShortConv state and the 40 SWA rings (`ink_cuda_backend.cu` 1026-1130), and `--slot-cache-mib` / `--conversation-cache-dir` park a whole conversation (`park_slot`, `conversation_identity`, 1225-1344) | the per-chunk latents and the bounded-attention pool are per-slot state: they belong beside the ShortConv state, must be copied by the checkpoint paths and priced by `SlotMemBudget`, and the `conversation_identity()` string has to say what they are or a file written by one build would be read by another |
+
+The shared reader already exists for this program: `strata_photon` is built from `engine/src/photon/` and
+`engine/CMakeLists.txt` re-declares it for a CPU-only configure, so linking it into `strata-inkling`
+(`engine/src/inkling2/CMakeLists.txt`, next to `strata_inkling_core`) needs no new code. What is missing is the
+hook: `--photon` in `ink_main.cpp`'s parser and the hierarchy call inside `forward_batch`'s path.
+
+Unconfirmed, recorded in `.ai_note.md` under "Questions for owner" rather than guessed here: whether the
+`inkling2_loop` `base.gguf` of the Kiyo1130 container loads in `strata-inkling` as it stands (the file is 16.4 GiB
+and has not been downloaded on this PC), which of the CUDA backends' prefill modes a PHOTON run may use, and how
+the hierarchy interacts with the DFlash 2 drafter that every GPU backend drafts with.
 
 ---
 
