@@ -28,6 +28,59 @@ streams the rest from RAM/SSD — that is the working mode, not an error.
 
 ---
 
+## PHOTON support (work in progress)
+
+**PHOTON** — *Parallel Hierarchical Operation for Top-down Networks*
+([arXiv:2512.20687](https://arxiv.org/abs/2512.20687)) — is a per-layer hierarchy trained on top of an already
+trained model and applied at inference. This fork is working on its HierGen side for Qwen4-35B-A3B on an RTX 3090
+(sm_86). It is **incomplete**: the reader is in, the hierarchy is not.
+
+**Done** (commits `46a995246`, `a85fdb809`):
+
+- the `.photon` v1 container reader and the HierGen sidecar checks
+  ([`engine/src/photon/`](engine/src/photon), 14 CPU checks in
+  [`photon_sidecar_test`](engine/tests/q4lite/photon_sidecar_test.cpp)), and a `--photon off|on|<file>` switch
+  that defaults to `off`;
+- a Python reference implementation of the hierarchy and an expected-data generator over a **fixed-seed non-zero
+  random sidecar** ([`engine/tests/photon/photon_hiergen_ref.py`](engine/tests/photon/photon_hiergen_ref.py),
+  `selftest` 3/3). A zero sidecar is not usable as a reference: every projection vanishes, so a transposed axis stays
+  invisible.
+
+**Not done**: Phases B and later — hierarchical prefill, the top-down decoder, the generation loop and the server
+wiring. The hook of Phase A is currently in `strata-q4-lite` (the `.strata` host,
+[`engine/src/q4lite/`](engine/src/q4lite)); the program a normal run uses, `strata`
+([`engine/src/program/generate.cpp`](engine/src/program/generate.cpp), the GGUF route), does not have it yet. The
+on-card `--photon off` identity test is planned for after it does.
+
+**Quality is unverified.** No trained (non-zero) sidecar for Qwen4-35B-A3B has been found, so nothing can be
+measured against the plain path. The sidecar of
+[NDTNHT4/Qwen4-35B-A3B-FP8-Abliterated-IQ4_XS-PHOTON](https://huggingface.co/NDTNHT4/Qwen4-35B-A3B-FP8-Abliterated-IQ4_XS-PHOTON)
+was measured here and its five projections are **all zero** with the gate all one — an identity path
+([docs/photon-investigation.md](docs/photon-investigation.md) §2.3).
+
+**One caution from outside**: [photon-scout](https://github.com/kr4ckhe4d/photon-scout), on an AMD R9700, reports a
+bolted-on PHOTON at 0.99x - 1.08x of the plain path below 64K context, 1.42x at 128K, and document Q&A dropping from
+10/10 to 5/10. **Their hardware, their measurement**, not this repository's — but the reason Phase D's gate is a
+quality measurement and not a speed one.
+
+The point of the section is that a 3090-generation card is where this is being attempted, with the plan, the
+measurements and the open questions written down rather than implied. The next hands are welcome.
+
+### How to help
+
+- **Phases B and up** — the CUDA kernels for the hierarchy. Step B0's reference implementation and its generated
+  expected data are the passing criterion, so a kernel change is checked against numbers, not against a look.
+- **A calibrated hierarchy sidecar for Qwen4-35B-A3B** — an offer of one, or a write-up of how to build it, is the
+  single thing that unlocks the quality gate.
+- **A review of the hook design** for the `qwen4exp` path of `generate.cpp`
+  ([docs/photon-investigation.md](docs/photon-investigation.md) §3.4: prefill chunking, session state, KV, the two
+  decode loops).
+- **Where to read**: [docs/photon-investigation.md](docs/photon-investigation.md) (the plan, the measured sidecar,
+  what is verified) and [docs/photon-references.md](docs/photon-references.md) (every source, its licence, and
+  whether any code was taken over).
+
+---
+
 ## Setup
 
 ### Windows
@@ -251,12 +304,25 @@ See `docs/MAC.md`.
   second eval, runnable with `node`). They print their own numbers; run them against a serving model.
 - **Project state**: `.ai_note.md` (workspace root) is the shared handoff document for the AI assistants
   working here — read it before changing anything.
+- **PHOTON support is experimental and off by default**: nothing changes unless `--photon` is used. That is checked
+  structurally — the flag is parsed into one option and only a report block reads it, so `off` reaches the code that
+  was there before — and the on-card identity run is still open (see
+  [docs/photon-investigation.md](docs/photon-investigation.md) §3.2), so read it as "by construction", not as a
+  measured equality.
 
 ---
 
 ## Credits
 
 - **Upstream engine:** [Niko1221/Strata](https://github.com/Niko1221/Strata) (MIT)
+- **PHOTON / HierGen:** the paper ([arXiv:2512.20687](https://arxiv.org/abs/2512.20687)),
+  [Fujitsu's description](https://global.fujitsu/en-global/technology/research/article/topics/202606-photon-architecture),
+  the reference implementation
+  [kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver)
+  (non-commercial licence) and the sidecar sample
+  [NDTNHT4/Qwen4-35B-A3B-FP8-Abliterated-IQ4_XS-PHOTON](https://huggingface.co/NDTNHT4/Qwen4-35B-A3B-FP8-Abliterated-IQ4_XS-PHOTON);
+  every source, what was read from it and the licence note in
+  [docs/photon-references.md](docs/photon-references.md)
 - **Benchmark scripts:** [UkisAI/Benchmark_configs](https://github.com/UkisAI/Benchmark_configs) (fetched at
   `b17d9b9f18c26b6c149471283021c42380dbbf1c`, 2026-12-12; not vendored — kept in the data folder)
 - **Models:** [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), [ISTA-DASLab](https://huggingface.co/ISTA-DASLab), [Unsloth](https://huggingface.co/unsloth)

@@ -462,3 +462,7 @@ and the free VRAM after `--expert-cache auto` sizing, and names the switch to lo
 its `hiergen_model.h` is read for the algorithm, not copied. The bundled `converter.py` / `bundle.py` in the
 NDTNHT4 repository (apache-2.0 tag) document the container and the tensor contract; they are quoted above as
 shapes and constants only. Every file this work adds names its reference in a header comment.
+
+The full source record - every repository and page consulted, what was read from each, its licence, and the
+comparison that found no pasted code - is [`docs/photon-references.md`](photon-references.md). The public summary
+of this work in progress is the "PHOTON support (work in progress)" section of [`README.md`](../README.md).
