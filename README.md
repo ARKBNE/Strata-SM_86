@@ -40,25 +40,35 @@ coarsest latent stream. That description is the paper's abstract, which is what 
 
 What this fork implements is **not the paper's model but the PHOTON Rebuilt format**: HierGen inference from a
 hierarchy *sidecar* bolted onto an already trained GGUF model, read from a `.photon` container
-([`docs/photon-references.md`](docs/photon-references.md) §2). The target is Qwen4-35B-A3B on an RTX 3090 (sm_86).
-It is **incomplete**: the reader is in, the hierarchy is not.
+([`docs/photon-references.md`](docs/photon-references.md) §2). There are two targets on an RTX 3090 (sm_86), both
+open: **Qwen4-35B-A3B** and **Inkling-2-Mini** (the Kiyo1130 container, `architecture: inkling2_loop`, whose sidecar
+is trained — [docs/photon-investigation.md](docs/photon-investigation.md) §2.6). The work is **incomplete**: the
+reader is in, the hierarchy is not.
 
-**Done** (commits `46a995246`, `a85fdb809`):
+**Done** (commits `46a995246`, `a85fdb809`, `b506e70a9`, `f57a909ba`, `44679cb1b`, `1031ed2ad`):
 
 - the `.photon` v1 container reader and the HierGen sidecar checks
   ([`engine/src/photon/`](engine/src/photon), the shared `strata_photon` target, 19 CPU checks in
   [`photon_sidecar_test`](engine/tests/photon/photon_sidecar_test.cpp)), and a `--photon off|on|<file>` switch
-  that defaults to `off` **(in `strata-q4-lite` only** — the `.strata` host; see *Not done* below**)**;
+  that defaults to `off` **in both programs**: the `.strata` host `strata-q4-lite`
+  ([`engine/src/q4lite/`](engine/src/q4lite)) and the GGUF program `strata`
+  ([`engine/src/program/generate.cpp`](engine/src/program/generate.cpp));
+- the sidecar's tensor values measured from the real Inkling file, nine tensors, none of them all zero
+  ([`docs/photon-investigation.md`](docs/photon-investigation.md) §2.6,
+  [`tools/photon-sidecar-values.txt`](tools/photon-sidecar-values.txt));
 - a Python reference implementation of the hierarchy and an expected-data generator over a **fixed-seed non-zero
   random sidecar** ([`engine/tests/photon/photon_hiergen_ref.py`](engine/tests/photon/photon_hiergen_ref.py),
   `selftest` 3/3). A zero sidecar is not usable as a reference: every projection vanishes, so a transposed axis stays
   invisible.
 
 **Not done**: Phases B and later — hierarchical prefill, the top-down decoder, the generation loop and the server
-wiring. The hook of Phase A is currently in `strata-q4-lite` (the `.strata` host,
-[`engine/src/q4lite/`](engine/src/q4lite)); the program a normal run uses, `strata`
-([`engine/src/program/generate.cpp`](engine/src/program/generate.cpp), the GGUF route), does not have it yet. The
-on-card `--photon off` identity test is planned for after it does.
+wiring. The on-card `--photon off` identity test is planned for once the hierarchy runs.
+
+**The order this work is going in** (the owner's, 2026-12-14): (1) `setup.py` recognises a `.photon` URL and
+range-downloads its members with each member's SHA-256 checked, saving them and recording the sidecar's path;
+(2) the CUDA hierarchy — the prefill chunking, the top-down decoder and the per-chunk KV, with the geometry read
+from the sidecar; (3) only then PHOTON in the run config. The automatic activation is deliberately last: with the
+report path alone, `--photon on|<file>` would print that PHOTON is on while doing nothing.
 
 **Quality is unverified.** No trained (non-zero) sidecar for Qwen4-35B-A3B has been found, so nothing can be
 measured against the plain path. The sidecar of
@@ -82,9 +92,10 @@ measurements and the open questions written down rather than implied. The next h
   expected data are the passing criterion, so a kernel change is checked against numbers, not against a look.
 - **A calibrated hierarchy sidecar for Qwen4-35B-A3B** — an offer of one, or a write-up of how to build it, is the
   single thing that unlocks the quality gate.
-- **A review of the hook design** for the `qwen4exp` path of `generate.cpp`
+- **A review of the hook design** — the `qwen4exp` path of `generate.cpp`
   ([docs/photon-investigation.md](docs/photon-investigation.md) §3.4: prefill chunking, session state, KV, the two
-  decode loops).
+  decode loops) and the Inkling-2-Mini engine `strata-inkling` (§3.5: its parser, `forward_batch`, the per-slot KV
+  and ShortConv state), both read from the code and not from each other.
 - **Where to read**: [docs/photon-investigation.md](docs/photon-investigation.md) (the plan, the measured sidecar,
   what is verified) and [docs/photon-references.md](docs/photon-references.md) (every source, its licence, and
   whether any code was taken over).
