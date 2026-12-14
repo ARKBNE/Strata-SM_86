@@ -646,6 +646,39 @@ The shared reader already exists for this program: `strata_photon` is built from
 (`engine/src/inkling2/CMakeLists.txt`, next to `strata_inkling_core`) needs no new code. What is missing is the
 hook: `--photon` in `ink_main.cpp`'s parser and the hierarchy call inside `forward_batch`'s path.
 
+### 3.5.4 The plan for this program (owner, 2026-12-14)
+
+This is the **main route**: `strata-q4-lite` and `strata`, where `--photon` is wired today, are the Qwen4 route and
+report only. What follows is the work on Inkling, in this order.
+
+- [ ] **Link `strata_photon` into `strata-inkling`** and add `--photon off|on|<file>` to
+  [`ink_main.cpp`](../engine/src/inkling2/ink_main.cpp)'s parser, default `off`. `off` must be byte-identical to the
+  path of today: the flag is parsed into `ServeConfig` and the only code that reads it is the container report, the
+  same shape as `generate.cpp`'s `Opts::photon_state`. / Target: `engine/src/inkling2/CMakeLists.txt`,
+  `engine/src/inkling2/ink_main.cpp`
+- [ ] **How the container reaches the engine.** Two candidates, and the choice is written down here rather than
+  discovered later:
+  - **(i) first candidate - `setup.py` extracts the members and passes `base.gguf` as `--native`.** The `.photon`
+    file is unpacked once by the setup run (both members saved, each with its own SHA-256), the sidecar's path is
+    recorded, and the engine is started with `--native <the base.gguf>` plus `--photon <the container>`. This keeps
+    `ink_gguf_loader.h` untouched: it already reads exactly the file the container names, and every other Inkling
+    path (`InkModelFile::open()`, the safetensors and `.strata` branches, the tests) stays as it is.
+  - **(ii) a `.photon` branch in the loader**, only if (i) turns out to be not enough. What (i) cannot cover: the
+    engine being handed a `.photon` path directly (a person's own file, `--native x.photon`), and keeping the two
+    members as one unit if the base file is later re-quantised. Both would need the loader to know the container.
+  - Decision: **(i)**. Reason: the smallest change to the program that runs the model, and the sidecar's
+    `photon.source_sha256` is checked against the very file that is passed, which is the check §2.5 already makes.
+    (ii) is a fallback, not a plan.
+- [ ] **Phase B's kernels go into `strata-inkling` at the §3.5.3 hook positions.** The Inkling geometry is *read*,
+  not assumed: width 2304, rank 64, chunk 512, prefix 16, tail 128 - the sidecar's own values (`photon.rank`,
+  `photon.chunk_size`, `photon.prefix_tokens`, `photon.prompt_tail_tokens`) and the container's `runtime.hierarchy`,
+  cross-checked against the loader's reading of the base file. The per-chunk cache is priced beside the expert
+  slots (`plan_vram_reserve()` / `plan_prefill_chunk()`), and the session state follows §3.5.3's last row.
+  / Target: `engine/src/photon/*`, `engine/src/inkling2/cuda/*`, `engine/src/inkling2/ink_main.cpp`
+- [ ] **The run config gets a PHOTON argument only when the engine takes one.** `strata-inkling` refuses an
+  unknown option today (`ink_main.cpp` 1269-1271), so until `--photon` exists there, `setup.py` writes no PHOTON
+  argument for this family - a config that names a flag the engine does not have does not start.
+
 Unconfirmed, recorded in `.ai_note.md` under "Questions for owner" rather than guessed here: whether the
 `inkling2_loop` `base.gguf` of the Kiyo1130 container loads in `strata-inkling` as it stands (the file is 16.4 GiB
 and has not been downloaded on this PC), which of the CUDA backends' prefill modes a PHOTON run may use, and how

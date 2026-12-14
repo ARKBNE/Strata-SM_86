@@ -40,19 +40,25 @@ coarsest latent stream. That description is the paper's abstract, which is what 
 
 What this fork implements is **not the paper's model but the PHOTON Rebuilt format**: HierGen inference from a
 hierarchy *sidecar* bolted onto an already trained GGUF model, read from a `.photon` container
-([`docs/photon-references.md`](docs/photon-references.md) §2). There are two targets on an RTX 3090 (sm_86), both
-open: **Qwen4-35B-A3B** and **Inkling-2-Mini** (the Kiyo1130 container, `architecture: inkling2_loop`, whose sidecar
-is trained — [docs/photon-investigation.md](docs/photon-investigation.md) §2.6). The work is **incomplete**: the
-reader is in, the hierarchy is not.
+([`docs/photon-references.md`](docs/photon-references.md) §2). There are two targets on an RTX 3090 (sm_86):
+**Inkling-2-Mini** (the Kiyo1130 container, `architecture: inkling2_loop`; its sidecar is trained —
+[docs/photon-investigation.md](docs/photon-investigation.md) §2.6) and **Qwen4-35B-A3B**. The work is
+**incomplete**: the reader is in, the hierarchy is not.
+
+**Where `--photon` stands, per program** — the switch is `off|on|<file>`, default `off`, and it only *reports* so far:
+
+| program | `--photon` | what it is for |
+|---|---|---|
+| [`strata-q4-lite`](engine/src/q4lite) (`.strata` v1.1) | wired (`46a995246`) | Qwen4-35B-A3B, report only |
+| [`strata`](engine/src/program/generate.cpp) (GGUF) | wired (`1031ed2ad`) | Qwen4-35B-A3B, report only |
+| [`strata-inkling`](engine/src/inkling2) (Inkling-2-Mini) | **not wired yet** | the **main** route; planned in [docs/photon-investigation.md](docs/photon-investigation.md) §3.5.4 |
 
 **Done** (commits `46a995246`, `a85fdb809`, `b506e70a9`, `f57a909ba`, `44679cb1b`, `1031ed2ad`):
 
 - the `.photon` v1 container reader and the HierGen sidecar checks
   ([`engine/src/photon/`](engine/src/photon), the shared `strata_photon` target, 19 CPU checks in
-  [`photon_sidecar_test`](engine/tests/photon/photon_sidecar_test.cpp)), and a `--photon off|on|<file>` switch
-  that defaults to `off` **in both programs**: the `.strata` host `strata-q4-lite`
-  ([`engine/src/q4lite/`](engine/src/q4lite)) and the GGUF program `strata`
-  ([`engine/src/program/generate.cpp`](engine/src/program/generate.cpp));
+  [`photon_sidecar_test`](engine/tests/photon/photon_sidecar_test.cpp)), and the `--photon off|on|<file>` switch in
+  the two Qwen4 programs above;
 - the sidecar's tensor values measured from the real Inkling file, nine tensors, none of them all zero
   ([`docs/photon-investigation.md`](docs/photon-investigation.md) §2.6,
   [`tools/photon-sidecar-values.txt`](tools/photon-sidecar-values.txt));
@@ -62,7 +68,8 @@ reader is in, the hierarchy is not.
   invisible.
 
 **Not done**: Phases B and later — hierarchical prefill, the top-down decoder, the generation loop and the server
-wiring. The on-card `--photon off` identity test is planned for once the hierarchy runs.
+wiring — in every program, and `--photon` in `strata-inkling`. The on-card `--photon off` identity test is planned
+for once the hierarchy runs.
 
 **The order this work is going in** (the owner's, 2026-12-14): (1) `setup.py` recognises a `.photon` URL and
 range-downloads its members with each member's SHA-256 checked, saving them and recording the sidecar's path;
