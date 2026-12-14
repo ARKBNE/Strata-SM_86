@@ -867,7 +867,7 @@ PREVIEW_FAMILIES = OWN_PATH_FAMILIES             # the earlier name (tools and t
 # Tencent Hy4-Flash (220B-A12B), Strata's own `.strata` v1.0 builds: a family with its own engine program (strata-hy4, a component like a model shape's engine), its own files
 # (one build + the Engram shard every build shares + an optional Vision shard) and its own installer, install_hy4_flash.  Not in OWN_PATH_FAMILIES: that table's installer is
 # the single-GGUF one (mmproj, MTP, GGUF tokenizer) and its membership is pinned by tests.  The files, sizes and rules are strata_control/hy4_family.py and hy4_fit.py.
-from strata_control import custom_models, hy4_family, hy4_fit, hy4_gguf, inkling_family, inkling_fit, ling32_family, ling32_fit, qwen4_family, qwen4_fit  # noqa: E402
+from strata_control import custom_models, hy4_family, hy4_fit, hy4_gguf, inkling_family, inkling_fit, ling32_family, ling32_fit, photon_container, qwen4_family, qwen4_fit  # noqa: E402
 HF_REVISIONS[hy4_gguf.REPO] = hy4_gguf.REVISION                  # AngelSlim's Hy4-Flash GGUF builds (0.2.25), pinned to the commit hy4_gguf.FILES was read at
 HY4_FAMILIES = {
     hy4_family.FAMILY: {
@@ -12124,6 +12124,127 @@ def qwen4_ext_base(model: str | None) -> str:
     """The resolve/ folder of an external repository (`--model hf:owner/repo`), as the download URLs are built."""
     repo = qwen4_family.external_repo(model)
     return f"{hf_endpoint()}/{repo}/resolve/main" if repo else ""
+
+
+# ---- PHOTON containers (a `.photon` URL, or `hf:owner/repo` whose resolve URL ends in one) ----
+#: The per-run record of a container this setup read: {"url", "header", "family", "folder", "members": {role: Path}}.
+#: Written by photon_read(), read by photon_fetch() and by the run config's `--native` (docs §3.5.4: the members are
+#: extracted, `base.gguf` is handed to the engine, and no PHOTON argument goes into the config until `strata-inkling`
+#: takes `--photon`).
+_PHOTON: dict = {}
+
+
+def photon_container_url(s: str | None) -> str | None:
+    """The address of a `.photon` container in a `--model` string: a path or `file://` URL ending in `.photon`, or an
+    https://.../*.photon download address.  None for anything else (a build name, a repository page URL, a plain
+    Hugging Face repository)."""
+    t = str(s or "").strip()
+    return t if t.lower().endswith(".photon") else None
+
+
+def photon_member_url(url: str) -> str:
+    """The address the members are downloaded from: the container's own.
+
+    A `.photon` is one file on the server, so `download()` fetches it and the member is taken out of it
+    (`photon_container.extract_member`); a repository serves a container as a file of its own, not as separate
+    members, so there is no per-member address."""
+    return str(url)
+
+
+def photon_read(source: str, *, timeout: float = 30.0) -> dict:
+    """Read a `.photon` container's header (two ranged GETs, no model download) and say what it holds.
+
+    Returns {"url", "header", "family", "members"}; fails with one plain sentence when the address is not a container
+    or the header is not readable.  The family comes from the header's own `runtime.source.architecture`
+    (photon_container.family_of), never from the repository's name."""
+    url = photon_container_url(source)
+    if not url:
+        fail(f"{source} is not a PHOTON container", "a .photon file (a download address or a path) is expected")
+    try:
+        header = photon_container.read_header(url, timeout=timeout)
+    except photon_container.PhotonHeaderError as exc:
+        fail(str(exc), "check the address (it is the container's own download link, not a page)")
+    except (OSError, ValueError) as exc:            # a dead host, a refused range, a short read: one plain sentence
+        fail(f"cannot read {url}: {exc}", "check your internet connection and run it again" + proxy_hint())
+    family = header.family
+    if not family:
+        fail(f"the container is of {header.architecture or 'an unknown architecture'}, which Strata does not run",
+             "the families are: " + ", ".join(sorted(set(photon_container.ARCH_TO_FAMILY.values()))))
+    say(f"  PHOTON container: {header.architecture} -> {family}")
+    say(f"  {header.base.name}: {header.base.size:,} bytes (sha256 {header.base.sha256[:12] or 'not declared'})")
+    side = header.sidecar
+    if side is not None:
+        say(f"  {side.name}: {side.size:,} bytes (sha256 {side.sha256[:12] or 'not declared'})")
+    hierarchy = header.hierarchy
+    if hierarchy:
+        say("  hierarchy: chunk " + str(hierarchy.get("chunk_size", "?")) + ", prefix "
+            + str(hierarchy.get("prefix_tokens", "?")) + ", tail " + str(hierarchy.get("prompt_tail_tokens", "?"))
+            + ", " + str(hierarchy.get("training_steps", "?")) + " training steps")
+    _PHOTON.clear()
+    _PHOTON.update(url=url, header=header, family=family,
+                   members={m.name: m for m in (header.base, side) if m is not None})
+    return {"url": url, "header": header, "family": family, "members": _PHOTON["members"]}
+
+
+def photon_fetch(a, folder: Path, info: dict | None = None) -> dict:
+    """Take a container's members out to `folder` and hand them to the engine.
+
+    The container is one file on the server, so it is downloaded whole by setup's own `download()` (resumable, a
+    progress line, parallel connections) into `<folder>/<container name>` and every member is then cut out of it with
+    the entry's own offset and size (`photon_container.extract_member`) and checked against the SHA-256 the container
+    declares.  A member that is already whole and carries that hash is not cut again; a `.part` is continued by
+    `download()`.  Returns {"base": Path, "sidecar": Path | None, "bytes": int}: `base` is what `--native` gets."""
+    info = info or _PHOTON
+    header = info.get("header")
+    if header is None:
+        fail("no PHOTON container was read", "read one first (photon_read)")
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    box = folder / Path(info["url"]).name
+    box_total = box.stat().st_size if box.is_file() else 0
+    box_size = header.header_bytes + header.bytes_total          # the container's own size, from its member table
+    plan = photon_container.member_plan(header, folder)
+    todo = sum(row["todo"] for row in plan)
+    if todo:
+        free = free_gb(folder)
+        say(f"  {len(plan)} member(s) of the container: {todo:,} bytes to extract, {free:.0f} GB free in {folder}")
+        if free * 1e9 < todo + (box_size - box_total):
+            fail(f"not enough free disk space in {folder}: the members need {todo:,} bytes and the container itself "
+                 f"{box_size:,}, {free:.0f} GB are free",
+                 "use --models-dir on a bigger drive")
+    if box_total != box_size:
+        download(photon_member_url(info["url"]), box, box.name, expect=(box_size, None))
+        if box.stat().st_size != box_size:
+            fail(f"{box.name} is {box.stat().st_size:,} bytes, the container says {box_size:,}",
+                 "run it again (the download resumes where it stopped)")
+    out = {"base": None, "sidecar": None, "bytes": todo}
+    for row in plan:
+        member = row["member"]
+        dst = row["path"]
+        role = "the model" if dst.name == header.base.name else "the hierarchy"
+        if row["have"] == member.size and (not member.sha256 or ready_verified(dst, member.sha256)):
+            ok(f"{dst.name} already extracted ({role})")
+        else:
+            say(f"  extracting {member.name} ({role}) ...")
+            try:
+                photon_container.extract_member(box, header, member.name, dst)
+            except photon_container.PhotonHeaderError as exc:
+                fail(str(exc), "run setup again (the members are cut from the container that is already on the disk)")
+            verify_sha256(dst, member.size, member.sha256) if member.sha256 else mark(dst)
+        if member.size and dst.stat().st_size != member.size:
+            fail(f"{member.name} is {dst.stat().st_size:,} bytes, the container says {member.size:,}")
+        out["base" if dst.name == header.base.name else "sidecar"] = dst
+    _PHOTON["folder"] = folder
+    _PHOTON["paths"] = out
+    return out
+
+
+def photon_run_config_note(folder: Path) -> list:
+    """What a PHOTON install writes into a run config today: the members' paths, no engine argument.
+
+    `strata-inkling` refuses an unknown option (`ink_main.cpp`), so a `--photon` flag can only be written once the
+    engine takes it (docs §3.5.4); until then the members are on the disk and the config names the model file."""
+    return [f"  PHOTON members in {folder}: " + ", ".join(sorted(p.name for p in Path(folder).glob("*.gguf")))]
 
 
 _SOURCE_PICK: dict = {}                            # the Download source pick of this run, measured once by qwen4_pick_source (a per-run cache, like _EXT_LISTING)
