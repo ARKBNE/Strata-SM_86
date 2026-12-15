@@ -1168,6 +1168,19 @@ if(STRATA_BUILD_TESTS AND TARGET strata_photon AND EXISTS "${_photon_tests}/phot
     message(STATUS "strata photon: the reference's interpreter is '${_photon_python}'")
   endif()
 endif()
+# The Inkling adapter (engine/src/inkling2/ink_photon_adapter.h): the one path from `k_ink_embed_norm`'s rows into the
+# shared hierarchy, host only.  It is registered here and not beside the other Inkling tests because it links the same
+# shared `strata_photon` the two PHOTON tests link, and this is the block that declares it for a CPU-only configure.
+# The headers it includes come from `src/inkling2` (ink_manifest.h for the model's own hidden size).
+if(STRATA_BUILD_TESTS AND TARGET strata_photon
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/ink_photon_adapter_test.cpp")
+  enable_testing()
+  add_executable(ink_photon_adapter_test tests/core/ink_photon_adapter_test.cpp)
+  target_include_directories(ink_photon_adapter_test PRIVATE include src/inkling2)
+  target_link_libraries(ink_photon_adapter_test PRIVATE strata_photon)
+  add_test(NAME ink_photon_adapter_test COMMAND ink_photon_adapter_test)
+endif()
+
 if(STRATA_BUILD_TESTS AND TARGET strata_photon AND EXISTS "${_photon_tests}/photon_sidecar_test.cpp")
   enable_testing()
   add_executable(photon_sidecar_test tests/photon/photon_sidecar_test.cpp)

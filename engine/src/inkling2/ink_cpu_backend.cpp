@@ -6,10 +6,12 @@
 #define INKLING_DEFINE_STBI 1
 #include "ink_backend.h"
 #include "ink_cold_store.hpp"
+#include "ink_photon_adapter.h"
 #include "ink_vision.h"
 #include "strata/core/moe_wave_plan.hpp"
 #include "strata/core/router_lookahead_v2.hpp"
 #include "strata/inkling2/inkling2_loop.hpp"
+#include "strata/photon/photon_sidecar.hpp"
 #include "strata/platform/cgroup_mem.hpp"
 #include "strata/quant/isa.hpp"
 #include "strata/quant/sk_codecs.hpp"
@@ -121,6 +123,12 @@ struct CpuSlot {
     std::vector<std::vector<float>>   ckpt_swa_v_scales;
     int ckpt_dspark_len = 0;
 };
+
+// The PHOTON hooks of the CPU backend (declared here, defined after `CpuBackend`).  They are free functions rather
+// than new virtuals on `ink_backend.h`, because that header's ABI does not move in this work (owner, 2026-12-15,
+// Step 2); `CpuBackend` names them as friends so they can reach the four members they hold.
+bool ink_cpu_backend_set_photon_sidecar(InkBackend* b, const strata::photon::SidecarTensors& sc);
+bool ink_cpu_backend_photon_report(const InkBackend* b, uint64_t& steps, bool& applied, std::string& why);
 
 class CpuBackend final : public InkBackend {
 public:
@@ -428,6 +436,29 @@ public:
                 decode_packed_row(emb_pk, batch.token_ids[b], raw_row.data());
                 rms_norm_f32(raw_row.data(), emb_nw, cur.data() + static_cast<size_t>(b) * D, D, c_.rms_eps);
             }
+        }
+
+        // 1b. PHOTON (docs/photon-investigation.md §3.5.3 "Where the hierarchy actually sits"): `cur` is this
+        // engine's `d_cur` - the rows `k_ink_embed_norm` writes into `[M, kInkHidden]` on the card (cuda/
+        // ink_kernels.cuh 17), the same lookup + embed_norm RMSNorm + image-row bypass as the loop above.  The one
+        // adapter path (`ink_photon_adapter.h`) hands them to the shared hierarchy; `--photon off` and every run
+        // without a sidecar leave `photon_sidecar_given_` false and never enter it, so this block is the whole
+        // difference and the tokens below are computed exactly as before.
+        if (photon_sidecar_given_) {
+            // The shared arithmetic takes the tokens as `uint64_t` (the ids are a vocabulary of a few hundred
+            // thousand, so the widening is exact); `StepBatch::token_ids` is `int32_t` because that is how the rest
+            // of the engine carries them.
+            std::vector<uint64_t> ph_ids(static_cast<size_t>(B));
+            for (int b = 0; b < B; ++b) ph_ids[static_cast<size_t>(b)] = static_cast<uint64_t>(batch.token_ids[b]);
+            const InkPhotonHierarchy ph = ink_photon_hierarchy(
+                photon_sidecar_, static_cast<uint64_t>(D), ph_ids.data(), static_cast<size_t>(B), cur.data(),
+                static_cast<size_t>(D), kInkPhotonTopk);
+            photon_last_why_ = ph.why;
+            photon_applied_ = ph.applied;
+            ++photon_steps_;
+            // Step 2 wires the path only: the context `ph.out.ctx` returns is read by the top-down decode of a later
+            // stage, so nothing of it reaches the tokens below.  `photon_hierarchy_applied()` is still false, which is
+            // what keeps this whole block off until that switch moves.
         }
 
         // Per-token log-position scaling tau
@@ -1308,12 +1339,25 @@ private:
         std::vector<uint8_t> bytes;
     };
 
+    friend bool ink_cpu_backend_set_photon_sidecar(InkBackend*, const strata::photon::SidecarTensors&);
+    friend bool ink_cpu_backend_photon_report(const InkBackend*, uint64_t&, bool&, std::string&);
+
     const InkModelFile* model_ = nullptr;
     BackendOpts opts_;
     InkCfg c_;
     DsparkCfg dspark_cfg_;
     KvDtype default_kv_dtype_ = KvDtype::FP16;
     bool has_dspark_ = false;
+
+    // PHOTON (docs/photon-investigation.md §3.5.5 question 1): the sidecar of the container this backend runs over,
+    // given by `ink_cpu_backend_set_photon_sidecar()` after `make_cpu_backend()` and before `init()`; empty for every
+    // run without one.  The adapter (`ink_photon_adapter.h`) is the only reader of its tensors - nothing in the
+    // backend knows their names or shapes.
+    strata::photon::SidecarTensors photon_sidecar_;
+    bool photon_sidecar_given_ = false;
+    std::string photon_last_why_;   // the last call's answer, for the run's report
+    bool photon_applied_ = false;   // whether the last call ran the hierarchy
+    uint64_t photon_steps_ = 0;     // how many forwards asked it
 
     std::unordered_map<std::string, std::vector<float>> trunk_f32_;
     std::unordered_map<std::string, PackedTensor> packed_trunk_;
@@ -1400,6 +1444,40 @@ private:
         sl.dspark_len = std::max(sl.dspark_len, pos + 1);
     }
 };
+
+// The PHOTON sidecar of a run, handed to the CPU backend after `make_cpu_backend()` and before `init()`.  It is a
+// free function over the `InkBackend` interface rather than a new virtual on `ink_backend.h`, because the ABI of that
+// header does not move in this work (owner, 2026-12-15, Step 2): the engine that owns the container - `ink_main.cpp`
+// today - names the sidecar here, and `CpuBackend::forward_batch()` is the only reader.
+//
+// The backend is recognised by `backend_name()`, the interface's own question, so no RTTI is needed and a backend of
+// another engine answers false without being touched.  A sidecar that has not passed `check_sidecar` is still
+// accepted: the adapter's readiness check (`ink_photon_hierarchy_ready`) is where a bad geometry is reported, once,
+// in one sentence.
+bool ink_cpu_backend_set_photon_sidecar(InkBackend* b, const strata::photon::SidecarTensors& sc) {
+    if (b == nullptr) return false;
+    if (std::strcmp(b->backend_name(), "cpu") != 0) return false;
+    CpuBackend& cpu = static_cast<CpuBackend&>(*b);
+    cpu.photon_sidecar_ = sc;
+    cpu.photon_sidecar_given_ = true;
+    return true;
+}
+
+// What the last PHOTON call answered, for a run's report: `steps` how many forwards asked, `applied` whether the
+// last one ran the hierarchy, `why` its sentence.  The same values the backend holds, read through the interface, so
+// a report needs no cast and no knowledge of the tensors.
+bool ink_cpu_backend_photon_report(const InkBackend* b, uint64_t& steps, bool& applied, std::string& why) {
+    steps = 0;
+    applied = false;
+    why.clear();
+    if (b == nullptr) return false;
+    if (std::strcmp(b->backend_name(), "cpu") != 0) return false;
+    const CpuBackend& cpu = static_cast<const CpuBackend&>(*b);
+    steps = cpu.photon_steps_;
+    applied = cpu.photon_applied_;
+    why = cpu.photon_last_why_;
+    return true;
+}
 
 }  // namespace
 
