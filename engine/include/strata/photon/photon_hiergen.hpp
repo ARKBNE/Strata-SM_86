@@ -42,6 +42,7 @@ struct ChunkSummary {
 /// One prompt through the hierarchy.
 struct HiergenOut {
     uint64_t chunk_count = 0;
+    uint64_t groups = 0;         ///< the pools a chunk was cut into (`hiergen`'s `groups`, read back from the sidecar)
     std::vector<ChunkSummary> chunks;
     std::vector<uint64_t> tail_tokens;         ///< the last `tail` tokens of the prompt, kept token by token
     std::vector<float> embeddings;             ///< (n_tokens * width,) every row, padded rows of a chunk included
@@ -63,6 +64,18 @@ struct HiergenOut {
     double lat_rms = 0.0;
     double ctx_rms = 0.0;
 };
+
+/// The number of pools a chunk is cut into, read from the sidecar's own tensor shapes - `chunk_down` is
+/// (width * groups, rank) in every published sidecar and the arithmetic lays the group planes side by side, so this
+/// is the number `hiergen()` takes as its `groups`.  0 when the shapes do not say, so a caller asks instead of
+/// writing a literal.
+uint64_t sidecar_groups(const SidecarTensors& sc);
+
+/// The engine's hidden size against the sidecar's `width`.  "" when the two are the same number, else the refusal
+/// with both of them.  An engine asks this before it hands the hierarchy embedding rows: the rows are
+/// `rows_per_token` wide and every tensor of the sidecar is `width` wide, and nothing else in a run compares them.
+/// A 0 on either side is not a mismatch to report - `hiergen()` refuses a sidecar with no geometry in its own words.
+std::string check_width(uint64_t engine_width, uint64_t sidecar_width);
 
 /// The pooling and the context encoder of §2.2, step for step.  `sc` has to have passed `check_sidecar` and been
 /// read by `read_sidecar` (its `chunk`, `prefix`, `rank`, `width`, `tail` and the two calibration constants are the

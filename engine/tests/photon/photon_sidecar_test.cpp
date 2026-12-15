@@ -25,6 +25,7 @@
 
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/photon/photon_file.hpp"
+#include "strata/photon/photon_hiergen.hpp"
 #include "strata/photon/photon_sidecar.hpp"
 
 using namespace strata::photon;
@@ -266,6 +267,63 @@ int main(int argc, char** argv) {
                 const std::string l2 = photon_start_line(bare, 0, 0);
                 check(l2.find("chunk 64") != std::string::npos && l2.find("prefix 4") != std::string::npos,
                       "the line falls back to the sidecar's chunk and prefix");
+            }
+
+            // 2b. the two numbers an engine asks the sidecar for before it hands over embedding rows
+            // (`engine/src/photon/`'s shared API, docs/photon-investigation.md §3.5.5: the geometry question of the
+            // adapter).  Both are read off the tensors, so an engine writes no literal - not a `4` for the pools and
+            // not the width - and a wrong one says so with both figures.
+            check(sidecar_groups(got) == 4, "the pool count is read off chunk_down's own shape");
+            {   // a sidecar without the geometry says 0 rather than inventing a number
+                SidecarTensors blank;
+                check(sidecar_groups(blank) == 0, "a sidecar with no geometry answers 0");
+                SidecarTensors no_rows = got;
+                no_rows.chunk_down.clear();
+                check(sidecar_groups(no_rows) == 0, "no chunk_down is not a pool count either");
+                SidecarTensors ragged = got;
+                ragged.chunk_down.assign(width * 4 * rank + 1, 0.0f);   // not a whole number of pool planes
+                check(sidecar_groups(ragged) == 0, "a partial pool plane is not a whole pool");
+            }
+            check(check_width(got.width, got.width).empty(), "the engine's width against the sidecar's own");
+            check(check_width(0, got.width).empty() && check_width(got.width, 0).empty(),
+                  "a missing figure on either side is not a mismatch");
+            const std::string mismatch = check_width(2304, got.width);
+            std::printf("  width mismatch: %s\n", mismatch.c_str());
+            check(!mismatch.empty(), "another hidden size is a mismatch");
+            check(mismatch.find(std::to_string(got.width)) != std::string::npos &&
+                      mismatch.find("2304") != std::string::npos,
+                  "the mismatch names both numbers");
+            check(mismatch.find("width") != std::string::npos, "the mismatch says which figure is the sidecar's");
+            // The hierarchy of one prompt through the shared entry point, over the sidecar this test wrote.  It runs
+            // only on the shapes and the settings: `hiergen` reads its geometry off the sidecar, so the same call
+            // works for any model whose sidecar has the same tensors.
+            {
+                const size_t n_tokens = 128;
+                std::vector<uint64_t> ids(n_tokens);
+                for (size_t i = 0; i < n_tokens; ++i) ids[i] = i;
+                std::vector<float> rows(n_tokens * width, 0.25f);
+                HiergenOut out;
+                const std::string herr = hiergen(got, sidecar_groups(got), ids.data(), n_tokens, rows.data(), width,
+                                                 8, out);
+                std::printf("  hiergen: %s\n", herr.empty() ? "ran" : herr.c_str());
+                check(herr.empty(), "the shared entry point runs: " + herr);
+                check(out.groups == sidecar_groups(got), "the run reports the pools it used");
+                check(out.embeddings_rows == n_tokens, "every row of the prompt is reported");
+                check(out.embeddings.size() == n_tokens * width, "the embeddings come back as rows of the sidecar's width");
+                check(!out.chunks.empty() && out.chunks.size() == out.chunk_count, "the prompt became chunks");
+                check(out.chunk_count == 2, "the body of 112 tokens with chunk 64 gives two chunks");
+                for (const ChunkSummary& cs : out.chunks)
+                    check(cs.pooled.size() == 4 * width && cs.down.size() == rank && cs.up.size() == width,
+                          "every chunk's intermediates carry the sidecar's own sizes");
+                check(out.ctx.size() == prefix, "the prefix comes back at the sidecar's prefix length");
+                // A wrong pool count is refused by the same shape the sidecar is written from.
+                const std::string bad = hiergen(got, 8, ids.data(), n_tokens, rows.data(), width, 8, out);
+                check(!bad.empty() && bad.find("chunk_down") != std::string::npos,
+                      "a pool count the sidecar's shape does not hold is refused: " + bad);
+                const std::string wide = hiergen(got, sidecar_groups(got), ids.data(), n_tokens, rows.data(),
+                                                 2304, 8, out);
+                check(!wide.empty() && wide.find(std::to_string(width)) != std::string::npos,
+                      "embedding rows of another width are refused: " + wide);
             }
         } catch (const std::exception& e) {
             std::printf("  exception: %s\n", e.what()); std::fflush(stdout);

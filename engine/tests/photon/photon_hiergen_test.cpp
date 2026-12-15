@@ -279,6 +279,8 @@ struct Case {
     std::string name;
     // the C++ path
     std::vector<ChunkSummary> chunks;
+    uint64_t groups = 0;        ///< the pools `hiergen` reported it ran with
+    uint64_t sidecar_width = 0; ///< the sidecar's own `width`, the figure the engine has to match
     std::vector<int> tail;
     std::vector<float> ctx, lat, down, pooled, up;
     double lat_rms = 0.0;
@@ -343,13 +345,30 @@ static bool run_case(const std::string& dir, uint64_t topk, Case& c, std::string
     }
     const JNode* groups = have_manifest ? manifest.get("groups") : nullptr;
     const uint64_t g_n = static_cast<uint64_t>(groups ? groups->d(4) : 4);
+    // The pool count an engine passes is the one the sidecar's own tensor shape holds, and the case's `manifest.json`
+    // says which one the reference ran with.  The two are compared before the run, so a disagreement is stated as
+    // that and not as a wrong number later.
+    const uint64_t sc_groups = sidecar_groups(sc);
+    c.sidecar_width = sc.width;
+    if (sc_groups != g_n) {
+        err = dir + ": the sidecar's chunk_down holds " + std::to_string(sc_groups) + " pools and the reference ran " +
+              std::to_string(g_n);
+        return false;
+    }
+    c.groups = sc_groups;
+    const std::string wbad = check_width(sc.width, sc.width);
+    if (!wbad.empty()) { err = dir + ": " + wbad; return false; }
 
     std::vector<uint64_t> ids(tokens.size());
     for (size_t i = 0; i < tokens.size(); ++i) ids[i] = static_cast<uint64_t>(tokens[i]);
 
     HiergenOut out;
-    err = hiergen(sc, g_n, ids.data(), ids.size(), rows.data(), sc.width, topk, out);
+    err = hiergen(sc, sc_groups, ids.data(), ids.size(), rows.data(), sc.width, topk, out);
     if (!err.empty()) return false;
+    check(out.groups == sc_groups,
+          dir + ": the run reports the pools it used (" + std::to_string(out.groups) + " of " +
+              std::to_string(sc_groups) + ")");
+    check(out.embeddings_rows == ids.size(), dir + ": every row of the prompt is reported");
     c.chunks = out.chunks;
     c.ctx = out.ctx;
     c.lat = out.lat32;
@@ -444,6 +463,21 @@ static std::vector<double> slice_of(const std::vector<double>& v, size_t from, s
 
 static void compare_case(const Case& c) {
     if (!c.have) { skip(c.name + " (the hierarchy did not run)"); return; }
+    // The pool count is the number every later figure of the case is laid out with, so the sidecar's own shape, the
+    // reference's manifest and the run's report are the same number here - and a sidecar of another width is
+    // refused by name (`check_width`), which is what an engine asks before it hands over embedding rows.
+    check(c.groups != 0 && c.sidecar_width != 0,
+          c.name + ": the sidecar carries a width and a pool count");
+    if (const Layout l0 = layout_of(c); l0.width != 0)
+        check(l0.width == c.sidecar_width,
+              c.name + ": the case's rows are " + std::to_string(l0.width) + " wide, the sidecar is width " +
+                  std::to_string(c.sidecar_width));
+    for (const ChunkSummary& cs : c.chunks)
+        check(cs.pooled.size() == c.groups * c.sidecar_width,
+              c.name + ": a chunk pools its tokens into the sidecar's own number of pools");
+    check(check_width(c.sidecar_width, c.sidecar_width).empty(), c.name + ": the sidecar's width against itself");
+    check(!check_width(c.sidecar_width, c.sidecar_width + 1).empty(),
+          c.name + ": a hidden size of one more is a mismatch");
     if (!c.comparable) {
         std::printf("  ok   %s ran: %llu chunks, ctx[0] %.6f, lat rms %.6f - no expected.json in the folder, so "
                     "nothing was compared\n",

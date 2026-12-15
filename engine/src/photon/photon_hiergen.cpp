@@ -79,6 +79,26 @@ void matmul(const float* x, size_t m, const float* w, size_t k, size_t n, std::v
 
 }  // namespace
 
+/// The number of pools a chunk is cut into, from the sidecar's own tensor shapes: `chunk_down` is
+/// (width * groups, rank) in every published sidecar (docs/photon-investigation.md §2.2), which is the number
+/// `hiergen()` takes as its `groups` and checks.  0 when the shapes do not say.
+uint64_t sidecar_groups(const SidecarTensors& sc) {
+    if (sc.chunk_down.empty() || sc.rank == 0 || sc.width == 0) return 0;
+    const size_t per_pool = static_cast<size_t>(sc.rank) * static_cast<size_t>(sc.width);
+    if (per_pool == 0 || sc.chunk_down.size() % per_pool != 0) return 0;
+    return static_cast<uint64_t>(sc.chunk_down.size() / per_pool);
+}
+
+/// The engine's hidden size against the sidecar's `width`.  Both numbers appear in the refusal, because the person
+/// reading it has to know which of the two the sidecar was trained at.  A 0 on either side is left to `hiergen()`:
+/// a sidecar with no geometry has its own message, and an engine that has no width yet is not a mismatch.
+std::string check_width(uint64_t engine_width, uint64_t sidecar_width) {
+    if (engine_width == 0 || sidecar_width == 0) return "";
+    if (engine_width == sidecar_width) return "";
+    return "the hierarchy's sidecar is width " + std::to_string(sidecar_width) + " and this engine's hidden size is " +
+           std::to_string(engine_width) + ": the sidecar was trained at another width, so its tensors do not line up with the engine's embedding rows";
+}
+
 /// The root mean square of `n` values - the figure the reference's `summary` reports over every intermediate.
 /// Public so a test can recompute it over a vector it holds.
 double rms_of_public(const float* p, size_t n) { return rms_of(p, n); }
@@ -117,10 +137,11 @@ std::string hiergen(const SidecarTensors& sc, uint64_t groups, const uint64_t* t
     // The number of pools the sidecar was trained with, read from `chunk_down`'s own shape: it is (width * 4,
     // rank) in every published sidecar and the arithmetic lays the group planes side by side, so a `groups` that
     // is not that number is a mistake the caller has to hear about, not a shape that quietly multiplies.
-    const size_t pools = sc.rank ? sc.chunk_down.size() / (static_cast<size_t>(sc.rank) * width) : 0;
+    const uint64_t pools = sidecar_groups(sc);
     if (pools != groups_n)
         return "photon.chunk_down is (width * " + std::to_string(pools) + ", rank), so this sidecar pools a chunk " +
                std::to_string(pools) + " times, and `groups` is " + std::to_string(groups_n);
+    out.groups = pools;
 
     // 2. the chunks.  The number of chunks comes from the body's length (`n_chunks = ceil(body / chunk)`,
     // `hiergen` line 244) but the rows are sliced out of the WHOLE embedding (`rows = emb[lo:lo + chunk]`, line
