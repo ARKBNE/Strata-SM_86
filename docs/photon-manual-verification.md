@@ -451,8 +451,29 @@ are in `ink_photon_refusals.h` (1.3 runs the rule without a model).
 
 **Paste.** The four refusals, each with the command that produced it.
 
-**Undo / roll back.** As 1.3. The 24 GB fit itself is **not priced yet**: the per-chunk KV and the latents are not
-implemented, so `plan_vram_reserve()` / `plan_prefill_chunk()` and `SlotMemBudget` have no PHOTON figure to give.
+**What is priced now, and what still is not** (作業 4, 2026-12-15). The per-slot price is in
+(`estimate_photon_slot_bytes()` of `engine/src/inkling2/ink_batch.h`, read by `plan_vram_reserve()` of
+`engine/src/inkling2/cuda/ink_cuda_backend.cu`), and the figures are:
+
+| what | at the Inkling sidecar's own geometry (width 2304, prefix 16, chunk 512) |
+|---|---|
+| one chunk's latents | `width x 4` B F32 = **9 216 B** |
+| one context block | FP16 **73 728 B**, FP8_E4M3 **39 168 B** (16 rows x one row of `width`) |
+| a 256-chunk conversation, one slot | **2 359 296 B** of latents; the context block does not grow with it |
+| the same slot's own ShortConv state | **1 916 928 B** |
+| where the latents cross it | **208 chunks exactly** (`208 x 9216 = 1 916 928`) |
+| one slot's global K/V at 128K, FP16 | **4 294 967 296 B** - the whole PHOTON part above is **4.0 %** of it |
+
+These are **counts of rows and of bytes, not measurements**: no card, no model, no run. `ink_batch_budget_test`
+asserts them (`build/photon-hier/scratch/cfg-cuda` and `cfg-cpu-ink`, 2026-12-15, both `OK`), and the start-up line a
+PHOTON run prints is `[InkCUDA] PHOTON: <MiB> held back for the hierarchy (…)`.
+
+**The 24 GB fit itself is still not measured**, and it is the part this item asks for: run 2.1 with `--parallel 4`
+and read the free MiB afterwards. `plan_prefill_chunk()` carries no PHOTON figure on purpose - the chunk is chosen
+from the memory left *after* the experts, and the hierarchy's state does not change how large a prompt chunk is.
+
+**Undo / roll back.** As 1.3. The four refusals are unaffected: they are answered by `ink_photon_refusals.h` and not
+by the planner, so the price above changes no refusal and no number in it.
 
 ### 2.6 Condition E — quality and speed on the real model
 

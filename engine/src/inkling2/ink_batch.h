@@ -131,22 +131,53 @@ inline uint8_t f32_to_fp8_e4m3(float x) noexcept {
 }
 
 // ---- Per-Slot Memory Footprint Estimator (exact Inkling-2-Mini geometry) ----
+//
+// The four fields below are the ones every path pays.  The three after them belong to a PHOTON (HierGen) run only and
+// are **0 on every other path**, so `--photon off` prices exactly what it priced before (`total_bytes()` sums both
+// halves; a zero field adds nothing).
 struct SlotMemBudget {
     size_t swa_kv_bytes = 0;     // 40 SWA visits x min(max_ctx, 1024) x 2 (K+V) x 1024 x elem_bytes
     size_t global_kv_bytes = 0;  // 8 Global visits x max_ctx x 2 (K+V) x 1024 x elem_bytes
     size_t sconv_bytes = 0;      // 48 visits x 3 lags x (1024+1024+2304+2304) x 2B = 3.83 MB
     size_t dspark_bytes = 0;     // 2 SWA-1025 + 1 Global KV + f_rnn ring
-    size_t total_bytes() const { return swa_kv_bytes + global_kv_bytes + sconv_bytes + dspark_bytes; }
+    // ---- The PHOTON (HierGen) part: 0 on every path that is not a PHOTON run (see below the struct) ----
+    size_t photon_ctx_rows = 0;      // context rows the card holds for this slot (0: none)
+    size_t photon_latent_bytes = 0;  // the per-chunk latents, one row per pooled chunk (F32)
+    size_t photon_ctx_bytes = 0;     // the context rows P(prefix), in the run's own K/V type
+    size_t total_bytes() const { return swa_kv_bytes + global_kv_bytes + sconv_bytes + dspark_bytes
+                                       + photon_latent_bytes + photon_ctx_bytes; }
 };
+
+// Bytes per token per visit for K + V combined, in the run's own K/V type.  This is the `SlotKvPages` rule of this
+// header (its `k_row_bytes()` / `v_row_bytes()` / `k_scales_per_tok()` / `v_scales_per_tok()`), written once so the
+// estimator and the PHOTON price cannot drift apart.  `kv_dim` is the model's K/V width (8 heads x 128 = 1024 on
+// Inkling-2-Mini); 0 means "the default", which is the figure every path used before.
+inline size_t ink_kv_tok_bytes(KvDtype kv_dtype, int kv_dim = 0) {
+    const size_t d = (kv_dim > 0) ? static_cast<size_t>(kv_dim) : static_cast<size_t>(8u * 128u);
+    if (kv_dtype == KvDtype::FP8_E4M3) return 2u * d;
+    if (kv_dtype == KvDtype::K8V8) return 2u * d + 2u * (d / 64u) * 2u;
+    if (kv_dtype == KvDtype::K8V4) return d + (d / 2u) + (d / 64u) * 2u + (d / 64u) * 4u;
+    return 2u * d * 2u;  // FP16: 4096 B at kv_dim 1024
+}
+
+// Bytes of ONE row of `n` values, one vector, in the run's own K/V type: the `SlotKvPages` storage rules of this
+// header (`k_row_bytes()`, `v_row_bytes()`, `k_scales_per_tok()`, `v_scales_per_tok()`), written once.  The K/V pools
+// store two such rows per token per visit at `kv_dim` and the hierarchy's state stores one at its own `width`, so the
+// two prices differ by that factor and by nothing else.  `n` is the number of values in a row: 1024 for a K/V vector,
+// the sidecar's `width` for a context row.  The per-64 scale sets are counted at the same rate, so a row of 2304
+// values carries 36 of them where a K/V row of 1024 carries 16.
+inline size_t ink_kv_row_bytes(KvDtype kv_dtype, size_t n) {
+    const size_t nsc = (n + 63u) / 64u;
+    if (kv_dtype == KvDtype::FP16) return n * 2u;                                  // k_row_bytes() == v_row_bytes()
+    if (kv_dtype == KvDtype::FP8_E4M3) return n * 1u + nsc * 4u;                   // one float scale per token, per vector
+    if (kv_dtype == KvDtype::K8V8) return n * 1u + nsc * 2u;                       // K int8 + V int8 + one scale set each
+    return n / 2u + nsc * 4u;                                                      // K8V4: 4-bit V, (scale, min) per 64
+}
 
 inline SlotMemBudget estimate_slot_bytes(int max_ctx, KvDtype kv_dtype, bool with_dspark) {
     const size_t kv_dim = 8u * 128u;  // 1024
     const size_t swa_len = static_cast<size_t>(std::min(max_ctx, 1024));
-    // Bytes per token per visit for K + V combined
-    size_t kv_tok_bytes = 2u * kv_dim * 2u;  // FP16: 4096 B
-    if (kv_dtype == KvDtype::FP8_E4M3) kv_tok_bytes = 2u * kv_dim;
-    else if (kv_dtype == KvDtype::K8V8) kv_tok_bytes = 2u * kv_dim + 2u * (kv_dim / 64u) * 2u;
-    else if (kv_dtype == KvDtype::K8V4) kv_tok_bytes = kv_dim + (kv_dim / 2u) + (kv_dim / 64u) * 2u + (kv_dim / 64u) * 4u;
+    const size_t kv_tok_bytes = ink_kv_tok_bytes(kv_dtype, static_cast<int>(kv_dim));
     SlotMemBudget b;
     b.swa_kv_bytes    = 40u * swa_len * kv_tok_bytes;
     b.global_kv_bytes = 8u * static_cast<size_t>(max_ctx) * kv_tok_bytes;
@@ -156,6 +187,94 @@ inline SlotMemBudget estimate_slot_bytes(int max_ctx, KvDtype kv_dtype, bool wit
                        + static_cast<size_t>(max_ctx) * 2304u * 2u;
     }
     return b;
+}
+
+// ---- What one PHOTON (HierGen) slot carries beside the above (docs/photon-investigation.md §3.6 item 4) ----
+//
+// The hierarchy does not change what a real token costs: a chunk's tokens are read by the model and price exactly as
+// they do without `--photon`, through the `estimate_slot_bytes()` above.  What is new is the state the hierarchy keeps
+// for itself, and it has two parts that live on the card.  Every figure below is a count of rows and of bytes; **none
+// of them is a measurement of time**, and none of them has been run on a card.
+//
+//   * **the per-chunk latents** - `hiergen()` writes one row of `width` values per pooled chunk
+//     (`engine/src/photon/photon_hiergen.cpp` 232-246, `out.lat32` / `out.lat64`).  A run that has pooled N chunks
+//     holds N of them, and the reference's own loop re-reads them on every rollover, so they stay for the length of
+//     the conversation: `n_chunks x width x 4` bytes.  F32 and not the ShortConv pool's BF16, because the reference
+//     stacks the latents in float32 and reports their RMS in double.
+//   * **the context rows** - `P(prefix)`, `prefix` rows of `width`: the rows the reference hands to the base model as
+//     embeddings and re-reads on every rollover.  The card holds **one row block per slot**, however many chunks that
+//     slot has pooled, because the decoder rebuilds it from the latents above.  It is priced **in the run's own K/V
+//     type** with `ink_kv_row_bytes()` at `width` and not at `kv_dim` - one row per position and not a K and a V, so
+//     no factor of two - which is why a run with FP8 K/V does not quietly pay for FP16 storage.  16 rows x 2304 values
+//     x 2 B = 73 728 B in FP16, and 16 x (2304 + 36 x 4) = 39 168 B in FP8_E4M3.
+//
+// Two more facts that belong to the plan and not to this header: the per-chunk latents grow with the number of chunks
+// a conversation has pooled, so the figure a planner uses has to come from the run's own prompt length and chunk size
+// (`ink_photon_chunks()` of `ink_photon_adapter.h` counts them from the sidecar), and the context block does not grow
+// with either - it is rebuilt on every rollover.  Both are asserted in
+// [`engine/tests/core/ink_batch_budget_test.cpp`](../../tests/core/ink_batch_budget_test.cpp).
+//
+// What is deliberately NOT in this budget: the `ChunkSummary` rows the reference reports (pooled / down / up / scores /
+// weights) are a **host** structure - the reference keeps them in `std::vector` and this repository's `hiergen()` does
+// the same - so `ink_photon_chunk_report_bytes()` below returns them for a start-up line and for the host RAM
+// arithmetic, and no card byte.  The same is true of the two sessions' prompt KV of the reference's `Session`: this
+// engine has one session per slot and prices its K/V in `estimate_slot_bytes()`.
+inline size_t ink_photon_context_rows(uint64_t prefix) {
+    return static_cast<size_t>(prefix);
+}
+
+inline size_t ink_photon_latent_bytes(uint64_t n_chunks, uint64_t width) {
+    return static_cast<size_t>(n_chunks) * static_cast<size_t>(width) * 4u;   // F32
+}
+
+/// The bytes of a context block: `ctx_rows` rows, each `width` values wide, stored in the run's own K/V type.  The
+/// storage rule is read here (`ink_kv_row_bytes()` at `width`) and the `width` is NOT multiplied in a second time:
+/// the product is `ctx_rows x row_bytes(width)`, which is the size of the block and not of one position.  16 rows of
+/// 2304 values at 2 B per value is 73 728 B, and that is the figure `ink_batch_budget_test` asserts.
+inline size_t ink_photon_context_bytes(uint64_t ctx_rows, uint64_t width, size_t row_bytes) {
+    if (ctx_rows == 0 || width == 0 || row_bytes == 0) return 0;
+    return static_cast<size_t>(ctx_rows) * row_bytes;
+}
+
+/// Whether a run prices PHOTON state at all: the three figures the card's plan reads, all of them non-zero.
+///
+/// This is the guard of [`plan_vram_reserve()`](cuda/ink_cuda_backend.cu) in one place, so the rule and the test of it
+/// are the same rule.  The three inputs are the chunk count the run's prompt pools into (`ink_photon_chunks()` of
+/// `ink_photon_adapter.h`), the sidecar's `width` and the sidecar's `prefix`; a run without a container - `--photon
+/// off`, the absent flag, a container whose `photon.*` keys are missing - hands the plan a 0 for each and this answers
+/// false, which leaves `min_reserve_bytes` the shipped figure.  `--photon on` with a container that has a geometry
+/// answers true even before a token has been read: the plan sizes the card BEFORE the prompt is read, so it prices the
+/// state the run will keep, not the state it has kept.
+inline bool in_photon_plan(uint64_t n_chunks, uint64_t width, uint64_t prefix) {
+    return n_chunks != 0 && width != 0 && prefix != 0;
+}
+
+/// The PHOTON part of one slot's footprint, added to `estimate_slot_bytes()`.  `n_chunks` is the number of chunks the
+/// run has pooled (0 before the first rollover), `prefix` / `width` the sidecar's own figures, `kv_dtype` the run's
+/// K/V type.  A sidecar with no geometry, or a run with no chunks yet, gives an all-zero budget: the planner then
+/// prices the slot exactly as it priced it before, which is the honest answer for `--photon off` and for a container
+/// whose `photon.*` keys are missing.  `max_ctx` is taken and not used - the hierarchy's state does not grow with the
+/// context, it grows with the number of chunks - and the parameter stays so that a caller passing the same arguments
+/// to both estimators keeps compiling.
+inline SlotMemBudget estimate_photon_slot_bytes(int max_ctx, KvDtype kv_dtype, uint64_t n_chunks,
+                                                uint64_t prefix, uint64_t width) {
+    (void)max_ctx;
+    SlotMemBudget b;
+    if (n_chunks == 0 || prefix == 0 || width == 0) return b;   // no PHOTON state: the untouched path
+    b.photon_ctx_rows = ink_photon_context_rows(prefix);
+    b.photon_latent_bytes = ink_photon_latent_bytes(n_chunks, width);
+    b.photon_ctx_bytes = ink_photon_context_bytes(b.photon_ctx_rows, width,
+                                                  ink_kv_row_bytes(kv_dtype, static_cast<size_t>(width)));
+    return b;
+}
+
+/// The chunk summaries' own bytes, for the host-side report and not for the card (`ChunkSummary` of
+/// `engine/include/strata/photon/photon_hiergen.hpp`): pooled (`groups x width`), down (`rank`), up (`width`) and the
+/// two per-token vectors (`chunk` values each), all F32.  0 when the shapes do not say.
+inline size_t ink_photon_chunk_report_bytes(uint64_t groups, uint64_t width, uint64_t rank, uint64_t chunk) {
+    if (groups == 0 || width == 0 || chunk == 0) return 0;
+    const size_t per_chunk = groups * width + rank + width + 2u * chunk;
+    return per_chunk * 4u;
 }
 
 // ---- Batch scratch of B rows (the buffers a backend allocates for a step of B tokens / slots): the HIP backend's ensure_batch_scratch(B) as a formula ----

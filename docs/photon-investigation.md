@@ -659,7 +659,7 @@ The Inkling-2-Mini constants are fixed in
 | prefill | `backend->forward_batch(batch, logits, taps, err)` is the one entry point for every step (`ink_main.cpp` 1478 for the prompt, 1505 for each decode token). Inside the CUDA backend, [`ink_cuda_backend.cu`](../engine/src/inkling2/cuda/ink_cuda_backend.cu) `forward_batch_impl` (1416) splits a prompt into `eff_chunk_run_` tokens and can take the macro paths `forward_seq_allvram_macro` (`ink_runner.cuh` 6701, 8704 tokens) and `forward_seq_layer_major` (7030); the chunk itself is chosen by `plan_prefill_chunk()` (264) | the sidecar's `chunk = 512` is its own grid, not the prompt chunk: the hierarchy runs on it inside one prompt chunk, so the two must not be confused. A per-chunk latent cache has to be sized before the experts are placed, because `plan_vram_reserve()` / `plan_prefill_chunk()` are the only place that sizes memory |
 | the decode loop | the same `forward_batch` with `M = 1`, plus the backends' speculative hooks (`dspark_draft`, `dspark_spec_step_greedy`, `dspark_spec_step_batched_greedy`) and `--fast-kernels` / `--turbo` presets that change the kernel set | the top-down decode has to sit under all of them, or a hook is right part of the time. `ink_runner.cuh`'s `InkCudaRunner` (2953) is where a visit loop actually runs |
 | KV | `ink_batch.h`: `KvDtype` FP16 / FP8_E4M3 / K8V8 / K8V4 (16-32 KiB per token for the 8 global visits), `kKvPageTokens = 64`, `SlotKvPages` (206), `SlotMemBudget` (134). `InkCudaBackend::forward_batch_impl` grows the global K/V through `runner_->ensure_global_kv_cap()` (`ink_runner.cuh` 4304, CUDA virtual memory, `--kv-prealloc` maps the whole context up front), and `--kv-offload` spills it to mapped host RAM | a per-chunk KV pool is new memory beside that: it competes with the expert slots on the same card, exactly as §1.3 says for the Qwen path. `kv_bytes_per_position()` (324) is where the per-token cost is priced today |
-| session state | the per-slot state is `SlotShortConvState` (`ink_batch.h` 431: 48 visits x 3 lags x 6656 channels, 3.83 MB per slot) plus the two K/V pools; `alloc_slot` / `reset_slot` / `snapshot_slot` / `rollback_slot` / `save_prompt_checkpoint` / `restore_prompt_checkpoint` are the ABI's state hooks (`ink_backend.h` 105-121), the CUDA backend's prompt checkpoint copies the ShortConv state and the 40 SWA rings (`ink_cuda_backend.cu` 1026-1130), and `--slot-cache-mib` / `--conversation-cache-dir` park a whole conversation (`park_slot`, `conversation_identity`, 1225-1344) | the per-chunk latents and the bounded-attention pool are per-slot state: they belong beside the ShortConv state, must be copied by the checkpoint paths and priced by `SlotMemBudget`, and the `conversation_identity()` string has to say what they are or a file written by one build would be read by another |
+| session state | the per-slot state is `SlotShortConvState` (`ink_batch.h` 537: 48 visits x 3 lags x 6656 channels, **1 916 928 B** per slot as `estimate_slot_bytes()` computes it) plus the two K/V pools; `alloc_slot` / `reset_slot` / `snapshot_slot` / `rollback_slot` / `save_prompt_checkpoint` / `restore_prompt_checkpoint` are the ABI's state hooks (`ink_backend.h` 105-121), the CUDA backend's prompt checkpoint copies the ShortConv state and the 40 SWA rings (`ink_cuda_backend.cu` 1026-1130), and `--slot-cache-mib` / `--conversation-cache-dir` park a whole conversation (`park_slot`, `conversation_identity`, 1225-1344) | the per-chunk latents and the bounded-attention pool are per-slot state: they belong beside the ShortConv state, must be copied by the checkpoint paths and priced by `SlotMemBudget`, and the `conversation_identity()` string has to say what they are or a file written by one build would be read by another. **The price is in and asserted** (作業 4 Step 1-2, 2026-12-15: `estimate_photon_slot_bytes()`, one chunk 9 216 B, one context block 73 728 B FP16, the crossing with the ShortConv state at 208 chunks exactly); the buffers themselves are not allocated and no checkpoint copies one |
 
 The shared reader already exists for this program: `strata_photon` is built from `engine/src/photon/` and
 `engine/CMakeLists.txt` re-declares it for a CPU-only configure, so linking it into `strata-inkling`
@@ -948,7 +948,8 @@ prints says so in as many words.
 | the numbered refusals and the width comparison | **done** (`a4ac939a6`, `strata-inkling --selfcheck` exit 2 naming 2304 against 32) |
 | handing a sidecar to the backend that runs the model | **done** (`ink_backend.h` 328-393, `ink_main.cpp` 1590-1607, both backends, `3504965c5`) - the tensors arrive and the test passes; **the output still reaches nothing**, see the paragraph above |
 | reading `out.ctx` in the decode (a top-down decoder) | **missing** (§3 Step C, not started) - so a run's sidecar arrives at the backend and still changes no token |
-| per-chunk KV and the per-chunk latent cache, priced by `plan_vram_reserve()` / `SlotMemBudget` | **missing** (§3 Step C) |
+| the per-chunk latent cache and the context block, **priced** by `SlotMemBudget` and read by `plan_vram_reserve()` | **done as arithmetic** (作業 4 Step 1-2, 2026-12-15): `estimate_photon_slot_bytes()` + three PHOTON fields of `SlotMemBudget`, one chunk 9 216 B, one context block 73 728 B in FP16 / 39 168 B in FP8_E4M3, the crossing with the ShortConv state at 208 chunks exactly, `--photon off` adding 0. **Not measured on a card, and the state is not stored yet** - nothing allocates it, so no run has held one byte of it |
+| the per-chunk KV pool (`SlotMemBudget`'s other PHOTON term) | **missing** - the hierarchy writes latents and a context block, and a bounded-attention pool is a second thing §3.5.3 names |
 | the generation loop and the server wiring of a PHOTON run | **missing** (§3 Step D; the run config carries the flag only) |
 | `photon.salience` | read and shape-checked (`photon_sidecar.cpp` 144-145, 174) and **used by nothing**: `hiergen()` scores a token by `chunk_weights`, not by a salience dot product (§2.2's "salience dot product" is not what runs) |
 | `photon.mtp_down` / `photon.mtp_up` | read (`has_mtp()`) and refused when present (`ink_photon_refusals.h` 162-166); no hierarchy of their own |
@@ -982,9 +983,24 @@ change. The switch has two readers, `ink_photon_hierarchy_ready()` (the adapter,
    the *channel* (embeddings) are settled; the *hook* is the owner's question 2, still open, with three options below;
 3. **per-chunk state**: the latents and the bounded-attention pool beside `SlotShortConvState`, copied by
    `save_prompt_checkpoint` / `restore_prompt_checkpoint`, priced by `SlotMemBudget`, and named by
-   `conversation_identity()` (§3.5.3's last row);
+   `conversation_identity()` (§3.5.3's last row). **The price is in** (item 4 below); the storage, the checkpoint
+   copies and the identity string are not;
 4. **price the memory** so `plan_vram_reserve()` / `plan_prefill_chunk()` carry a PHOTON figure, and answer condition D
-   with a number instead of a refusal for the five names;
+   with a number instead of a refusal for the five names. **Half done, 2026-12-15 (作業 4 Step 1-2)**:
+   - `SlotMemBudget` carries `photon_ctx_rows` / `photon_latent_bytes` / `photon_ctx_bytes`, `total_bytes()` sums
+     them, and `estimate_photon_slot_bytes()` of `engine/src/inkling2/ink_batch.h` is the one place that prices them -
+     `n_chunks x width x 4` of F32 latents plus one `prefix`-row block per slot in the run's own K/V type
+     (`ink_kv_row_bytes()`, the `SlotKvPages` rule written once). `ink_photon_chunks()` of the adapter supplies the
+     chunk count, so no figure is a literal and the count is the one `hiergen()` reaches on its own;
+   - `plan_vram_reserve()` (`cuda/ink_cuda_backend.cu`) reads it through `in_photon_plan()` after the K/V type is
+     chosen and adds `x max_slots` to `min_reserve_bytes`; the one start-up line is printed from the plan the loader
+     is given, not from the planner, because the planner runs more than once per start;
+   - **`--photon off` is byte-identical**: the three fields stay 0, `total_bytes()` sums 0, the guard is not entered
+     and no line prints. `ink_batch_budget_test` asserts the price and both sides of that;
+   - **still missing**: `plan_prefill_chunk()` (deliberately - the chunk comes from the free memory after the experts
+     and the hierarchy's state does not change how large a prompt chunk is), the 24 GB fit as a **measurement**
+     (condition D's real question, `docs/photon-manual-verification.md` 2.5), and the five names still answered by
+     `ink_photon_refusals.h` rather than by the planner.
 5. **the CUDA Graph** question of §3.5.3 (`use_cuda_graph`, `ink_runner.cuh` 7390): whether a host round trip inside a
    captured step survives, or the hook is excluded from the capture. Measured nowhere (`docs/photon-manual-verification.md` 2.4);
 6. **the decode loop and the server**, `--photon` as a run-config key, sampling unchanged (§3 Step D);

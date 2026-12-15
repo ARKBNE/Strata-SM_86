@@ -132,12 +132,14 @@ namespace ink2 {
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------
 // VRAM sizing, in ONE place.
-//   plan_vram_reserve()   before a single expert is placed: the K/V type, and how much of the card is set aside for the K/V, the ShortConv state and
-//                         the workspaces (min_reserve_bytes, handed to the model loader that then places the experts around it);
+//   plan_vram_reserve()   before a single expert is placed: the K/V type, and how much of the card is set aside for the K/V, the ShortConv state, the
+//                         PHOTON (HierGen) state and the workspaces (min_reserve_bytes, handed to the model loader that then places the experts around it);
 //   plan_prefill_chunk()  once the experts are in: the prefill chunk, from the memory that is left.
 // Nothing else in this file sizes memory. The long-context lane (LCTX: "K/V before experts") changes the placement order by changing these two
 // functions and nothing else. With every RTX 50 switch off both return the shipped numbers, bit for bit (the 5060 Ti hand-over's changes to them
 // moved the K/V split on a 16 GB sm_86 card: review finding B1; they apply only through the table row now).
+// The PHOTON part of the first is 0 on every run without a container (`--photon off`, the absent flag), so that path keeps
+// the shipped numbers as well - see the block at the foot of `plan_vram_reserve()` and docs/photon-investigation.md §3.6 item 4.
 // ---------------------------------------------------------------------------------------------------------------------------------------------
 struct VramPlanIn {
     const BackendOpts* opts = nullptr;
@@ -150,6 +152,14 @@ struct VramPlanIn {
     bool compact_gguf = false;  // a GGUF with the compact trunk (GSQ-RCO file): on a card of 13 GB or less the prefill chunk is 256 so that every expert fits (the plan with 512 left 212 on the host)
     const strata::ink::Sm120Cfg* sm120 = nullptr;
     const strata::ink::InkRtx5060TiCfg* c5060 = nullptr;
+    // ---- PHOTON (HierGen), 0 on every run without a container ----
+    // `photon_chunks` is the number of chunks the run's prompt pools into, counted before the run by
+    // `ink_photon_chunks()` of `ink_photon_adapter.h` - the count `hiergen()` reaches on its own - and `photon_width`
+    // / `photon_prefix` are the sidecar's own figures.  A sidecar that has none of them, or a run with no container,
+    // leaves all three at 0 and the plan prices the slot exactly as it priced it before.
+    uint64_t photon_chunks = 0;
+    uint64_t photon_width = 0;
+    uint64_t photon_prefix = 0;
 };
 
 struct VramPlan {
@@ -166,6 +176,12 @@ struct VramPlan {
     size_t dspark_pad = 0;
     size_t ws_pad = 0;
     size_t min_reserve_bytes = 0;
+    // ---- The PHOTON (HierGen) part of the reserve (docs/photon-investigation.md §3.6 item 4, 作業 4) ----
+    // 0 on every run without a container: `VramPlanIn::photon_chunks` stays 0 and `plan_vram_reserve()` adds nothing,
+    // which is the whole of what keeps `--photon off` byte-identical.  `estimate_photon_slot_bytes()` of
+    // `ink_batch.h` is the one place that prices it; this plan only says how many slots pay it.
+    size_t photon_bytes_per_slot = 0;   // one slot's latents + its context block, in the run's own K/V type
+    size_t photon_reserve_bytes = 0;    // the above x `in.max_slots`
 };
 
 static VramPlan plan_vram_reserve(const VramPlanIn& in) {
@@ -255,7 +271,29 @@ static VramPlan plan_vram_reserve(const VramPlanIn& in) {
             std::fprintf(stderr, "[InkCUDA] STRATA_INK_KV_FIRST: the %zu-token context does not fit next to at least 1.5 GiB of experts on this card; the shipped placement stays\n", ctx);
         }
     }
-    p.min_reserve_bytes = p.min_kv_bytes + p.ws_pad;
+    // ---- The PHOTON (HierGen) part of the reserve (docs/photon-investigation.md §3.6 item 4, 作業 4) ----
+    //
+    // The chunk count a PHOTON run prices comes from the run's own prompt length and the sidecar's `chunk`, counted
+    // before the run by `ink_photon_chunks()` (`ink_photon_adapter.h` 81-85) - the same count `hiergen()` reaches on
+    // its own - and handed in as `in.photon_chunks`.  0 (the usual answer: no container, a prompt of the tail's length,
+    // a sidecar with no geometry) leaves both fields at 0 and the reserve below adds nothing, which is the whole of
+    // what keeps `--photon off` byte-identical.  The latents grow with the chunk count and the context block does not;
+    // both are priced once per slot by `estimate_photon_slot_bytes()` of `ink_batch.h` - the one place that knows the
+    // rule, and the one `ink_batch_budget_test` asserts - and the sum is multiplied by the slot count here, which is
+    // what `min_kv_bytes` already does for the K/V of every slot.  It sits AFTER the K/V type is chosen (the context
+    // block is stored in the run's own type) and BEFORE the reserve is handed to the loader, so the experts are placed
+    // around it.  Nothing of it has been measured on a card: it is a count of rows and of bytes.
+    //
+    // This function is CALLED MORE THAN ONCE per start (`plan_for()` is the residency-first comparison, and the
+    // `--kv-offload auto` block above plans a second time), so the line is not printed here: the reserve the loader is
+    // given is `p.min_reserve_bytes` alone and the caller says once, from the plan it kept, what was held back.
+    if (in_photon_plan(in.photon_chunks, in.photon_width, in.photon_prefix)) {
+        const SlotMemBudget ph = estimate_photon_slot_bytes(in.opts->max_ctx, p.kv_dtype, in.photon_chunks,
+                                                           in.photon_prefix, in.photon_width);
+        p.photon_bytes_per_slot = ph.total_bytes();
+        p.photon_reserve_bytes = p.photon_bytes_per_slot * (size_t)std::max(1, in.max_slots);
+    }
+    p.min_reserve_bytes = p.min_kv_bytes + p.ws_pad + p.photon_reserve_bytes;
     // DFlash 2 on a card with hybrid experts (not the compact 16 GB mode): hold back what its weights, rings and graphs need, as --vram-reserve-mib 1850 does
     if (in.build_screen && !strata::ink::sm120_cfg(in.gpu_id).fast && strata::ink::InkDFlash2::requested()) p.min_reserve_bytes = std::max<size_t>(p.min_reserve_bytes, (size_t)(1850.0 + strata::ink::df2_big_mib(strata::ink::df2_variant(in.total_vram < (24ull << 30))) - strata::ink::df2_big_mib(strata::ink::Df2Variant{2, 2})) << 20);
     // RTX 50 fast path (the big-card rows, not the 16 GB compact mode, which has its own precheck with the same margin): the start must end with a crash margin free. The reserve above
@@ -591,6 +629,33 @@ public:
         plan_in.compact_gguf = mf.m.embed_host_tail && !(std::getenv("STRATA_INK_GGUF_CHUNK256") && std::getenv("STRATA_INK_GGUF_CHUNK256")[0] == '0');
         plan_in.sm120 = &strata::ink::sm120_cfg(gpu_id_);
         plan_in.c5060 = &strata::ink::ink_rtx5060ti_cfg(gpu_id_);
+        // ---- PHOTON (HierGen): what the hierarchy will keep on the card, counted BEFORE the experts are placed ----
+        //
+        // The sidecar reaches this backend by `ink_cuda_backend_set_photon_sidecar()` after `make_cuda_backend()` and
+        // before `init()`, so `photon_sidecar_given_` is already true here (ink_main.cpp 1595-1608) and the three
+        // figures below are the sidecar's own - no literal, no second copy of the rule.  The chunk count is the one
+        // `ink_photon_chunks()` counts from `opts.max_ctx`, the count `hiergen()` reaches on its own.
+        //
+        // **The count is of the run's configured context, not of one prompt.**  `init()` sizes the card before any
+        // token is read, so the figure is what a full-length conversation would keep: a prompt of `max_ctx` tokens,
+        // pooled into `(max_ctx - tail) / chunk` chunks.  A short prompt pools fewer, so the plan holds back MORE
+        // than a run will ever use at that prompt length - the safe direction, and the reason no later reallocation
+        // of the K/V is needed when a longer conversation arrives.  A run whose prompt is shorter than the sidecar's
+        // `tail` pools 0 chunks and prices 0; that is the `ink_photon_chunks()` rule and not a special case here.
+        //
+        // Every run without a container - `--photon off`, the absent flag, a container whose `photon.*` keys are
+        // missing - leaves all three at 0 and `plan_vram_reserve()` adds nothing: the reserve, and with it every byte
+        // of the plan, is the shipped one.
+        //
+        // NOT measured on a card, and not run: this is a count of rows and of bytes taken from the sidecar's geometry.
+        if (photon_sidecar_given_ && photon_sidecar_.width != 0 && photon_sidecar_.chunk != 0 &&
+            photon_sidecar_.prefix != 0) {
+            plan_in.photon_chunks = ink_photon_chunks(static_cast<size_t>(opts.max_ctx), photon_sidecar_);
+            plan_in.photon_width = photon_sidecar_.width;
+            plan_in.photon_prefix = photon_sidecar_.prefix;
+        }
+        // The three above are read by `plan_vram_reserve()` through `in_photon_plan()` (`ink_batch.h`), which is also
+        // what `ink_batch_budget_test` asserts, so the rule of "is there PHOTON state to price" is written once.
         // RESIDENCY FIRST (strata/core/ink_draft_rule.hpp): DFlash 2 as the DEFAULT drafter is not loaded when its weights and rings would move the model from full residency to a hybrid
         // load, or cut the expert tier by 10% or more. The two plans (with and without the drafter) are compared against the free VRAM, the trunk and the expert section the loader will see.
         // `--draft on`, STRATA_INK_DFLASH2_FORCE=1 and STRATA_INK_DRAFTER=dflash2 ask for it by name and are never vetoed. The COMPACT path has its own accounting (its precheck) and is skipped.
@@ -696,6 +761,20 @@ public:
         const bool build_screen = plan_in.build_screen;
         size_t min_reserve_bytes = plan.min_reserve_bytes;
         const auto& opt5060 = *plan_in.c5060;
+        // ---- PHOTON (HierGen): the one start-up line of what the hierarchy will hold back (作業 4 Step 2) ----
+        //
+        // Printed here and not inside `plan_vram_reserve()` because that function is called more than once per start
+        // (the residency-first comparison above, the `--kv-offload auto` block) and a line per call would not be a
+        // line: this is the plan the loader is given, so the figure below is the figure the experts were placed around.
+        // `plan.photon_reserve_bytes` is 0 on every run without a container - `--photon off`, the absent flag, a
+        // container whose `photon.*` keys are missing - so nothing prints there, which is the other half of keeping
+        // that path's output byte-identical.  Not a measurement: a count of rows and of bytes from the sidecar.
+        if (plan.photon_reserve_bytes != 0) {
+            std::fprintf(stderr, "[InkCUDA] PHOTON: %.2f MiB held back for the hierarchy (%llu chunk(s) of latents + a %llu-row context block per slot x %d slot(s), %s K/V)\n",
+                         (double)plan.photon_reserve_bytes / 1048576.0,
+                         (unsigned long long)plan_in.photon_chunks, (unsigned long long)plan_in.photon_prefix,
+                         max_slots_, kv_dtype_name(plan.kv_dtype));
+        }
         // The GPU picture reader (ink_vision_policy.h: 24 GB or more, or --vision-reader gpu): its weights and the working buffers of a 1,024-token picture
         // come out of the experts' budget like the KV and the workspace do, so the card is not filled to the last byte before the first picture.
         primary_mem_bytes_ = prop.totalGlobalMem;

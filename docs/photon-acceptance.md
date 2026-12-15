@@ -79,10 +79,24 @@ A configuration that fits in **24 GB** runs beside the existing caches. A combin
 **MTP / `--drafter` / `--expert-cache` / `--parallel` / `--kv-streaming`** name, end in an **explicit error with the
 numbers** — never a quietly wrong output.
 
-- Today: the per-chunk KV and the latents are not implemented, so nothing is priced yet. `plan_vram_reserve()` /
-  `plan_prefill_chunk()` and `SlotMemBudget` are where the cost goes
-  ([`docs/photon-investigation.md`](photon-investigation.md) §3.5.3).
-- Missing: the budget arithmetic, the refusal list and a measurement of the 24 GB fit for a 16.4 GiB base.
+- Today: **the per-slot price is in, and the card's plan reads it** (`ink_batch.h`'s `estimate_photon_slot_bytes()` +
+  `SlotMemBudget`'s three PHOTON fields, `cuda/ink_cuda_backend.cu`'s `plan_vram_reserve()`; commit of 作業 4 Step 1-2).
+  The numbers below are **counts of rows and of bytes, not measurements** - no card, no model, no run.
+  | what | the figure, at the Inkling sidecar's own geometry (width 2304, prefix 16, chunk 512) |
+  |---|---|
+  | one chunk's latents | `width x 4` B F32 = **9 216 B** |
+  | one context block, FP16 K/V | `16 x 4608` B = **73 728 B**; FP8_E4M3 **39 168 B** |
+  | a 256-chunk conversation, per slot | **2 359 296 B** of latents, the context block not growing with it |
+  | the same slot's own ShortConv state | **1 916 928 B** (48 visits x 3 lags x 6656 channels x 2 B) |
+  | where the latents cross it | **208 chunks exactly** (`208 x 9216 = 1 916 928`) |
+  | one slot's global K/V at 128K, FP16 | **4 294 967 296 B**, i.e. the whole PHOTON part above is **4.0 %** of it |
+  `--photon off` and the absent flag price **exactly** what they priced before: the three fields are 0, `total_bytes()`
+  sums 0, and `plan_vram_reserve()`'s `in_photon_plan()` guard is not entered (`ink_batch_budget_test` asserts both).
+- Missing: **a measurement of the 24 GB fit for a 16.4 GiB base** - the price above is arithmetic and the fit is not.
+  The refusal list is in and tested (`ink_photon_refusals_test`); the four switches of `ink_photon_refusals.h` still
+  lower their own numbers, and condition D's five names are still answered by the rule and not by the planner.
+  `plan_prefill_chunk()` carries no PHOTON figure yet: the chunk is chosen from the free memory *after* the experts,
+  and the hierarchy's state does not change how large a prompt chunk is.
 
 ### E. Quality and speed on the real model
 
@@ -120,5 +134,5 @@ need a free card — condition C against a CUDA output and condition E — so th
 | A | the acceptance script's install step + the start-up line of the log | route in place, hierarchy pending; the 16.4 GiB container has never been downloaded on this PC |
 | B | the two greedy token lists (Inkling, Qwen4) | not run |
 | C | `photon_hiergen_ref.py gen` + the C++ parity test, CPU **and** CUDA | CPU: **done**, 0 failed, 0 skipped in all three cases. CUDA: the same five tests pass in a CUDA configure (2026-12-15); the card's own output is not run yet |
-| D | the planner's numbers and the refusal list | the refusal rule is in and tested (`ink_photon_refusals_test`); the 24 GB fit is not priced |
+| D | the planner's numbers and the refusal list | the refusal rule is in and tested (`ink_photon_refusals_test`); **the per-slot price is in and `plan_vram_reserve()` reads it** (arithmetic, `ink_batch_budget_test`), the 24 GB fit itself is not measured |
 | E | the acceptance script's measured run | pending |
