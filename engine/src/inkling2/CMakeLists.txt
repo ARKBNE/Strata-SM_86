@@ -190,6 +190,11 @@ target_link_libraries(strata-inkling PRIVATE strata_inkling_core)
 # name the GPU macro's declaration uses, so all three share one target and one set of sources.  The macro runs
 # before this add_subdirectory (its call sits higher up in engine/CMakeLists.txt), and the test block below it
 # (`STRATA_BUILD_TESTS AND NOT TARGET strata_photon`) then finds it already declared and does nothing.
+#
+# `strata_inkling_core` links it as well as of this commit: `ink_backend.h` declares the two PHOTON hooks and the
+# dispatcher `ink_photon_set_sidecar()` next to `make_cpu_backend()` (328-399), and `ink_cpu_backend.cpp` - a core
+# translation unit - defines one of them.  The include the header carries is `strata/photon/photon_sidecar.hpp`, so
+# the type is the shared one and no copy of it is made here.
 if(NOT TARGET strata_photon)
   add_library(strata_photon STATIC
     ${_ink_engine_root}/src/photon/photon_file.cpp
@@ -201,6 +206,7 @@ if(NOT TARGET strata_photon)
     target_link_libraries(strata_photon PUBLIC strata_warnings)
   endif()
 endif()
+target_link_libraries(strata_inkling_core PUBLIC strata_photon)
 target_link_libraries(strata-inkling PRIVATE strata_photon)
 if(COMMAND strata_utf8_manifest)
   strata_utf8_manifest(strata-inkling)
@@ -309,6 +315,17 @@ if(EXISTS "${_ink_engine_root}/tests/core/ink_host_simd_test.cpp")
   add_executable(ink_host_simd_test ${_ink_engine_root}/tests/core/ink_host_simd_test.cpp)
   target_link_libraries(ink_host_simd_test PRIVATE strata_inkling_core)
   add_test(NAME ink_host_simd_test COMMAND ink_host_simd_test)
+endif()
+
+# §3.6 item 1: the sidecar of a run reaches the backend that runs it (`ink_photon_set_sidecar()`, ink_backend.h
+# 369-377).  It links the core, because it takes a real `make_cpu_backend()` and asks it for its report - the
+# hand-over of `ink_main.cpp` is what this checks, and it needs no card, no model and no container.
+if(STRATA_BUILD_TESTS AND EXISTS "${_ink_engine_root}/tests/core/ink_photon_sidecar_handover_test.cpp")
+  add_executable(ink_photon_sidecar_handover_test
+    ${_ink_engine_root}/tests/core/ink_photon_sidecar_handover_test.cpp
+  )
+  target_link_libraries(ink_photon_sidecar_handover_test PRIVATE strata_inkling_core)
+  add_test(NAME ink_photon_sidecar_handover_test COMMAND ink_photon_sidecar_handover_test)
 endif()
 # The run-time ISA tiers of the S_K / SF4 / MX8 codecs (base / avx2 / avx512) against each other: S_K bit-identical (no GPU); x86 only
 if(_ink_cpu_x86 AND NOT TARGET sk_tier_test AND EXISTS "${_ink_engine_root}/tests/quant/sk_tier_test.cpp")

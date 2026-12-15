@@ -120,13 +120,15 @@ __global__ void k_ink_arch_probe(int* p) {
 
 namespace ink2 {
 
-// The PHOTON hooks of the CUDA backend (declared here, defined after `InkCudaBackend`), the same pair the CPU backend
-// holds (ink_cpu_backend.cpp 130-131): free functions over `ink_backend.h`'s interface rather than new virtuals, because
-// that header's ABI does not move in this work (owner, 2026-12-15, Step 2), and recognised by `backend_name()` so no
-// RTTI is needed.  The difference from the CPU pair is the cast: this backend reports `"cuda"`, `"cuda-ep2"` or
-// `"cuda-ls"` from one class (310-312), so the name is matched by prefix instead of by equality.
-bool ink_cuda_backend_set_photon_sidecar(InkBackend* b, const strata::photon::SidecarTensors& sc);
-bool ink_cuda_backend_photon_report(const InkBackend* b, uint64_t& steps, bool& applied, std::string& why);
+// The PHOTON hooks of the CUDA backend, the same pair the CPU backend holds (ink_cpu_backend.cpp 130-131): free
+// functions over `ink_backend.h`'s interface rather than new virtuals, because that header's ABI does not move in this
+// work (owner, 2026-12-15, Step 2), and recognised by `backend_name()` so no RTTI is needed.  The difference from the
+// CPU pair is the cast: this backend reports `"cuda"`, `"cuda-ep2"` or `"cuda-ls"` from one class (319-321), so the
+// name is matched by prefix instead of by equality.
+//
+// The declarations themselves sit in `ink_backend.h` (325-341) next to the CPU pair and to the dispatcher
+// `ink_photon_set_sidecar()`, so `ink_main.cpp` - which owns the container and hands its sidecar over - can call
+// either backend without including this file.  They are defined here, after `InkCudaBackend`.
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------
 // VRAM sizing, in ONE place.

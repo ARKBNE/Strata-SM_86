@@ -124,11 +124,12 @@ struct CpuSlot {
     int ckpt_dspark_len = 0;
 };
 
-// The PHOTON hooks of the CPU backend (declared here, defined after `CpuBackend`).  They are free functions rather
-// than new virtuals on `ink_backend.h`, because that header's ABI does not move in this work (owner, 2026-12-15,
-// Step 2); `CpuBackend` names them as friends so they can reach the four members they hold.
-bool ink_cpu_backend_set_photon_sidecar(InkBackend* b, const strata::photon::SidecarTensors& sc);
-bool ink_cpu_backend_photon_report(const InkBackend* b, uint64_t& steps, bool& applied, std::string& why);
+// The PHOTON hooks of the CPU backend are declared in `ink_backend.h` (328-356), beside the CUDA pair and the
+// dispatcher `ink_photon_set_sidecar()`, and defined at the foot of this file - after `}  // namespace`, so they have
+// external linkage and the dispatcher's call reaches them.  They are free functions rather than new virtuals on
+// `ink_backend.h`, because that header's ABI does not move in this work (owner, 2026-12-15, Step 2); `CpuBackend`
+// names them as friends so they can reach the four members they hold, and `ink_main.cpp` - which owns the container -
+// can call them without including this file.
 
 class CpuBackend final : public InkBackend {
 public:
@@ -1339,8 +1340,12 @@ private:
         std::vector<uint8_t> bytes;
     };
 
-    friend bool ink_cpu_backend_set_photon_sidecar(InkBackend*, const strata::photon::SidecarTensors&);
-    friend bool ink_cpu_backend_photon_report(const InkBackend*, uint64_t&, bool&, std::string&);
+    // Both names are qualified with the anonymous namespace this class lives in: a `friend` declaration inside the
+    // class *introduces* the name it names, so an unqualified one here would have declared a second, unrelated
+    // function in `ink2` and left the real pair - the one `ink_backend.h` declares - outside the class (measured:
+    // `C2248 … private` on all five members below).
+    friend bool ink2::ink_cpu_backend_set_photon_sidecar(InkBackend*, const strata::photon::SidecarTensors&);
+    friend bool ink2::ink_cpu_backend_photon_report(const InkBackend*, uint64_t&, bool&, std::string&);
 
     const InkModelFile* model_ = nullptr;
     BackendOpts opts_;
@@ -1445,12 +1450,17 @@ private:
     }
 };
 
-// The PHOTON sidecar of a run, handed to the CPU backend after `make_cpu_backend()` and before `init()`.  It is a
-// free function over the `InkBackend` interface rather than a new virtual on `ink_backend.h`, because the ABI of that
-// header does not move in this work (owner, 2026-12-15, Step 2): the engine that owns the container - `ink_main.cpp`
-// today - names the sidecar here, and `CpuBackend::forward_batch()` is the only reader.
+}  // namespace
+
+// ---- The two PHOTON hooks of `ink_backend.h` (328-356), external linkage -------------------------------------------
 //
-// The backend is recognised by `backend_name()`, the interface's own question, so no RTTI is needed and a backend of
+// They sit **after** `}  // namespace` on purpose: an anonymous namespace gives internal linkage, and the dispatcher
+// in `ink_backend.h` would then have called a function of its own translation unit rather than this one's (the link
+// failed on exactly that: `LNK2019 … ink_cpu_backend_set_photon_sidecar`, from `ink_main.cpp.obj`).  `CpuBackend`
+// names both as friends at 1342-1343, which is all a friend needs - no namespace of its own.
+//
+// The sidecar is handed over after `make_cpu_backend()` and before `init()` by `ink_photon_set_sidecar()`; the
+// backend is recognised by `backend_name()`, the interface's own question, so no RTTI is needed and a backend of
 // another engine answers false without being touched.  A sidecar that has not passed `check_sidecar` is still
 // accepted: the adapter's readiness check (`ink_photon_hierarchy_ready`) is where a bad geometry is reported, once,
 // in one sentence.
@@ -1478,8 +1488,6 @@ bool ink_cpu_backend_photon_report(const InkBackend* b, uint64_t& steps, bool& a
     why = cpu.photon_last_why_;
     return true;
 }
-
-}  // namespace
 
 std::unique_ptr<InkBackend> make_cpu_backend() {
     return std::make_unique<CpuBackend>();

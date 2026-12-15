@@ -879,8 +879,8 @@ sidecar's of §2.6.
 `ph.applied` and the step counter (`ink_cpu_backend.cpp` 456-458, `ink_cuda_backend.cu` 2953-2955) - into the
 backends' own members (`ink_cpu_backend.cpp` 1356-1360, `ink_cuda_backend.cu` 3105-3111), and `ph.out` is a local of
 the block: when the call returns it is gone, `HiergenOut` having no owner anywhere. The three members are read by
-`ink_cpu_backend_photon_report()` (`ink_cpu_backend.cpp` 1469-1480) and `ink_cuda_backend_photon_report()`
-(`ink_cuda_backend.cu` 129, 324), and **neither has a caller in the tree**. The logits a step returns are computed from
+`ink_cpu_backend_photon_report()` (`ink_cpu_backend.cpp` 1479-1490) and `ink_cuda_backend_photon_report()`
+(`ink_cuda_backend.cu` 3148), and **neither has a caller in the tree**. The logits a step returns are computed from
 `cur` / `d_cur` alone: 48 visits over the rows in the same order as before (`ink_cpu_backend.cpp` 490-520), `logits_out`
 filled at the end, and the sampler reads `logits` in `ink_main.cpp` 1623-1636. Two things hold that, and they are
 independent: the switch `photon_hierarchy_applied()` is `false`
@@ -888,17 +888,53 @@ independent: the switch `photon_hierarchy_applied()` is `false`
 context does not exist. `hiergen()`'s own arithmetic is the whole of the hierarchy that runs - there is no KV write, no
 per-chunk cache and no decode step in `engine/src/photon/` today.
 
-**A second gap found while reading, not guessed:** nothing hands a sidecar to a backend.
-`ink_cpu_backend_set_photon_sidecar()` (`ink_cpu_backend.cpp` 1457-1464) and `ink_cuda_backend_set_photon_sidecar()`
-(`ink_cuda_backend.cu` 3133-3140) exist; `ink_main.cpp` includes `ink_photon_refusals.h` (19) but neither adapter
-header, calls neither setter, and holds no sidecar member of its own. The `photon_state == 2` block (1414-1510) opens
-the container, writes the sidecar member to `<container>.hierarchy.gguf`, checks it, prints the report and the
-refusals, returns 2 on a width mismatch and otherwise prints the start-up line - and `want`, the `SidecarTensors` it
-read, stays inside that block. The backends are built at 1562 (`make_default_backend`) after the block closes, so
-today a run's `photon_sidecar_given_` is false, both call sites answer at their first line (`ink_cpu_backend.cpp` 447,
-`ink_cuda_backend.cu` 2940), and the adapter is reached in the tree only from
-`engine/tests/core/ink_photon_adapter_test.cpp`, which builds its own sidecar by hand. Marked **unconfirmed static
-analysis**: it is a reading of the code, and the `--photon` route has not been run on a card.
+**A second gap found while reading, not guessed - and now closed:** nothing used to hand a sidecar to a backend.
+`ink_cpu_backend_set_photon_sidecar()` and `ink_cuda_backend_set_photon_sidecar()` existed, and nothing called either:
+`ink_main.cpp` included `ink_photon_refusals.h` (19) but no adapter header, held no sidecar member of its own, and the
+`SidecarTensors` the `photon_state == 2` block read (1420-1521) stayed inside that block. The backends are built after
+the block closes, so a run's `photon_sidecar_given_` was false, both call sites answered at their first line
+(`ink_cpu_backend.cpp` 448, `ink_cuda_backend.cu` 2942), and the adapter was reached in the tree only from
+`engine/tests/core/ink_photon_adapter_test.cpp`, which builds its own sidecar by hand. **Owner's item 2 of 2026-12-15
+implemented it.**
+
+The hand-over is four pieces of code, and none of them moves an ABI:
+
+- the sidecar leaves the report block. `ink_main.cpp` 1085-1086 declares `photon_sidecar` and `photon_sidecar_read`
+  beside `photon_state`, and 1462-1463 copies the checked tensors out before `printf`ing the `sidecar:` line, so
+  nothing is read twice;
+- `ink_backend.h` 328-396 declares both setter/reporter pairs `extern` - the CUDA pair under `#ifdef
+  INKLING_ENABLE_CUDA` - and adds four `inline` helpers (`ink_photon_backend_name()`, `ink_photon_set_sidecar()`,
+  `ink_photon_report()`, `ink_photon_handover_note()`). The backends are recognised by `backend_name()`, the question
+  the interface already asks, so there is **no new virtual and no RTTI**;
+- `ink_main.cpp` 1590-1607 calls `ink_photon_set_sidecar()` between `make_default_backend()` (1573) and `init()`
+  (1613), which is where the backends' own comments say the tensors have to be, and prints one line naming the backend
+  and the four geometry figures. The read-only commands (`--info`, `--selfcheck`, the five corpus checks, `--bench`)
+  return before a backend exists and keep their output exactly as it was, because the manual's items 1.1 and 1.2 quote
+  those logs;
+- both backends' definitions moved **out** of their anonymous namespace (`ink_cpu_backend.cpp` 1451-1490,
+  `ink_cuda_backend.cu` 3125-3160) and their `friend` lines were qualified (`friend bool ink2::ink_cpu_backend_set_photon_sidecar(…)`).
+
+**Measured, 2026-12-15, on this PC, no card and no model file.** Two things were built and run:
+
+| check | command | result |
+|---|---|---|
+| the new test | `cfg-cuda\src\inkling2\ink_photon_sidecar_handover_test.exe` | `ink_photon_sidecar_handover_test: all checks passed (0 failed)`, exit 0 |
+| the manual's 1.1, unchanged | `strata-inkling.exe --photon build\photon-hier\photon_test_bundle.photon --draft off --parallel 1 --selfcheck` | exit **2**, the same width line naming 2304 against 32, and **no new line** - `build/photon-hier/scratch/ink-photon-selfcheck-handover.log` |
+
+Both trees build: the CPU configuration links `strata-inkling`, and the CUDA configuration ends at `[17/18] Linking
+CXX executable src\inkling2\strata-inkling.exe` with no `error` and no `FAILED` line
+(`build/photon-hier/scratch/build-cuda-handover2.log`).
+
+What the test proves and what it does not. It builds a `SidecarTensors` (width 2304, rank 64, chunk 512, prefix 16,
+tail 128) and shows that `make_cpu_backend()` accepts it through `ink_photon_set_sidecar()`, that
+`ink_photon_report()` then answers `true` with `steps == 0` and `applied == false`, that a `nullptr` and a foreign
+backend (a stub whose `backend_name()` is `"sycl"`) take nothing, that `ink_photon_handover_note()` names both, and
+that a `nullptr` backend leaves its three output arguments untouched. The **adapter receiving a sidecar** is proved by
+the same structure the existing [`ink_photon_adapter_test.cpp`](../engine/tests/core/ink_photon_adapter_test.cpp)
+uses: the setter's own member is what `forward_batch()` reads, and `ink_photon_hierarchy()` hands `sc` to `hiergen()`,
+so a sidecar that reaches the backend is a sidecar the adapter is called with. What is **not** run is a decode: no
+model file is on this PC's tree, so `forward_batch()` with a real sidecar has not executed here, and the line the run
+prints says so in as many words.
 
 **What is implemented, and what is not.**
 
@@ -908,8 +944,8 @@ analysis**: it is a reading of the code, and the `--photon` route has not been r
 | the shared arithmetic `hiergen()`, matched to the reference in three cases | **done** (`868dc1bcf`, `0 failed, 0 skipped`) |
 | the adapter, and both call sites, CPU and CUDA | **done** (`c7315c4c8`, `62d9bb8bb`) - the CUDA one compiled, not run on the card |
 | the numbered refusals and the width comparison | **done** (`a4ac939a6`, `strata-inkling --selfcheck` exit 2 naming 2304 against 32) |
-| handing a sidecar to the backend that runs the model | **missing** - see the gap above |
-| reading `out.ctx` in the decode (a top-down decoder) | **missing** (§3 Step C, not started) |
+| handing a sidecar to the backend that runs the model | **done** (`ink_backend.h` 328-399, `ink_main.cpp` 1590-1607, both backends) - the tensors arrive and the test passes; **the output still reaches nothing**, see the paragraph above |
+| reading `out.ctx` in the decode (a top-down decoder) | **missing** (§3 Step C, not started) - so a run's sidecar arrives at the backend and still changes no token |
 | per-chunk KV and the per-chunk latent cache, priced by `plan_vram_reserve()` / `SlotMemBudget` | **missing** (§3 Step C) |
 | the generation loop and the server wiring of a PHOTON run | **missing** (§3 Step D; the run config carries the flag only) |
 | `photon.salience` | read and shape-checked (`photon_sidecar.cpp` 144-145, 174) and **used by nothing**: `hiergen()` scores a token by `chunk_weights`, not by a salience dot product (§2.2's "salience dot product" is not what runs) |
@@ -920,8 +956,9 @@ analysis**: it is a reading of the code, and the `--photon` route has not been r
 change. The switch has two readers, `ink_photon_hierarchy_ready()` (the adapter, 67-68) and `photon_start_line()`
 (`photon_sidecar.cpp` 206), and both must become true *together with* work that does not exist yet:
 
-1. **hand the sidecar to the backend** (`ink_main.cpp`, after `make_default_backend()` at 1562): a free function over
-   `InkBackend`, so the ABI of `ink_backend.h` does not move;
+1. **hand the sidecar to the backend** (`ink_main.cpp`, after `make_default_backend()` at 1573): **done, 2026-12-15**
+   - a free function over `InkBackend` recognised by `backend_name()`, so the ABI of `ink_backend.h` does not move,
+   and `--photon off` keeps its byte-identical path because `photon_sidecar_read` stays false for it;
 2. **decide where a `prefix`-long context is read** - `d_h_norm`, or the residual `cur` before the visits. The code
    names neither; §3.5.3's table is the map, and the choice is a model question, not a PHOTON one;
 3. **per-chunk state**: the latents and the bounded-attention pool beside `SlotShortConvState`, copied by

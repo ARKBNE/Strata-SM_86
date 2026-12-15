@@ -10,6 +10,7 @@
 
 #include "ink_batch.h"
 #include "ink_manifest.h"
+#include "strata/photon/photon_sidecar.hpp"
 
 namespace ink2 {
 
@@ -323,6 +324,83 @@ public:
 
 // Factory functions (CPU always built; GPU backends plug in via CMake compile definitions!)
 std::unique_ptr<InkBackend> make_cpu_backend();
+
+// ---- PHOTON: the sidecar of a run, handed to the backend that runs it (docs/photon-investigation.md §3.6) ----------
+//
+// `strata-inkling` owns the container: it opens the `.photon`, cuts the sidecar member out, checks it and reads it
+// (`ink_main.cpp`, the `photon_state == 2` block).  The backends keep the four members the adapter reads
+// (`ink_cpu_backend.cpp` 1356-1360, `cuda/ink_cuda_backend.cu` 3105-3111) and nothing in this header knows the
+// tensors' names or shapes, so the hand-over is two declarations and one dispatcher rather than a new virtual: the
+// ABI of this file does not move in this work (owner, 2026-12-15, Step 2), and a backend of an engine that has no
+// PHOTON path answers `false` untouched.
+//
+// **Every declaration here is `extern`, and the two definitions are no longer in an anonymous namespace**
+// (ink_cpu_backend.cpp 1451-1490, cuda/ink_cuda_backend.cu 3125-3160): a function of an anonymous namespace has
+// internal linkage, so the dispatcher's call would have been to a different function than the one `CpuBackend` names
+// as its friend, and the link failed on it (measured: `LNK2019 … ink_cpu_backend_set_photon_sidecar` from
+// `ink_main.cpp.obj`).  With `extern` on both sides the CUDA pair - which the `strata_inkling_cuda` shared library
+// defines - is one function across that boundary as well, and the hand-over needs no virtual on `InkBackend`, so the
+// ABI of this file still does not move.
+#ifdef INKLING_ENABLE_CUDA
+extern bool ink_cuda_backend_set_photon_sidecar(InkBackend* b, const strata::photon::SidecarTensors& sc);
+extern bool ink_cuda_backend_photon_report(const InkBackend* b, uint64_t& steps, bool& applied, std::string& why);
+#endif
+extern bool ink_cpu_backend_set_photon_sidecar(InkBackend* b, const strata::photon::SidecarTensors& sc);
+extern bool ink_cpu_backend_photon_report(const InkBackend* b, uint64_t& steps, bool& applied, std::string& why);
+
+/// Which of the two backends of this tree is `b`, by `backend_name()` - the interface's own question, so no RTTI.
+///
+/// `ink_photon_backend_name()` answers the name a PHOTON run's sidecar can be handed to (`"cpu"`, and the three
+/// names one CUDA class reports: `"cuda"`, `"cuda-ep2"`, `"cuda-ls"`); `""` is a backend of another engine, which is
+/// not an error - the hand-over simply has nobody to go to.  The name is copied out rather than pointed at, because
+/// the interface answers a `const char*` of an object that does not outlive the call.
+inline std::string ink_photon_backend_name(const InkBackend* b) {
+    if (b == nullptr) return std::string();
+    const std::string name = b->backend_name();
+#ifdef INKLING_ENABLE_CUDA
+    if (name.compare(0, 4, "cuda") == 0) return name;
+#endif
+    if (name == "cpu") return name;
+    return std::string();
+}
+
+/// The sidecar of a run to the backend that runs it, and `true` when the backend took it.
+///
+/// `false` for a null backend, for a backend of another engine and - a case worth naming - for a backend whose PHOTON
+/// path was compiled out: the run then prints the line of `ink_photon_handover_note()` instead of assuming the
+/// hierarchy is on its way.  **A run without a sidecar never calls this at all**, which is what keeps `--photon off`
+/// byte-identical: `photon_sidecar_given_` stays false in every backend and the adapter is never reached.
+inline bool ink_photon_set_sidecar(InkBackend* b, const strata::photon::SidecarTensors& sc) {
+    if (b == nullptr) return false;
+    const std::string name = b->backend_name();
+#ifdef INKLING_ENABLE_CUDA
+    if (name.compare(0, 4, "cuda") == 0) return ink_cuda_backend_set_photon_sidecar(b, sc);
+#endif
+    if (name == "cpu") return ink_cpu_backend_set_photon_sidecar(b, sc);
+    return false;
+}
+
+/// What the last PHOTON call of `b` answered: `steps` forwards that asked, `applied` whether the last one ran the
+/// hierarchy, `why` its sentence.  `false` for the same three cases as above, and then the three arguments are left
+/// as they came in.
+inline bool ink_photon_report(const InkBackend* b, uint64_t& steps, bool& applied, std::string& why) {
+    if (b == nullptr) return false;
+    const std::string name = b->backend_name();
+#ifdef INKLING_ENABLE_CUDA
+    if (name.compare(0, 4, "cuda") == 0) return ink_cuda_backend_photon_report(b, steps, applied, why);
+#endif
+    if (name == "cpu") return ink_cpu_backend_photon_report(b, steps, applied, why);
+    return false;
+}
+
+/// One line for a PHOTON run whose sidecar the backend did not take, with the backend's own name in it.  "" when the
+/// hand-over went to a backend that has a PHOTON path, so a log never carries a line that says nothing happened.
+inline std::string ink_photon_handover_note(const InkBackend* b) {
+    if (b == nullptr) return "the backend is null, so the sidecar had nobody to go to";
+    if (!ink_photon_backend_name(b).empty()) return "";
+    return std::string("the sidecar was read but \"") + b->backend_name() +
+           "\" has no PHOTON path in this build, so the run keeps the plain path";
+}
 
 #ifdef INKLING_ENABLE_CUDA
 std::unique_ptr<InkBackend> make_cuda_backend();

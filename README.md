@@ -54,7 +54,8 @@ model**: the acceptance checks A-E are written against it and nothing else. No t
 one exists, and its hierarchy is **not implemented** ("waiting for a trained sidecar").
 
 **Where `--photon` stands, per program** — the switch is `off|on|<file>`, default `off`, and in all three it only
-*reports* so far:
+*reports* so far. On the Inkling route a run additionally **hands the sidecar to the backend** that runs the model,
+which changes no token yet (below):
 
 | program | `--photon` | route |
 |---|---|---|
@@ -89,12 +90,27 @@ one exists, and its hierarchy is **not implemented** ("waiting for a trained sid
   `selftest` 3/3). A zero sidecar is not usable as a reference: every projection vanishes, so a transposed axis stays
   invisible.
 
+- and the sidecar now **reaches the backend that runs the model** on the Inkling route: `strata-inkling` keeps the
+  checked tensors of the container and hands them over between `make_default_backend()` and `init()`
+  ([`engine/src/inkling2/ink_main.cpp`](engine/src/inkling2/ink_main.cpp) 1590-1607), through free functions over
+  `InkBackend` recognised by `backend_name()`, so the ABI of [`ink_backend.h`](engine/src/inkling2/ink_backend.h) does
+  not move and no other engine's backend is touched. Measured 2026-12-15: the new
+  [`ink_photon_sidecar_handover_test`](engine/tests/core/ink_photon_sidecar_handover_test.cpp) passes (0 failed) and
+  the CPU and CUDA trees both build.
+
 **Not done**: Phases B and later — hierarchical prefill, the top-down decoder, the generation loop and the server
 wiring — in every program. The on-card `--photon off` identity test is planned for once the hierarchy runs. What is
 in, on the Inkling route: the shared arithmetic matching the reference (`868dc1bcf`), the one adapter path with its
 CPU call site (`c7315c4c8`), the explicit numbered refusals and the engine-width / sidecar-`width` comparison beside
-the report block (`a4ac939a6`), and the same call site on the card (`62d9bb8bb`, built, **not run on a GPU**). The
-runs that need a free card, a download or port 11072 stopped are written item by item in
+the report block (`a4ac939a6`), the same call site on the card (`62d9bb8bb`, built, **not run on a GPU**), and the
+hand-over above. **What is *not* in is the other half of the same fact, and it is the one that shows in the tokens:**
+the hierarchy's output reaches nothing. `hiergen()` produces a `prefix`-long context (`out.ctx`, 16 values on the
+Inkling sidecar) and it is a local of the call — `HiergenOut` has no owner anywhere — while the logits of every step
+are computed from the engine's own embedding rows alone, so a run `--photon` on and a run `--photon off` today
+produce the same text. `photon_hierarchy_applied()` is `false`
+([`photon_sidecar.hpp`](engine/include/strata/photon/photon_sidecar.hpp) 64), and turning it is seven items of work,
+listed with their state in [docs/photon-investigation.md](docs/photon-investigation.md) §3.6. The runs that need a free
+card, a download or port 11072 stopped are written item by item in
 [docs/photon-manual-verification.md](docs/photon-manual-verification.md).
 
 **What a run says at start-up.** While the hierarchy is not in, a PHOTON run ends its start-up report with one line,
