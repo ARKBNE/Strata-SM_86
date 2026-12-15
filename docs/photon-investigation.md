@@ -7,7 +7,10 @@ target, `strata_photon` (`44679cb1b`), and the flag is in **three** programs (`1
 PHOTON hooks are, and which acceptance conditions are written against it. **Step B0 is done**
 (§3.3: the reference and the expected-data generator on a fixed-seed NON-ZERO sidecar). **The sidecar probe is
 settled** (§2.5: `gguf-py` reads both published sidecars completely, the fixed header layout is written down and
-verified by three consistency checks, and `check_sidecar` accepts both architecture names). §2.4 says which
+verified by three consistency checks, and `check_sidecar` accepts both architecture names). **Stage ① of the three is
+done**: the shared hierarchy arithmetic (`engine/src/photon/photon_hiergen.cpp`) matches `photon_hiergen_ref.py`
+inside condition C's tolerances on all three sidecar cases - `photon_hiergen_test: 0 failed, 0 skipped` - and the
+insertion into a model's forward path is stage ② (§3.5.5). §2.4 says which
 program a normal run uses and what that means for Phase B; §3.2 records what `--photon off` is verified against;
 §3.4 is the design sketch of Phase B **on the Qwen4 route** (prepared, not implemented - the trained sidecar is
 missing); §3.5.5 is the design policy the two routes share. **Phase B is stopped on the Qwen4 route** and resumes on
@@ -735,7 +738,7 @@ them is the line this policy protects.
 | the `.photon` v1 container: magic, header, members, the source SHA-256 | `photon_file.*` | no |
 | the sidecar: names, shapes, dtypes, `check_sidecar`, `read_sidecar`, `SidecarTensors` | `photon_sidecar.*` | no |
 | the geometry a hierarchy run needs - `width`, `rank`, `chunk_size`, `prefix_tokens`, `prompt_tail_tokens`, the per-chunk weights, `embedding_rms`, salience - **read from the sidecar and the container's `runtime.hierarchy`, never written as literals** | `SidecarTensors`, `photon_start_line()` | no |
-| the hierarchy's arithmetic: chunk down/up, the context encoder, the pooling, the top-down reconstruction, and the start-up line | `photon_sidecar.*` today; `hiergen_*` in Phase B | no |
+| the hierarchy's arithmetic: chunk down/up, the context encoder, the pooling, the top-down reconstruction, and the start-up line | `photon_hiergen.*` (the whole `strata_photon` target: `hiergen()` over the sidecar's geometry) | no |
 | the start-up line and the single switch `photon_hierarchy_applied()` | `photon_sidecar.*`, the header | no |
 
 **Per engine, a small adapter** - the only place a model's own name or shape may appear. It answers four questions
@@ -756,13 +759,35 @@ printed by the PHOTON report comes from the sidecar: the Inkling container's `wi
 `photon_sidecar_test` runs the same checks over a sidecar of a different geometry. The adapter for the Inkling
 forward path is the work of §3.5.4 (Phase B on that route).
 
+**The hierarchy arithmetic (stage ①, 2026-12-15).** `engine/src/photon/photon_hiergen.cpp` is the shared half of the
+algorithm - `hiergen()` over a `SidecarTensors` and a token row, plus `compare_f32()` for the parity test - and it
+takes `width`, `rank`, `chunk`, `prefix`, `tail`, the group count and the pooling slope from the sidecar alone, so no
+model figure appears in it. `engine/tests/photon/photon_hiergen_test.cpp` compares it with
+`engine/tests/photon/photon_hiergen_ref.py` inside condition C's tolerances (rel_l2 ≤ 1e-5, max_abs ≤ 1e-4) over
+`first_token`, `n_tokens`, `group_size`, `down`, `up`, `scores`, `weights`, `pooled_rms`, `lat_rms`, `weights_sum`,
+`topk`, the five summary figures, `ctx` and `tail_tokens`; the run is `photon_hiergen_test: 0 failed, 0 skipped` for
+`ref-q4`, `ref-ink` and `ref-real-ink`, and for `--dir ref-small` (48 tokens, tail 2, chunk 8: six chunks, the last of
+them short). Three rules came out of that agreement and are stated in the code, because they are the ones the
+reference decides and a reader cannot see them in either file alone:
+
+1. the number of chunks comes from the **body's** length (`n_chunks = ceil(body / chunk)`) while the rows are sliced
+   out of the **whole** embedding (`rows = emb[lo:lo + chunk]`), so a chunk that reaches past the body reads the
+   tail's own tokens and a chunk past the prompt is zero padded;
+2. `n_tokens` and `keep` are the length of that slice (`min(chunk, n - lo)`), which is why a short last chunk keeps
+   its whole distribution on its real rows and `weights_sum` is 1 for every chunk;
+3. the context encoder's `reshape(width, prefix)` is a C-order reshape, so the flat index of `converter_gate` and
+   `converter_bias` is `w * prefix + p`, not `p * width + w`.
+
+What is still missing on this row is the insertion into a model's forward path (§3.5.3's hook table, stage ②): the
+arithmetic has no KV cache, no top-down decoder and no per-chunk budget yet.
+
 **The routes, and their status, as facts.**
 
 | route | `--photon` | the hierarchy | status |
 |---|---|---|---|
-| `strata-inkling` (Inkling-2-Mini, `inkling2_loop`) | wired (`fa59eb4da`) | **to be built** (§3.5.3's hooks) | the **verification** route: the trained sidecar of §2.6 exists, so acceptance A-E can be measured against this container |
-| `strata` (GGUF, the `qwen4exp` path) | wired (`1031ed2ad`) | **not implemented** - waiting for a trained sidecar | a supported-model route; §3.4's design sketch is what its adapter would need |
-| `strata-q4-lite` (`.strata` v1.1) | wired (`46a995246`) | **not implemented** - waiting for a trained sidecar | the same, and it prints its own start-up line because it runs no hierarchy of its own |
+| `strata-inkling` (Inkling-2-Mini, `inkling2_loop`) | wired (`fa59eb4da`) | **the shared arithmetic is built and verified** (`photon_hiergen.cpp`, stage ①); the insertion into the forward path is stage ② | the **verification** route: the trained sidecar of §2.6 exists, so acceptance A-E can be measured against this container |
+| `strata` (GGUF, the `qwen4exp` path) | wired (`1031ed2ad`) | **not implemented in the route** - waiting for a trained sidecar | a supported-model route; §3.4's design sketch is what its adapter would need. `hiergen()` itself runs at the Qwen4 shape (`ref-q4`) |
+| `strata-q4-lite` (`.strata` v1.1) | wired (`46a995246`) | **not implemented in the route** - waiting for a trained sidecar | the same, and it prints its own start-up line because it runs no hierarchy of its own |
 | `terminal/setup.py`'s install route | `--photon FILE_OR_URL --family …` | - | family-agnostic: it reads whatever `runtime.source.architecture` the container names, and refuses one whose family has no install route yet (`setup.py`, the family resolution) |
 
 Adding a route later is an adapter, not a change to the PHOTON code: a `--photon` flag in that program's parser, the
@@ -777,9 +802,11 @@ stages that come next run in this order:
 
 1. the shared hierarchy arithmetic in `engine/src/photon/`, matching `photon_hiergen_ref.py` within condition C's
    tolerances in the three cases (a random sidecar at the Qwen4 shape, a random sidecar at the Inkling shape, the real
-   Inkling sidecar), with a parity test in `engine/tests/photon/` - no card needed;
+   Inkling sidecar), with a parity test in `engine/tests/photon/` - no card needed. **Done: `photon_hiergen_test: 0
+   failed, 0 skipped` on all three, plus `--dir ref-small`; `photon_sidecar_test` passes; the reference's `selftest`
+   is 3/3.**
 2. the Inkling insertion on §3.5.3's hooks and the explicit errors of condition D, in the commit that flips
-   `photon_hierarchy_applied()`;
+   `photon_hierarchy_applied()` - **the next step**.
 3. `tools/photon-acceptance.bat`, which runs the card-free parts and states the rest - the 16.4 GiB download and the
    start are **in the script**, and the AI runs none of them.
 

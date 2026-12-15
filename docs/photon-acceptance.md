@@ -46,10 +46,14 @@ geometry parameterised — within **rel_l2 ≤ 1e-5** and **max_abs ≤ 1e-4**, 
 2. a random sidecar at the **Inkling shape** (width 2304, rank 64, chunk 512, prefix 16, tail 128);
 3. the **real Inkling sidecar** (§2.6).
 
-- Today: the reference exists and its `selftest` passes 3/3; the C++ side has the reader and the checks, not the
-  arithmetic.
-- Missing: the C++ implementation of the hierarchy and the three comparisons. The geometry comes from the sidecar in
-  every case — no model value is written down in the PHOTON code (§3.5.5).
+- Today: the C++ arithmetic (`engine/src/photon/photon_hiergen.cpp`) matches the reference inside both tolerances.
+  `photon_hiergen_test` reports **`0 failed, 0 skipped`** on all three cases (cases 1-3 above, built from the
+  `ref-*` folders `photon_hiergen_ref.py gen` writes), and on `--dir ref-small` - a 48-token prompt with a tail, six
+  chunks, the last of them short. Every intermediate is compared by name: `first_token`, `n_tokens`, `group_size`,
+  `down`, `up`, `scores`, `weights`, `pooled_rms`, `lat_rms`, `weights_sum`, `topk`, the five summary figures, `ctx`
+  and `tail_tokens`. The reference's `selftest` passes 3/3.
+- Missing: the arithmetic is done; the hierarchy is not in a model's run yet (stage ②). The geometry comes from the
+  sidecar in every case — no model value is written down in the PHOTON code (§3.5.5).
 
 ### D. It fits, and the unsupported combinations say so with numbers
 
@@ -86,6 +90,6 @@ check `nvidia-smi` first, since a running server holds the VRAM.
 |---|---|---|
 | A | the acceptance script's install step + the start-up line of the log | route in place, hierarchy pending |
 | B | the two greedy token lists (Inkling, Qwen4) | not run |
-| C | `photon_hiergen_ref.py gen` + the C++ parity test | reference done, C++ pending |
+| C | `photon_hiergen_ref.py gen` + the C++ parity test | **done**: 0 failed, 0 skipped in all three cases |
 | D | the planner's numbers and the refusal list | pending |
 | E | the acceptance script's measured run | pending |

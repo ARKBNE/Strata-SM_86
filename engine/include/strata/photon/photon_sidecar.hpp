@@ -6,6 +6,7 @@
 // the `photon.calibration` metadata key, not in a tensor, so they are read here too.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -36,8 +37,13 @@ struct SidecarTensors {
     uint64_t training_steps = 0;
     uint64_t mtp_steps = 0;
     uint64_t mtp_rank = 0;
-    double pooling_slope = 0.0;   // photon.calibration
-    double prefix_gain = 0.0;     // photon.calibration
+    // The two constants of `photon.calibration` (docs/photon-investigation.md §2.3).  `calibration` is the raw JSON
+    // value as the file carries it, so a sidecar that does not carry the key can be told apart from one that does;
+    // the two numbers below are what the hierarchy reads.  A sidecar without the key falls back to slope 1.0 and
+    // gain 1.0, which is the plain path (a slope of 1 would leave the log-scores unscaled - see photon_hiergen.cpp).
+    std::string calibration;      // the `photon.calibration` metadata value, as text
+    double pooling_slope = 1.0;   // photon.calibration
+    double prefix_gain = 1.0;     // photon.calibration
     bool weights_are_zero = false;   // every projection tensor is 0.0 and the gate is 1.0 (the published file is)
     bool has_salience() const { return !salience.empty(); }
     bool has_mtp() const { return !mtp_down.empty() && !mtp_up.empty(); }
@@ -59,6 +65,11 @@ inline bool photon_hierarchy_applied() { return false; }
 
 /// Copies the tensors of `g` into `out` (the shapes are expected to have passed `check_sidecar`).
 void read_sidecar(const GgufFile& g, SidecarTensors& out);
+
+/// The calibration constants of `g` into `out`, without the tensors: `photon.calibration` is a JSON string in the
+/// file and both numbers may be missing, so this is the one place that knows how to read them.  Returns `true`
+/// when the key is there; `out.pooling_slope` / `out.prefix_gain` keep their fallback (1.0) otherwise.
+bool read_calibration(const GgufFile& g, SidecarTensors& out);
 
 /// The `photon.*` metadata of `g`, as text, for the report of a run.
 std::string sidecar_report(const GgufFile& g);

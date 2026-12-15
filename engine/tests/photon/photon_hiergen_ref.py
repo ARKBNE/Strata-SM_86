@@ -141,7 +141,14 @@ class Writer:
 
 def gguf_of(sidecar: dict) -> bytes:
     """The sidecar as a GGUF v3 file.  Tensors are written in the order `manifest.json` names them, so the C++
-    reader's `find()` and this file agree by construction."""
+    reader's `find()` and this file agree by construction.
+
+    Every byte is written in order and the cursor never moves back: the padding of a tensor's own payload offset
+    cannot be written from a second pass, because `Writer` is one pre-sized buffer and a pass that returns to an
+    earlier byte leaves the bytes of the pass after it in the wrong place.  The offset field of an entry is
+    therefore a placeholder that is filled in with `struct.pack_into` on the finished bytes, where the position of
+    every field is known and nothing is shifted.
+    """
     tensors = sidecar["tensors"]
     order = list(tensors)
     w = Writer(1 << 16)
@@ -157,7 +164,7 @@ def gguf_of(sidecar: dict) -> bytes:
         else:
             w.u32(8)                       # MetaType::STRING
             w.str(str(value))
-    offsets = []
+    fields = []                            # (the offset field's byte, the element count)
     for name in order:
         a = tensors[name]
         w.str(name)
@@ -166,18 +173,22 @@ def gguf_of(sidecar: dict) -> bytes:
         for d in shape:
             w.u64(int(d))
         w.u32(0)                           # F32
-        offsets.append((w.offset_field(), int(a.size)))
+        fields.append((w.offset_field(), int(a.size)))
         w.u64(0)                           # the payload offset, patched below
     start = (w.pos + ALIGN - 1) // ALIGN * ALIGN
     w.pad_to(start)
     off = start
-    for (at, n), name in zip(offsets, order):
-        w.pad_to(at + 8)                   # patch the offset field, then go back
-        w.u64(off)
-        w.pad_to(off)
+    for (_, n), name in zip(fields, order):
         w.raw(tensors[name].astype(FT).tobytes(order="C"))
         off += n * 4
-    return w.done()
+    out = bytearray(w.done())
+    # The reader's offsets are relative to the start of the payload (`tensor_data` adds `data_start`), so a
+    # field holds `off - start`.  Writing `off` itself made every tensor point past its own payload.
+    off = start
+    for (at, n) in fields:                 # the placeholder of each entry, at its own byte
+        struct.pack_into("<Q", out, at, off - start)
+        off += n * 4
+    return bytes(out)
 
 
 # ------------------------------------------------------------------ the HierGen reference
@@ -236,6 +247,9 @@ def hiergen(tokens: np.ndarray, sc: dict, groups: int = 4, topk: int = 8):
     embeddings = []
     for c in range(n_chunks):
         lo = c * chunk
+        # The slice runs over the WHOLE embedding, so a chunk that starts past the body still reads rows - they are
+        # the tail's own tokens - and `n_rows` is the length of that slice.  The chunk count comes from the body's
+        # length, which is why the last chunk of 320 tokens (tail 16, chunk 64) has 64 rows and not 48.
         rows = emb[lo:lo + chunk]
         n_rows = rows.shape[0]
         if n_rows < chunk:                       # a short last chunk: zero padded.  The padded rows score 0 and the
@@ -266,9 +280,12 @@ def hiergen(tokens: np.ndarray, sc: dict, groups: int = 4, topk: int = 8):
         # The chunk's latents are the pooled rows, mixed by the chunk's own weights.
         lat = (rows.astype(DT) * p[0][:, None]).sum(axis=0)                 # (width,)
         assert lat.shape == (width,), f"the pooling mixes to {lat.shape}"
-        summaries.append({"pooled": pooled32, "down": down, "up": up, "lat": lat.astype(FT)})
+        # The latents are kept in float64 as the reference's own `summary["lat_rms"]` reads them
+        # (`np.stack([a["lat"] …]).astype(DT)`), and `lat32` below is the float32 copy the context encoder reads.
+        summaries.append({"pooled": pooled32, "down": down, "up": up, "lat": lat.astype(DT)})
         out["chunks"].append({
             "first_token": int(body[lo]) if lo < len(body) else -1,
+            # The number of the rows the slice gave, which is `chunk` whenever the embedding reaches that far.
             "n_tokens": int(n_rows),
             "group_size": int(g),
             "pooled_rms": float(np.sqrt((pooled.astype(DT) ** 2).mean())),
@@ -289,7 +306,7 @@ def hiergen(tokens: np.ndarray, sc: dict, groups: int = 4, topk: int = 8):
     #    `width * prefix`, the gate and the bias are applied with `prefix_gain`, the result is scaled by the
     #    sidecar's own `embedding_rms`, RMS-normalised, and the first `prefix` values are the prefix the decode
     #    continues from.  `photon.converter_up` is (rank, width * prefix): one column per prefix position.
-    lat = np.stack([a["lat"] for a in summaries]).astype(DT)                 # (chunks, width)
+    lat = np.stack([a["lat"] for a in summaries]).astype(DT)                 # (chunks, width), float64
     down32 = np.stack([a["down"] for a in summaries]).astype(FT)             # (chunks, rank), f32
     lat32 = lat.astype(FT)
     assert lat.shape == (len(summaries), width), f"the latents are {lat.shape}"
@@ -300,6 +317,8 @@ def hiergen(tokens: np.ndarray, sc: dict, groups: int = 4, topk: int = 8):
     # result is one (width * prefix,) row per chunk, and summing over the chunks gives the context.
     wide = ctx @ t["photon.converter_up"].astype(FT)                         # (chunks, width * prefix)
     assert wide.shape == (len(summaries), width * prefix), f"converter_up gives {wide.shape}"
+    # A C-order `reshape(width, prefix)` of the summed (width * prefix,) row puts element `w * prefix + p` at row
+    # `w`, column `p`, which is the pair `converter_gate` and `converter_bias` are indexed by.
     wide = wide.sum(axis=0).reshape(width, prefix)                           # (width, prefix)
     gate = t["photon.converter_gate"].astype(FT) * float(cal["prefix_gain"])  # (width, prefix), gain applied
     bias = t["photon.converter_bias"].astype(FT)
@@ -308,6 +327,8 @@ def hiergen(tokens: np.ndarray, sc: dict, groups: int = 4, topk: int = 8):
     assert ctx.shape == (width, prefix), f"the gated context is {ctx.shape}"
     ctx = ctx.sum(axis=1) / float(t["photon.embedding_rms"][0].item())        # (width,) one context per prompt
     ctx = rmsnorm(ctx.astype(DT))
+    # `ctx_rms` in the summary is taken over the SAME `prefix` values that `summary["ctx"]` lists (the figure is
+    # written after the cut below), so a transpose shows up in both and neither can hide the other.
     prefix = min(prefix, ctx.size)
     ctx = ctx[:prefix]                                                       # the prefix the decode starts from
     assert ctx.shape == (prefix,), f"the prefix is {ctx.shape}"

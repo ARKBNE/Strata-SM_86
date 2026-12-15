@@ -316,7 +316,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # only, no GPU, no model.  One target for both programs that can run a PHOTON model - the `q4lite` standalone
   # host (engine/src/q4lite/CMakeLists.txt links the same sources) and this engine's `strata` (src/program/
   # generate.cpp) - so the two cannot drift apart on the tensor names, the shapes or the accepted architectures.
-  add_library(strata_photon STATIC src/photon/photon_file.cpp src/photon/photon_sidecar.cpp)
+  add_library(strata_photon STATIC src/photon/photon_file.cpp src/photon/photon_sidecar.cpp
+    src/photon/photon_hiergen.cpp)
   target_include_directories(strata_photon PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(strata_photon PUBLIC strata_warnings)
 

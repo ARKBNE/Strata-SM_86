@@ -194,6 +194,7 @@ if(NOT TARGET strata_photon)
   add_library(strata_photon STATIC
     ${_ink_engine_root}/src/photon/photon_file.cpp
     ${_ink_engine_root}/src/photon/photon_sidecar.cpp
+    ${_ink_engine_root}/src/photon/photon_hiergen.cpp
   )
   target_include_directories(strata_photon PUBLIC ${_ink_engine_root}/include)
   if(TARGET strata_warnings)

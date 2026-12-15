@@ -1099,7 +1099,8 @@ endif()
 # strata_photon itself is declared by cmake/strata_gpu_engine.cmake, which runs only inside the CUDA / HIP macro; the
 # test links it directly so `cmake -S engine -B build-photon-tests` on a machine without a GPU still builds it.
 if(STRATA_BUILD_TESTS AND NOT TARGET strata_photon)
-  add_library(strata_photon STATIC src/photon/photon_file.cpp src/photon/photon_sidecar.cpp)
+  add_library(strata_photon STATIC src/photon/photon_file.cpp src/photon/photon_sidecar.cpp
+    src/photon/photon_hiergen.cpp)
   target_include_directories(strata_photon PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   if(TARGET strata_warnings)
     target_link_libraries(strata_photon PUBLIC strata_warnings)
@@ -1110,6 +1111,15 @@ if(STRATA_BUILD_TESTS AND TARGET strata_photon AND EXISTS "${CMAKE_CURRENT_SOURC
   add_executable(photon_sidecar_test tests/photon/photon_sidecar_test.cpp)
   target_link_libraries(photon_sidecar_test PRIVATE strata_photon)
   add_test(NAME photon_sidecar_test COMMAND photon_sidecar_test)
+endif()
+# The hierarchy's parity test against Step B0's reference (docs/photon-acceptance.md condition C).  It reads the
+# data `engine/tests/photon/photon_hiergen_ref.py gen` wrote and compares every intermediate; without a `--dir` it
+# runs the cases whose data it can build itself and says what it skipped.
+if(STRATA_BUILD_TESTS AND TARGET strata_photon AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/photon/photon_hiergen_test.cpp")
+  enable_testing()
+  add_executable(photon_hiergen_test tests/photon/photon_hiergen_test.cpp)
+  target_link_libraries(photon_hiergen_test PRIVATE strata_photon)
+  add_test(NAME photon_hiergen_test COMMAND photon_hiergen_test)
 endif()
 
 # What this configure registered, so a missing capability is a stated skip (tools/check prints this line too).

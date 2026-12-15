@@ -70,7 +70,8 @@ private:
 // The tensor values are a fixed-seed stream: the sidecar is the same every run and, unlike the published one,
 // NOT all zeros.  `chunk_weights` - the first tensor, the one `read_sidecar` sums - is normalised to sum to one.
 static std::vector<uint8_t> gguf_of(const std::vector<std::pair<std::string, std::vector<uint64_t>>>& tensors,
-                                    const std::vector<std::pair<std::string, std::string>>& strings) {
+                                    const std::vector<std::pair<std::string, std::string>>& strings,
+                                    const std::vector<std::pair<std::string, std::vector<float>>>& values = {}) {
     // The size of the header is counted while the header is written, so the payload can be placed at the
     // aligned boundary that follows it: `pad_to` moves the cursor, it does not reserve anything.
     const uint64_t align = 32;
@@ -115,7 +116,9 @@ static std::vector<uint8_t> gguf_of(const std::vector<std::pair<std::string, std
         std::memcpy(w.data() + o.first, &off, 8);       // the offset field of this tensor's entry
         std::vector<float> v(static_cast<size_t>(o.second));
         for (uint64_t k = 0; k < o.second; ++k) v[k] = d(rng);
-        if (i == 0) {   // `chunk_weights` - the tensor `read_sidecar` sums - is normalised to sum one
+        if (i < values.size() && values[i].second.size() == v.size()) {
+            v = values[i].second;                       // a caller that names its own values, tensor by tensor
+        } else if (i == 0) {   // `chunk_weights` - the tensor `read_sidecar` sums - is normalised to sum one
             double sum = 0;
             for (float x : v) sum += x;
             for (float& x : v) x = static_cast<float>(x / sum);

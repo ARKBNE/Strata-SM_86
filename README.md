@@ -119,12 +119,17 @@ a stop.
 member's SHA-256, saves the members and records the sidecar's path — **done** on the command line
 (`--photon FILE_OR_URL --family …`; no menu yet, and no PHOTON run has been started on this PC: nothing below §3.5.4
 of the plan has a card to run on); (2) the shared hierarchy arithmetic in [`engine/src/photon/`](engine/src/photon),
-matching the reference in the three cases above; (3) the CUDA hierarchy on the Inkling route — the prefill chunking,
+matching the reference in the three cases above — **done**:
+[`photon_hiergen.cpp`](engine/src/photon/photon_hiergen.cpp) agrees with
+[`photon_hiergen_ref.py`](engine/tests/photon/photon_hiergen_ref.py) inside both tolerances
+(`photon_hiergen_test: 0 failed, 0 skipped` on the Qwen4 shape, the Inkling shape, the real Inkling sidecar and a
+48-token prompt whose last chunk is short, [`photon_hiergen_test.cpp`](engine/tests/photon/photon_hiergen_test.cpp));
+(3) the CUDA hierarchy on the Inkling route — the prefill chunking,
 the top-down decoder and the per-chunk KV, with the geometry read from the sidecar, and the explicit errors for MTP,
-`--drafter`, `--expert-cache`, `--parallel` and `--kv-streaming`; (4) only then PHOTON turned on by itself, in the
-commit where the hierarchy runs and the two checks pass. The automatic activation is deliberately last, and it is
-reading (a) — the run config carries `--photon <container>` and the person never types the flag: with the report path
-alone, `--photon on|<file>` would print that PHOTON is on while doing nothing.
+`--drafter`, `--expert-cache`, `--parallel` and `--kv-streaming` — **the next step**; (4) only then PHOTON turned on by
+itself, in the commit where the hierarchy runs and the two checks pass. The automatic activation is deliberately last,
+and it is reading (a) — the run config carries `--photon <container>` and the person never types the flag: with the
+report path alone, `--photon on|<file>` would print that PHOTON is on while doing nothing.
 
 **Quality is unverified.** Nothing has been measured against the plain path yet, because no PHOTON run has been made
 on a card. For the models this repository can see, the sidecars are: the Inkling-2-Mini one **trained** (§2.6, nine

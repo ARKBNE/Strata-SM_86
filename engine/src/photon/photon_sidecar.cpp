@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 namespace strata::photon {
 namespace {
@@ -59,6 +60,33 @@ bool shape_is(const TensorInfo* t, std::initializer_list<uint64_t> dims) {
     size_t i = 0;
     for (uint64_t d : dims)
         if (t->shape[i++] != d) return false;
+    return true;
+}
+
+// One number out of a JSON object of the sidecar's `photon.calibration` (docs/photon-investigation.md §2.3):
+// the key, a colon, and the number that follows.  Scanning is enough - the value is written by the sidecar's own
+// writer, has no nesting, and the two keys this code reads are unique in it - and it keeps the reader free of a
+// JSON dependency.  `true` when the key was found and parsed.
+bool json_number(const std::string& json, const char* key, double& out) {
+    const std::string needle = std::string("\"") + key + "\"";
+    const size_t at = json.find(needle);
+    if (at == std::string::npos) return false;
+    size_t i = at + needle.size();
+    while (i < json.size() && (json[i] == ' ' || json[i] == '\t' || json[i] == ':')) ++i;
+    const size_t start = i;
+    if (i < json.size() && (json[i] == '-' || json[i] == '+')) ++i;
+    bool digits = false;
+    while (i < json.size() && ((json[i] >= '0' && json[i] <= '9') || json[i] == '.' || json[i] == 'e' ||
+                               json[i] == 'E' || ((json[i] == '-' || json[i] == '+') && digits))) {
+        digits = digits || (json[i] >= '0' && json[i] <= '9');
+        ++i;
+    }
+    if (!digits) return false;
+    try {
+        out = std::stod(json.substr(start, i - start));
+    } catch (const std::exception&) {
+        return false;
+    }
     return true;
 }
 
@@ -126,6 +154,14 @@ std::string check_sidecar(const GgufFile& g, const SidecarTensors& want, std::st
     return err;   // "" = good
 }
 
+bool read_calibration(const GgufFile& g, SidecarTensors& out) {
+    out.calibration = meta_str(g, "photon.calibration");
+    if (out.calibration.empty()) return false;   // no key: the fallbacks stay
+    json_number(out.calibration, "pooling_slope", out.pooling_slope);
+    json_number(out.calibration, "prefix_gain", out.prefix_gain);
+    return true;
+}
+
 void read_sidecar(const GgufFile& g, SidecarTensors& out) {
     read_f32(g, "photon.chunk_weights", out.chunk_weights);
     read_f32(g, "photon.chunk_down", out.chunk_down);
@@ -146,6 +182,7 @@ void read_sidecar(const GgufFile& g, SidecarTensors& out) {
     if (meta_u64(g, "photon.training_steps", v)) out.training_steps = v;
     if (meta_u64(g, "photon.mtp_steps", v)) out.mtp_steps = v;
     if (meta_u64(g, "photon.mtp_rank", v)) out.mtp_rank = v;
+    read_calibration(g, out);   // the JSON key first, then the flat keys of the C++-written sidecars
     double d = 0;
     if (meta_f64(g, "photon.pooling_slope", d)) out.pooling_slope = d;
     if (meta_f64(g, "photon.prefix_gain", d)) out.prefix_gain = d;
