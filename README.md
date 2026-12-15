@@ -97,6 +97,13 @@ which changes no token yet (below):
   not move and no other engine's backend is touched. Measured 2026-12-15: the new
   [`ink_photon_sidecar_handover_test`](engine/tests/core/ink_photon_sidecar_handover_test.cpp) passes (0 failed) and
   the CPU and CUDA trees both build.
+- and the container's own `base.gguf` header can be read **without the download**:
+  [`tools/photon_probe.py`](tools/photon_probe.py) walks a member's GGUF header over HTTP range requests and reports
+  the metadata keys and the tensor names, types and shapes. Run against the Kiyo1130 container on 2026-12-15 it read
+  62 metadata keys and 744 tensor infos of a 17 629 760 704-byte `base.gguf` in about fifteen seconds and one
+  windowed request per 16 MiB (`inkling2_loop.context_length` 1 048 576, `attention.head_count` 24 x int32,
+  `rope.dimension_count` 0, 518 F32 + 154 Q8_0 + 40 NVFP4 + 32 BF16 tensors). The tables are
+  [docs/photon-investigation.md](docs/photon-investigation.md) §3.7.
 
 **Not done**: Phases B and later — hierarchical prefill, the top-down decoder, the generation loop and the server
 wiring — in every program. The on-card `--photon off` identity test is planned for once the hierarchy runs. What is

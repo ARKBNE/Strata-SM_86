@@ -4,7 +4,9 @@ Status: **Phase A is committed** (`46a995246`, the container reader, the sidecar
 off|on|<file>` switch, `engine/src/photon/` + `engine/tests/photon/photon_sidecar_test.cpp`); the reader is one shared
 target, `strata_photon` (`44679cb1b`), and the flag is in **three** programs (`1031ed2ad`, `generate.cpp`;
 `fa59eb4da`, `strata-inkling`). **§3.5 is the Inkling path**: which program runs a Kiyo1130 `base.gguf`, where its
-PHOTON hooks are, and which acceptance conditions are written against it. **Step B0 is done**
+PHOTON hooks are, and which acceptance conditions are written against it. **§3.7 is the container's own `base.gguf`
+header, read over HTTP range requests** (owner's Q1, 2026-12-15: 62 metadata keys and 744 tensor names, types and
+shapes of a 17 629 760 704-byte file, with no download of it). **Step B0 is done**
 (§3.3: the reference and the expected-data generator on a fixed-seed NON-ZERO sidecar). **The sidecar probe is
 settled** (§2.5: `gguf-py` reads both published sidecars completely, the fixed header layout is written down and
 verified by three consistency checks, and `check_sidecar` accepts both architecture names). **Stage ① of the three is
@@ -1005,6 +1007,129 @@ embeddings, which rules out one of them and narrows the other two:
 
 Nothing above is chosen: the owner's question 2 asks for one pinned mode and numbered errors for the rest, and the
 answer is recorded here and in "Questions for owner" when it comes.
+
+### 3.7 The container's `base.gguf` header, read over HTTP (owner's Q1, 2026-12-15)
+
+**The question.** *"16 GB は DL しない。コンテナの base.gguf の GGUF ヘッダ部だけを HTTP range で読み、メタデータ
+キーとテンソル名・型・shape を docs に記録するか、読めなければその理由を書く。"*
+
+**The answer: it reads, and it is recorded here.** `tools/photon_probe.py` walks the header of the member with
+HTTP range requests, and the whole run - container header, both members' geometry, 62 metadata keys and 744 tensor
+infos of a 17 629 760 704-byte `base.gguf` - is one command and about fifteen seconds:
+
+```sh
+python -X utf8 tools/photon_probe.py https://huggingface.co/Kiyo1130/Inkling2-mini-unlock-PHOTON/resolve/main/Inkling2-mini-unlock-PHOTON.photon base.gguf --tensors 800
+```
+
+The full report is `build/photon-hier/scratch/base-gguf-header.txt` (820 lines; `build/` is git-ignored, so the
+tables that matter are below). Nothing of the 16 GiB payload is downloaded: the reader asks for a window at a
+time and never past the header.
+
+**What the container says.** `format=photon-container version=1`, two members:
+
+| member | offset | size | sha256 |
+|---|---|---|---|
+| `base.gguf` | 0 | 17 629 760 704 | `7899c36e…350c` |
+| `hierarchy.gguf` | 17 629 761 536 | 13 283 328 | `0cb860cc…cd9f` |
+
+`runtime.format = photon-hiergen-portable-v1`; `runtime.source` names `architecture inkling2_loop`, `width 2304`,
+`embedding_rows 201024`, `embedding_type q8_0`, `embedding_offset 504105152`, `tensor_count 744`;
+`runtime.hierarchy` carries `chunk_size 512`, `prefix_tokens 16`, `training_steps 112`, `prompt_tail_tokens 128`,
+`retrieval_tokens 32`, `tool_context_tokens 768`, `active_turn_tokens 384` and the two member hashes;
+`runtime.compatibility` is `context 1048576`, `logits_max_abs_error 0.0`, `logits_relative_l2 0.0`,
+`sampled_tokens 8`.
+
+**`base.gguf`'s own header: GGUF v3, 62 keys, 744 tensors, tensor data at byte 11 979 968.** The metadata, in the
+file's own order:
+
+| key | type | value |
+|---|---|---|
+| `general.architecture` | string | `inkling2_loop` |
+| `general.type` | string | `model` |
+| `general.name` | string | `Inkling-2-Mini` |
+| `general.size_label` | string | `128x1.8B` |
+| `inkling2_loop.block_count` | uint32 | 24 |
+| `inkling2_loop.context_length` | uint32 | 1 048 576 |
+| `inkling2_loop.embedding_length` | uint32 | 2304 |
+| `inkling2_loop.feed_forward_length` | uint32 | 1152 |
+| `inkling2_loop.attention.head_count` | array int32 x24 | 24 in every layer |
+| `inkling2_loop.attention.head_count_kv` | array int32 x24 | 8 in every layer |
+| `inkling2_loop.attention.layer_norm_rms_epsilon` | float32 | 1e-06 |
+| `inkling2_loop.expert_count` | uint32 | 128 |
+| `inkling2_loop.expert_used_count` | uint32 | 8 |
+| `inkling2_loop.attention.key_length` / `value_length` | uint32 | 128 / 128 |
+| `inkling2_loop.loop.count` / `loop.start` / `loop.end` / `loop.gate_rank` | uint32 | 3 / 6 / 18 / 64 |
+| `inkling2_loop.vocab_size` / `vocab_size_unpadded` | uint32 | 201 024 / 200 058 |
+| `inkling2_loop.expert_feed_forward_length` | uint32 | 1152 |
+| `inkling2_loop.attention.key_length_swa` / `value_length_swa` | uint32 | 128 / 128 |
+| `inkling2_loop.rope.dimension_count` | uint32 | **0** |
+| `inkling2_loop.attention.sliding_window` | uint32 | 1024 |
+| `inkling2_loop.attention.sliding_window_pattern` | array bool x24 | SWA on layers 0-4, 6-10, 12-16, 18-22; off on 5, 11, 17, 23 |
+| `inkling2_loop.shortconv.l_cache` | uint32 | 4 |
+| `inkling2_loop.expert_weights_scale` | float32 | 8.0 |
+| `inkling2_loop.activation.situ_beta` / `situ_linear_beta` | float32 | 4.0 / 25.0 |
+| `inkling2_loop.attn_res.block_size` | uint32 | 6 |
+| `inkling2_loop.final_logit_softcapping` | float32 | 30.0 |
+| `inkling2_loop.attention.relative_length` / `relative_extent` | uint32 | 16 / 1024 |
+| `inkling2_loop.attention.qk_clip` / `relative_clip` | float32 | 22.627417 / 8.0 |
+| `inkling2_loop.attention.log_scale_floor` | uint32 | 8192 |
+| `inkling2_loop.attention.log_scale_alpha` | float32 | 0.1 |
+| `tokenizer.ggml.model` / `tokenizer.ggml.pre` | string | `gpt2` / `inkling2` |
+| `tokenizer.ggml.tokens` | array string x200 058 | 1 906 310 bytes of text, walked to the last element |
+| `tokenizer.ggml.token_type` | array int32 x200 058 | 800 232 bytes |
+| `tokenizer.ggml.bos_token_id` / `eos_token_id` / `unk_token_id` / `pad_token_id` | uint32 | see the report |
+| `quantize.imatrix.chunks_count` | uint32 | see the report |
+| `tokenizer.chat_template`, `general.basename` | string | see the report |
+| `general.sampling.temp` / `top_k` / `top_p` / `min_p` | float32 / int32 / float32 / float32 | the file's own sampling defaults |
+
+Two of those matter for the work below. **`rope.dimension_count` is 0** while `attention.relative_length` is 16 and
+`relative_extent` is 1024: the model's positions come from the relative-attention table, not from a RoPE dimension
+count, which is why `InkCfg` carries the relative tables at all (§3.5.2). And **`context_length` is 1 048 576**, the
+same figure `runtime.compatibility.context` carries - a 1 M-token context, which is the number condition D has to be
+priced against, not a default.
+
+**The 744 tensor infos, by type:**
+
+| type | tensors |
+|---|---|
+| F32 | 518 |
+| Q8_0 | 154 |
+| NVFP4 | 40 |
+| BF16 | 32 |
+
+By name prefix: `blk` x739, `output` x1, `output_norm` x1, `output_res_query` x1, `token_embd` x1,
+`token_embd_norm` x1. The per-block tensor kinds are `attn_*` (24 each for `q`, `k`, `v`, `output`, `gate`, `post_conv`,
+`rel`, `rel_bias`, `rel_clip`, `q_clip`, `sink_proj`), `attn_{k,v}_conv_proj` and their inp-norms (4 each),
+`ffn_down_exps` / `ffn_gate_up_exps` (44 each, Q8_0), `ffn_gate_inp`, `ffn_norm`, `ffn_post_conv`, `ffn_res_query`
+(24 each), the loop control set `loop_{q,k,v,ffn}_ctrl_{down,forget,gain}` and `loop_msg_query` (12 each), and
+`exp_probs_b` (24). Blocks are not uniform: `blk.0` has 23 tensors, `blk.10`/`blk.13`/… 37, `blk.11`/`blk.17` 41,
+`blk.20`-`blk.22` 22, `blk.23` 26 - the loop-control tensors are not in every block. The commonest shapes are
+`F32 [2304]` x102, `F32 [64, 2304]` x96, `F32 [128]` x64, `Q8_0 [2304, 3072]` x48, `Q8_0 [2304, 1024]` x48,
+`F32 [4, 1024]` x48.
+
+**Four facts the reading itself produced, and one of them is a bug in this tool.**
+
+- **The value-type table was wrong.** The first run stopped on the eighth key with `head_count has value type 9`.
+  The bytes say `09 | 05 | 18 00 00 00 … | 18` x24: id **9 is array**, element type **5 is int32**, count 24, values
+  inline. gguf-py's own numbering (`site-packages/gguf/constants.py` 4158-4170) is `UINT8 0 … FLOAT64 12`, and its
+  `_get_field_parts` (228-255) reads strings and arrays element by element.
+- **An array is walked to its last element or not walked at all.** Stopping at a fixed count put the next key's name
+  where the last element's bytes are: the reader reported `Rad` - a fragment of a token - as a key, and then a string
+  of 14 922 178 928 bytes. 200058 strings are 1 906 310 bytes of the header and 200058 int32 are 800 232 more, so
+  the walk's own ceiling had to rise with them (`HEADER_WALK`, 64 MiB).
+- **A range request costs a constant, not a byte.** Measured against this container
+  (`build/photon-hier/scratch/probe_rate.py`, `probe_off.py`): 1 MiB in 1.49 s, 8 MiB in 1.70 s, 32 MiB in 1.93 s,
+  and a repeated 16 MiB in 1.00-1.79 s whatever the offset. The window is therefore 16 MiB (`WINDOW`) and
+  `Header.take()` keeps it (`pos`), because the version that re-asked on every `take()` spent 273 requests and
+  4.5 GiB on **one** metadata key and was still running.
+- **The type table was recalled, and it was wrong.** Id 40 is **NVFP4** in `GGMLQuantizationType`
+  (`constants.py` 5678-5713) and the table here had no entry for it, so 40 tensors - the `token_embd*` rows - were
+  printed as `ggml_type_40`. Three more ids were misnamed as well: 20 is IQ4_NL, 24 is I8 and 39 is MXFP4. The table
+  is now the enum's own.
+
+The same reader on a bare `.gguf` (a file taken out of a container) reads the same header: `format=bare-gguf`,
+62 keys, `data_start` 11 979 968, no truncation (`build/photon-hier/scratch/local-header.txt`), which is the check
+that the walk depends on the network and not on the container's own bookkeeping.
 
 ---
 
