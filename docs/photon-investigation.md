@@ -768,6 +768,25 @@ forward path is the work of §3.5.4 (Phase B on that route).
 Adding a route later is an adapter, not a change to the PHOTON code: a `--photon` flag in that program's parser, the
 hook positions of §3.5.3 read from that program's own code, and the refusal list of item 4.
 
+**How the work is accepted, and in which order** (owner, 2026-12-15). The conditions A-E - the container reaching a
+running server, `--photon off` leaving the greedy tokens untouched on both routes, agreement with the reference
+(rel_l2 ≤ 1e-5, max_abs ≤ 1e-4 in three sidecar cases), the 24 GB fit with explicit numbered errors, and the real
+model's quality and speed at 8K / 32K / 64K / 128K - are written out, with what is missing per condition, at the head
+of [`docs/photon-acceptance.md`](photon-acceptance.md). They are measured against the **Inkling** route only. The three
+stages that come next run in this order:
+
+1. the shared hierarchy arithmetic in `engine/src/photon/`, matching `photon_hiergen_ref.py` within condition C's
+   tolerances in the three cases (a random sidecar at the Qwen4 shape, a random sidecar at the Inkling shape, the real
+   Inkling sidecar), with a parity test in `engine/tests/photon/` - no card needed;
+2. the Inkling insertion on §3.5.3's hooks and the explicit errors of condition D, in the commit that flips
+   `photon_hierarchy_applied()`;
+3. `tools/photon-acceptance.bat`, which runs the card-free parts and states the rest - the 16.4 GiB download and the
+   start are **in the script**, and the AI runs none of them.
+
+The automatic switch-on of the install route is reading (a): the run config carries `--photon <container>` (today's
+`photon_engine_args()`), so the person never types the flag. Reading (b), an engine-side resolve of a container the
+engine was not handed, is not implemented.
+
 ---
 
 ## 4. What happens when it does not fit in 24 GB

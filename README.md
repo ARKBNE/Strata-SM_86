@@ -107,13 +107,24 @@ turns and the same line becomes `PHOTON: on / chunk 64 / sidecar width 32 rank 1
 the text live in one place, and the sentence is checked by `photon_sidecar_test`. A container without a sidecar member
 has no geometry to report and says so instead.
 
+**What counts as done** is the condition list A-E of
+[`docs/photon-acceptance.md`](docs/photon-acceptance.md), measured against the Inkling route: the container reaches a
+running server, `--photon off` leaves the greedy token list untouched, the hierarchy matches
+[`photon_hiergen_ref.py`](engine/tests/photon/photon_hiergen_ref.py) within rel_l2 ≤ 1e-5 / max_abs ≤ 1e-4 in three
+sidecar cases, the configuration fits in 24 GB with the unsupported combinations ending in explicit numbered errors,
+and the real model's quality and speed are written down at 8K / 32K / 64K / 128K — a poor result is a measurement, not
+a stop.
+
 **The order this work is going in** (the owner's): (1) `setup.py` reads a `.photon`, downloads it, checks each
 member's SHA-256, saves the members and records the sidecar's path — **done** on the command line
 (`--photon FILE_OR_URL --family …`; no menu yet, and no PHOTON run has been started on this PC: nothing below §3.5.4
-of the plan has a card to run on); (2) the CUDA hierarchy on the Inkling route — the prefill chunking, the top-down
-decoder and the per-chunk KV, with the geometry read from the sidecar and verified against the Inkling-2-Mini
-container; (3) only then PHOTON turned on by itself. The automatic activation is deliberately last: with the report
-path alone, `--photon on|<file>` would print that PHOTON is on while doing nothing.
+of the plan has a card to run on); (2) the shared hierarchy arithmetic in [`engine/src/photon/`](engine/src/photon),
+matching the reference in the three cases above; (3) the CUDA hierarchy on the Inkling route — the prefill chunking,
+the top-down decoder and the per-chunk KV, with the geometry read from the sidecar, and the explicit errors for MTP,
+`--drafter`, `--expert-cache`, `--parallel` and `--kv-streaming`; (4) only then PHOTON turned on by itself, in the
+commit where the hierarchy runs and the two checks pass. The automatic activation is deliberately last, and it is
+reading (a) — the run config carries `--photon <container>` and the person never types the flag: with the report path
+alone, `--photon on|<file>` would print that PHOTON is on while doing nothing.
 
 **Quality is unverified.** Nothing has been measured against the plain path yet, because no PHOTON run has been made
 on a card. For the models this repository can see, the sidecars are: the Inkling-2-Mini one **trained** (§2.6, nine
