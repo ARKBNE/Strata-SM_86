@@ -16,6 +16,7 @@
 #include "ink_backend.h"
 #include "ink_batch.h"
 #include "ink_manifest.h"
+#include "ink_photon_refusals.h"
 #include "ink_serve.h"
 #include "ink_tail_kl.h"
 #include "ink_vision.h"
@@ -1435,6 +1436,13 @@ int main(int argc, char** argv) {
                 if (!out) { fprintf(stderr, "strata-inkling: photon: cannot write %s\n", sidecar_path.c_str()); return 2; }
                 out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
             }
+            // This engine's own hidden size, which the sidecar's `width` is compared against below: the config the
+            // model file will be read into (`InkCfg::hidden`, ink_manifest.h 102) - the same figure the CUDA backend's
+            // `kInkHidden` (cuda/ink_cuda.cuh 180) is compiled at, and neither is written out here.  It is read before
+            // the model is loaded on purpose: the comparison is a fact about the container and the engine, not about a
+            // file, so `--photon <file>` says it for `--info`, `--selfcheck` and a run alike (the report block sits
+            // with the read-only commands, above the model being opened).
+            const uint64_t ink_engine_width = static_cast<uint64_t>(InkCfg{}.hidden);
             strata::photon::SidecarTensors want;      // the one start-up line below reports from it
             try {
                 strata::GgufFile g(sidecar_path);
@@ -1454,6 +1462,37 @@ int main(int argc, char** argv) {
             } catch (const std::exception& e) {
                 fprintf(stderr, "strata-inkling: photon: %s: %s\n", sidecar_path.c_str(), e.what());
                 return 2;
+            }
+            // Condition D's explicit errors (docs/photon-acceptance.md, docs §3.5.5 question 4): the settings this
+            // run asks for that a PHOTON run does not have an answer for yet, each with its number and the switch
+            // that lowers it, and the one comparison that was missing anywhere in the code - the engine's hidden size
+            // against the sidecar's `width` (§3.5.3, "Where the hierarchy actually sits").  `ink_photon_refusals.h`
+            // holds the rule so a test can run it without a model; here it only turns it into lines, and a container
+            // whose sidecar is another width ends the run with exit code 2 rather than a quietly wrong output.
+            {
+                // The engine's hidden size once the model file is known is the figure the run really uses; until the
+                // file is opened it is the config's own, which is the same number (`InkCfg::hidden`, ink_manifest.h
+                // 102).  A file that says otherwise is refused by `check_width` below with both numbers in the line.
+                InkPhotonRunSettings rs;
+                rs.force_cpu = cfg.force_cpu;
+                rs.parallel = cfg.bopts.parallel;
+                rs.max_ctx = cfg.bopts.max_ctx;
+                rs.gpus = cfg.bopts.gpus;
+                rs.layer_split = !cfg.bopts.layer_split.empty();
+                rs.drafter = cfg.draft_mode != "off" || !cfg.bopts.dspark_path.empty();
+                rs.expert_cache = cfg.bopts.vram_experts_gb >= 0.0 || cfg.bopts.ram_experts_gb >= 0.0 ||
+                                  cfg.bopts.ssd_experts;
+                rs.kv_streaming = cfg.bopts.kv_offload == "on" || cfg.bopts.kv_prealloc;
+                rs.mtp = want.has_mtp();
+                for (const std::string& line : ink_photon_run_report(rs, ink_engine_width, want))
+                    printf("  settings: %s\n", line.c_str());
+                const std::vector<std::string> lines = ink_photon_refusal_lines(ink_photon_refusals(rs));
+                for (const std::string& line : lines) fprintf(stderr, "%s\n", line.c_str());
+                const std::string width = ink_photon_width_note(ink_engine_width, want);
+                if (!width.empty()) {
+                    fprintf(stderr, "strata-inkling: PHOTON: %s\n", width.c_str());
+                    return 2;
+                }
             }
             // The one start-up line of a PHOTON run (docs §3.5.4, the owner's item 2): until the hierarchy runs it
             // says so plainly, and `photon_hierarchy_applied()` in photon_sidecar.hpp is the single switch that
