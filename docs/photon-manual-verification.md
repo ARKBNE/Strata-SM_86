@@ -2,8 +2,15 @@
 
 What [`docs/photon-acceptance.md`](photon-acceptance.md) asks for and what needs a **free graphics card**, a
 **download** or the **server on port 11072 stopped** is written here, item by item. Every item has the same eight
-parts: what it is for, what to check first, how to stop the server (with its PID), the command, the output that is
-expected and the criterion, how to paste the answer back, how to undo it and how to roll back when it fails.
+parts: what it is for, what to check first, how to stop the server (its PID is **read every time, never written into
+this page** - 2.0), the command, the output that is expected and the criterion, how to paste the answer back, how to
+undo it and how to roll back when it fails.
+
+**The two lists at a glance.** Section 1 is four items (1.1-1.4) and needs a build tree only - no card, no download,
+no stop; all four together are `tools\photon-acceptance.bat`, one command. Section 2 is seven items (2.0-2.6), each of
+them a stop of 11072: 2.0 is the stop itself, 2.1-2.6 are what the card is bought for. Section 2's item table, with
+the per-item and total stopping estimate and the disk figure, is at the head of section 2; the questions this page
+cannot answer are under "Questions for owner" at the end.
 
 Nothing in section 2 has been run yet. Every figure on this page is either **measured on this PC on 2026-12-15** and
 written with what it was measured on (section 0 and the "measured" lines of section 1), or left open under "Questions
@@ -51,7 +58,17 @@ is itself one of the checks below.
 ## 1. The checks that need a build tree only
 
 Each one is run from the repository root, `c:\Users\owner\Documents\GitHub\Strata-SM_86`. None of them touches the
-card, the model files or port 11072.
+card, the model files or port 11072.  **All four together, with no build knowledge at all, are one command:**
+`tools\photon-acceptance.bat`, which runs the same checks in order, writes every log under
+`build\photon-hier\scratch\` and offers section 2 at the end.  Its own run on 2026-12-15 is the measurement this page
+quotes: eleven steps, `[1]` 38 passed, `[9]` exit 2 by design.
+
+| item | what it is for | the command in this section |
+|---|---|---|
+| 1.1 | the container is reported and a width mismatch ends the run with exit 2 | `strata-inkling --photon <bundle> --selfcheck` (the CUDA build) |
+| 1.2 | the same report on the CPU build, so the numbers are the engine's and not a card's | the same, `--cpu` |
+| 1.3 | condition D's five names, numbered and never renumbered | `ink_photon_refusals_test.exe` |
+| 1.4 | the reference checks itself | `photon_hiergen_ref.py selftest` |
 
 ### 1.1 The engine reports the container, and stops where the widths differ
 
@@ -172,6 +189,35 @@ server down, because a second model does not fit beside it and because a speed f
 contention figure, not a speed figure (the same lesson is recorded in `.ai_note.md` under Failed Attempts for the MTP
 A/B).
 
+Every item below needs 2.0 - the PID read, the server stopped by it, and the server started again afterwards. The
+table is the list for one sitting. **The last column is an estimate, not a measurement**: nothing in section 2 has
+been run on this PC yet, and the only measured part of it is the size of the file each item loads.
+
+| item | what it is for | stop 11072? | the stop, estimated |
+|---|---|---|---|
+| 2.0 | read the PID, stop the server, start it again | it *is* the stop | 2 - 3 min |
+| 2.1 | condition A: a `.photon` URL reaches a running server | yes | 10 min + the download (unmeasured) |
+| 2.2 | condition B: `--photon off` is the untouched path | yes | 10 - 20 min |
+| 2.3 | condition C on the card: the hierarchy against a CUDA output | yes | 5 - 10 min |
+| 2.4 | Step 4's three run-time facts (the D2H copy, the CUDA Graph, C on the card) | yes | 10 - 20 min |
+| 2.5 | condition D: does it fit in 24 GB, and what it refuses | yes, four starts | 20 - 40 min |
+| 2.6 | condition E: quality and speed at 8K / 32K / 64K / 128K, on and off | yes, at least eight starts | hours, unbounded |
+| **total, without 2.6** | 2.0 → 2.5, one card and one disk window | **six stops of 11072** | **about 1 - 2 hours** |
+| **total, with 2.6** | everything, four context lengths and both switches | | **not estimated - the number that decides is 2.6's own** |
+
+What the estimate is built from, so that it can be replaced by a measurement: every one of these items starts a model
+on the card, and 2.1 / 2.5 / 2.6 start the **16.42 GiB** `base.gguf` that 2.1 downloads (the sizes are in 2.1's own
+table, measured from the container header). So the load of one such start is a real 16.42 GiB of file on a card whose
+24 GB the running server already fills; 2.2, 2.3 and 2.4 load the same file or a build's own test bundle, and 2.5
+loads it four times over. The rest of each line is that item's own work: a `--check` that downloads nothing (2.1 step
+1), two `--bench` runs and one graph capture (2.4), four starts with four refusal lines (2.5), two runs at four
+context lengths (2.6).
+
+Two figures are **not estimated and not guessed**, and stay open under "Questions for owner": the wall-clock time of
+2.1's download (the line and the network - the first run on this PC is the measurement) and the length of 2.6. That
+second one is what decides whether one borrow of the card covers 2.1 → 2.3 → 2.6 or each item gets its own, which is
+question 8 below.
+
 ### 2.0 Stopping and restarting the server
 
 **For.** Every item below.
@@ -183,14 +229,26 @@ netstat -ano | findstr :11072
 nvidia-smi --query-gpu=memory.total,memory.used,driver_version --format=csv
 ```
 
-Write the LISTENING PID down — on 2026-12-15 it was **19764** (`python.exe`, `terminal/serve/server.py --engine strata
---config D:\AI\Strata-SM_86\terminal\strata-qwen4-35b-a3b-quasar-qat-qwen4-35b-a3b-gguf.json --port 11072 --open`,
-parent **15832**). **It is not this number next time; read it again.**
-
-**Stop it.**
+**The PID is read every time, and no item of this page fixes one.** It has moved at least three times on this PC:
+**6652**, the `strata.exe` child §3.2 of [`photon-investigation.md`](photon-investigation.md) read on 2026-12-14;
+then **5588** and **19764** on 2026-12-15, the last being the LISTENING `python.exe` the `netstat` above answers
+(the middle number is the owner's, from the run he watched; the two others are in those two pages). So every step
+below takes the number at the moment it runs:
 
 ```bat
-taskkill /PID 19764 /T /F
+netstat -ano | findstr :11072 | findstr LISTENING
+```
+
+The last column of the LISTENING row is the PID. Read the process table for it before killing anything:
+
+```bat
+tasklist /FI "PID eq <that number>"
+```
+
+**Stop it**, with the number just read:
+
+```bat
+taskkill /PID <that number> /T /F
 ```
 
 `/T` takes the child with it — the child is the component's own `strata.exe`, which is the process holding the VRAM.
@@ -214,6 +272,27 @@ one-click entry point is `D:\Desktop\Start-Strata-Q8.bat`.
 
 **For.** The whole task: download → configuration → a server that answers. The 16.4 GiB container has never been
 downloaded on this PC.
+
+**How long it takes, and what it writes.** The numbers below are the container's own member sizes
+(`build/photon-hier/container-header.json`, the header read by range requests, `docs/photon-investigation.md` §2.5):
+
+| what | bytes | GiB |
+|---|---|---|
+| `base.gguf` | 17,629,760,704 | 16.42 |
+| `hierarchy.gguf` (the sidecar) | 13,283,328 | 0.012 |
+| **the container, both members** | **17,643,044,032** | **16.43** |
+
+`photon_fetch()` needs `todo + box_size` bytes free (`terminal/setup.py` 12199-12232) - the container to download and
+the two members cut out of it - so plan on **about 33 GiB** in the model folder for one install. The install writes
+one run config and one model folder; `--delete-model` takes both away again, `--keep-files` keeps the 16.4 GiB. The
+wall-clock time of the download is **not measured here** and is not guessed: it is the line and the network, and the
+first run on this PC is the measurement.
+
+**Where that room is, measured on this PC (2026-12-15).** `C:` carries 181.1 GiB free of 499.0, so the 33 GiB fits
+there with room; `D:` carries 1003.9 GiB free of 1407.6. The run folder `D:\AI\Strata-SM_86` already holds **92.16
+GiB** in seven `.gguf` / `.photon` / `.part` files (its `models\` folder, counted with `build\diskprobe.py`, the folder
+itself only walked and read) - the free figure above is that folder's disk, not the folder's own size. Which of the
+two drives the install writes to is the config's `--gguf-dir`, not this page's to decide.
 
 **Check first.**
 
