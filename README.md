@@ -143,6 +143,14 @@ sidecar cases, the configuration fits in 24 GB with the unsupported combinations
 and the real model's quality and speed are written down at 8K / 32K / 64K / 128K — a poor result is a measurement, not
 a stop.
 
+**How big the last of those runs is, counted.** Condition E is **eight cells** — the four context lengths x the two
+switches — with **one model load of the 16.42 GiB `base.gguf` per cell**, and **`8 x (4 + N + M)` runs** inside them:
+one decode figure and one prefill figure per cell, `N` document Q&A prompts and `M` needle depths, both sets the
+owner's. One document and one needle, the floor, is **48 runs over 8 loads**. The whole of section 2 of the manual is
+**19 model loads** and that many runs; **not one of them has been timed on this PC**, so the manual's table counts
+work and claims no clock, and the per-run figure of condition E reads **"not measured"** until a cell is run
+([`docs/photon-manual-verification.md`](docs/photon-manual-verification.md) 2 and 2.6).
+
 **The order this work is going in** (the owner's): (1) `setup.py` reads a `.photon`, downloads it, checks each
 member's SHA-256, saves the members and records the sidecar's path — **done** on the command line
 (`--photon FILE_OR_URL --family …`; no menu yet, and no PHOTON run has been started on this PC: nothing below §3.5.4

@@ -8,13 +8,16 @@ undo it and how to roll back when it fails.
 
 **The two lists at a glance.** Section 1 is four items (1.1-1.4) and needs a build tree only - no card, no download,
 no stop; all four together are `tools\photon-acceptance.bat`, one command. Section 2 is seven items (2.0-2.6), each of
-them a stop of 11072: 2.0 is the stop itself, 2.1-2.6 are what the card is bought for. Section 2's item table, with
-the per-item and total stopping estimate and the disk figure, is at the head of section 2; the questions this page
-cannot answer are under "Questions for owner" at the end.
+them a stop of 11072: 2.0 is the stop itself, 2.1-2.6 are what the card is bought for. Section 2's item table is at
+the head of that section with the disk figure and, where a minutes column used to be, **the number of model loads and
+of runs each item is made of** - counts, because nothing in section 2 has been timed on this PC and a count is the only
+figure that survives that. The questions this page cannot answer are under "Questions for owner" at the end.
 
 Nothing in section 2 has been run yet. Every figure on this page is either **measured on this PC on 2026-12-15** and
-written with what it was measured on (section 0 and the "measured" lines of section 1), or left open under "Questions
-for owner" at the end.
+written with what it was measured on (section 0 and the "measured" lines of section 1), or **counted from the items
+themselves** - the number of model loads and of runs, which section 2's table and 2.6 carry - or left open under
+"Questions for owner" at the end. A count is the one kind of figure that survives not having run anything; a
+duration is not.
 
 The verification model is **Inkling-2-Mini** — the Kiyo1130 container, `architecture: inkling2_loop`, with a trained
 HierGen sidecar ([`docs/photon-investigation.md`](photon-investigation.md) §2.6). It is the only PHOTON model
@@ -190,33 +193,39 @@ contention figure, not a speed figure (the same lesson is recorded in `.ai_note.
 A/B).
 
 Every item below needs 2.0 - the PID read, the server stopped by it, and the server started again afterwards. The
-table is the list for one sitting. **The last column is an estimate, not a measurement**: nothing in section 2 has
-been run on this PC yet, and the only measured part of it is the size of the file each item loads.
+table is the list for one sitting. **The last column counts work; it does not tell the time.** Nothing in section 2
+has been run on this PC, so what a column can honestly say is how many model loads an item needs and how many runs go
+inside them. It replaces a column of minutes ("10 min", "20 - 40 min", "hours, unbounded") that was never measured
+anywhere: those were guesses written in the shape of measurements, and the counts below are what the same lines say
+without a run.
 
-| item | what it is for | stop 11072? | the stop, estimated |
+| item | what it is for | stop 11072? | what it is made of |
 |---|---|---|---|
-| 2.0 | read the PID, stop the server, start it again | it *is* the stop | 2 - 3 min |
-| 2.1 | condition A: a `.photon` URL reaches a running server | yes | 10 min + the download (unmeasured) |
-| 2.2 | condition B: `--photon off` is the untouched path | yes | 10 - 20 min |
-| 2.3 | condition C on the card: the hierarchy against a CUDA output | yes | 5 - 10 min |
-| 2.4 | Step 4's three run-time facts (the D2H copy, the CUDA Graph, C on the card) | yes | 10 - 20 min |
-| 2.5 | condition D: does it fit in 24 GB, and what it refuses | yes, four starts | 20 - 40 min |
-| 2.6 | condition E: quality and speed at 8K / 32K / 64K / 128K, on and off | yes, at least eight starts | hours, unbounded |
-| **total, without 2.6** | 2.0 → 2.5, one card and one disk window | **six stops of 11072** | **about 1 - 2 hours** |
-| **total, with 2.6** | everything, four context lengths and both switches | | **not estimated - the number that decides is 2.6's own** |
+| 2.0 | read the PID, stop the server, start it again | it *is* the stop | one stop, no model load |
+| 2.1 | condition A: a `.photon` URL reaches a running server | yes | one install + one start (**1 load**) + the 16.43 GiB download, whose time is **not measured** (2.1) |
+| 2.2 | condition B: `--photon off` is the untouched path | yes | two greedy runs, one start each (**2 loads**) |
+| 2.3 | condition C on the card: the hierarchy against a CUDA output | yes | one test run, one start (**1 load**) |
+| 2.4 | Step 4's three run-time facts (the D2H copy, the CUDA Graph, C on the card) | yes | two `--bench` runs and one capture, each in its own start (**3 loads**) |
+| 2.5 | condition D: does it fit in 24 GB, and what it refuses | yes, four starts | four starts, each printing one refusal line (**4 loads**) |
+| 2.6 | condition E: quality and speed at 8K / 32K / 64K / 128K, on and off | yes | **8 loads** (four context lengths x on / off) and **`8 x (4 + N + M)` runs** inside them - counted in 2.6, and **not timed** |
+| **total, without 2.6** | 2.0 → 2.5, one card and one disk window | **six stops of 11072** | **11 model loads** (1 + 2 + 1 + 3 + 4) and one download whose time is not measured |
+| **total, with 2.6** | everything, four context lengths and both switches | **up to 14 stops** | **19 model loads** (the 11 above and 2.6's eight) and **`8 x (4 + N + M)` runs**; the wall-clock time of all of it is **not measured**, and the one figure that would bound it - the time of a single run of 2.6 - is not measured either |
 
-What the estimate is built from, so that it can be replaced by a measurement: every one of these items starts a model
-on the card, and 2.1 / 2.5 / 2.6 start the **16.42 GiB** `base.gguf` that 2.1 downloads (the sizes are in 2.1's own
-table, measured from the container header). So the load of one such start is a real 16.42 GiB of file on a card whose
-24 GB the running server already fills; 2.2, 2.3 and 2.4 load the same file or a build's own test bundle, and 2.5
-loads it four times over. The rest of each line is that item's own work: a `--check` that downloads nothing (2.1 step
-1), two `--bench` runs and one graph capture (2.4), four starts with four refusal lines (2.5), two runs at four
-context lengths (2.6).
+Where the counts come from, so that they can be replaced by measurements: every one of these items starts a model on
+the card, and 2.1 / 2.5 / 2.6 start the **16.42 GiB** `base.gguf` that 2.1 downloads (the sizes are in 2.1's own
+table, measured from the container header). So one such start is a real 16.42 GiB of file on a card whose 24 GB the
+running server already fills; 2.2, 2.3 and 2.4 load the same file or a build's own test bundle, and 2.5 loads it four
+times over. The rest of each line is that item's own work: a `--check` that downloads nothing (2.1 step 1), two
+`--bench` runs and one graph capture (2.4), four starts with four refusal lines (2.5), and 2.6's four context lengths
+x two switches - which 2.6 counts into `8 x (4 + N + M)` runs, `N` and `M` being the owner's prompt set and needle
+plan.
 
-Two figures are **not estimated and not guessed**, and stay open under "Questions for owner": the wall-clock time of
-2.1's download (the line and the network - the first run on this PC is the measurement) and the length of 2.6. That
-second one is what decides whether one borrow of the card covers 2.1 → 2.3 → 2.6 or each item gets its own, which is
-question 8 below.
+**A count is not a duration.** 19 loads and 48 runs - the floor of 2.6, one document and one needle - say how many
+times the work happens and nothing about how long one of them takes on this card, and the two totals carry no clock
+for the same reason. Two figures stay *not measured* and are not guessed, under "Questions for owner": the time 2.1's
+download takes (the line and the network - the first run on this PC is the measurement) and the time one run of 2.6
+takes (2.6's own "what one run is"). Together they decide whether one borrow of the card covers 2.1 → 2.3 → 2.6 or
+each item gets its own, which is question 8 below.
 
 ### 2.0 Stopping and restarting the server
 
@@ -453,15 +462,63 @@ the docs and the README as they come out.
 
 **Check first.** A card to itself; the 16.4 GiB container downloaded (2.1); `nvidia-smi` free of every other model.
 
+**How many runs this item is, and what one run is.** The table at the head of section 2 used to give this item
+*"hours, unbounded"*. That is not an estimate, it is the absence of one, and it is replaced here by the two things
+that can be written without a run: **how many runs the item is made of**, and **what one run is made of**. The
+wall-clock time of either is **not measured** and is not guessed.
+
+The unit is a **cell**: one context length, one switch. Four lengths (8K / 32K / 64K / 128K) x two switches
+(`--photon <container>` and `--photon off`) = **eight cells**, and **one model load per cell**, since a run holds the
+card for its own configuration. Inside a cell there are four kinds of run:
+
+| run inside a cell | what it produces | how many | why that many |
+|---|---|---|---|
+| the decode figure | decode tok/s at the cell's context length | **1** | one timed decode per cell, which is one column of the results table (`docs/photon-investigation.md` §3.5 asks for prefill **and** decode tok/s at 8K / 32K / 64K / 128K, on vs off) |
+| the prefill figure | prefill tok/s at the same length | **1** | the same deliverable, the other half; a different measurement, not a repeat of the decode run |
+| document Q&A | one quality score | **N**, one per prompt | the prompt set is the same in both switches, so every prompt is one score and the set is the average the acceptance page compares |
+| needle-in-a-haystack | one quality score | **M**, one per needle depth | a needle at one depth is a different question from a needle at another, and the acceptance page names the method rather than one position |
+
+**So the item is `8 x (4 + N + M)` runs over `8` model loads.** `N` (the document Q&A set) and `M` (the needle depths)
+are the owner's, not this page's to fix, which is why the count is written with them in it instead of as a number. The
+floor - one document, one needle - is `8 x 6 = 48` runs and `8` loads. **These are counts**: they say how many times
+the work happens and nothing about how long one of them takes, and no time is claimed here.
+
+**What one run is, and which part of it has been measured.** A run is `--prompt-len` at the cell's length and then
+`--gen` tokens (`cmd_bench()`, `engine/src/inkling2/ink_main.cpp` 136; it raises `max_ctx` to `prompt_len +
+gen_len + 16` when the two do not fit and prints `[bench] clamping …` when it has to, and a clamped run is not the
+cell it was run for). Its wall-clock time has three parts:
+
+| part | the size of it | its time |
+|---|---|---|
+| the model load | **17 629 760 704 bytes** of `base.gguf`, read from the container header by range requests ([`photon-investigation.md`](photon-investigation.md) §3.7, and 2.1's table) - **measured** | **not measured** |
+| the prefill | `prompt_len` tokens: **8192 / 32768 / 65536 / 131072**, the four lengths the acceptance page names - **measured as a count of tokens** | **not measured** |
+| the decode | `gen` tokens, one forward each | **not measured** |
+
+The only figures that exist are the size of the file and the two lengths. Every time is **not measured**, so the
+per-run figure for 2.6 reads *"not measured"* and the first cell run on this card is the measurement that replaces it.
+That is also why question 8 (the free-card window) stays open: the count is known, the price of one unit is not.
+
 **The command.** The 2.1 run, once with the container and once with `--photon off`, the same prompt set, the same
-`--max-context`.
+`--max-context`:
+
+```bat
+… --photon <container>  --prompt-len 8192  --gen 128
+… --photon off          --prompt-len 8192  --gen 128
+```
+
+(repeat with `--prompt-len 32768`, `65536`, `131072`. `cmd_bench()` raises `max_ctx` to `prompt_len + gen_len + 16`
+when the two do not fit and prints a `[bench] clamping …` line when it has to clamp - a clamped run is not the cell it
+was run for, so that line is part of what gets pasted.)
 
 **Expected, and the criterion.** Two columns per context length, both filled, both with the free MiB and the driver
 version beside them. The only outside figure today is
 [photon-scout](https://github.com/kr4ckhe4d/photon-scout) on an AMD R9700 (0.99x-1.08x below 64K, 1.42x at 128K,
 document Q&A 10/10 → 5/10) — **their hardware, their measurement**, and not a reason to expect the same here.
 
-**Paste.** Both columns, the two build hashes, `nvidia-smi` before each.
+**Paste.** Both columns, the two build hashes, `nvidia-smi` before each, and - so that the next reader can price the
+rest of section 2 - **the wall-clock time of every run, with the `N` and `M` it was run with and the `--prompt-len` /
+`--gen` of the run**. That is the measurement this item exists to produce: the counts above are the structure, the
+times are what was missing from it.
 
 **Undo / roll back.** Nothing on the card: a run writes nothing but its log. The documents are
 `docs/photon-acceptance.md` and the README's PHOTON section.
@@ -520,7 +577,10 @@ Not guessed; each one is an open point the code does not answer.
    (`868dc1bcf`, `c7315c4c8`, `a4ac939a6`, `62d9bb8bb`).
 8. **What is the free-card window?** Sections 2.1-2.6 each need the card and 2.1 needs 16.4 GiB of disk. The order
    the owner asked for is the three stages; whether one borrow of the card covers 2.1 → 2.3 → 2.6, or each gets its
-   own, decides how the acceptance script's own stops are written.
+   own, decides how the acceptance script's own stops are written. **The counts on that decision are known and its
+   price is not**: 2.1 → 2.5 is 11 model loads and 2.6 adds 8 more with `8 x (4 + N + M)` runs inside them (section 2's
+   table, and 2.6), while the time of one load and the time of one run are both **not measured** on this PC. The
+   first cell of 2.6 is what turns "one window or several" into a figure.
 
 ---
 

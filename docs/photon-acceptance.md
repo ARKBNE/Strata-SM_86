@@ -95,6 +95,11 @@ the comparison means something.
   [photon-scout](https://github.com/kr4ckhe4d/photon-scout) on an AMD R9700 (0.99x - 1.08x below 64K, 1.42x at 128K,
   document Q&A 10/10 → 5/10) — **their hardware, their measurement**.
 - Missing: the run. `tools/photon-acceptance.bat` is where it goes, download and start included.
+- How big the run is, counted: **eight cells** (the four lengths x on / off), **one model load each**, and
+  **`8 x (4 + N + M)` runs** inside them - `N` the document Q&A prompts and `M` the needle depths, both the owner's.
+  The floor, one document and one needle, is 48 runs over 8 loads. **The count is written in
+  [`docs/photon-manual-verification.md`](photon-manual-verification.md) 2.6; the time of a single run is not
+  measured**, and the first cell run on this card is what replaces it.
 
 ---
 
