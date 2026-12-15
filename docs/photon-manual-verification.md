@@ -1,0 +1,460 @@
+# PHOTON, verified by hand (Strata-SM_86)
+
+What [`docs/photon-acceptance.md`](photon-acceptance.md) asks for and what needs a **free graphics card**, a
+**download** or the **server on port 11072 stopped** is written here, item by item. Every item has the same eight
+parts: what it is for, what to check first, how to stop the server (with its PID), the command, the output that is
+expected and the criterion, how to paste the answer back, how to undo it and how to roll back when it fails.
+
+Nothing in section 2 has been run yet. Every figure on this page is either **measured on this PC on 2026-12-15** and
+written with what it was measured on (section 0 and the "measured" lines of section 1), or left open under "Questions
+for owner" at the end.
+
+The verification model is **Inkling-2-Mini** — the Kiyo1130 container, `architecture: inkling2_loop`, with a trained
+HierGen sidecar ([`docs/photon-investigation.md`](photon-investigation.md) §2.6). It is the only PHOTON model
+confirmed so far, so every item below is written against it and against no other.
+
+---
+
+## 0. What is already measured, and where it came from
+
+| what | how it was measured | the number |
+|---|---|---|
+| the shared hierarchy agrees with the reference | `photon_hiergen_test` in the CPU configure `build/photon-hier/scratch/cfg-photon`, cases `ref-q4`, `ref-ink`, `ref-real-ink` | `0 failed, 0 skipped` (commit `868dc1bcf`) |
+| the same, in a CUDA configure, after the CUDA call site | `cmake --build …/cfg-cuda --target photon_sidecar_test photon_hiergen_test ink_photon_adapter_test ink_photon_refusals_test` and `ctest -C Release -R photon` / `-R ink_photon`, 2026-12-15 | **5 / 5 tests passed, 0 failed** (`photon_sidecar_test`, `photon_hiergen_test`, `photon_hiergen_ref_fixtures`, `ink_photon_adapter_test`, `ink_photon_refusals_test`); the parity test itself: `photon_hiergen_test: 0 failed, 0 skipped` |
+| the CUDA backend compiles | `cmake --build …/cfg-cuda --target strata-inkling strata_inkling_cuda strata_inkling_cuda_sm120 strata_photon`, CUDA 13.3, `STRATA_INK_CUDA_ARCHS=86`, Release | exit 0, `ink_cuda_backend.cu.obj` compiled, 0 `error C` (commit `62d9bb8bb`) |
+| the engine runs and still lists the flag | `strata-inkling --version`, `--help` from `…/cfg-cuda/src/inkling2/` | `strata-inkling 0.1.74`; `--photon off\|on\|FILE` still printed |
+| the card | `nvidia-smi`, 2026-12-15 | **RTX 3090, 24576 MiB total, 24021 MiB used, driver 621.24** — about 555 MiB free, so nothing GPU-heavy was run on it |
+| the server on 11072 | `netstat -ano \| findstr :11072`, then the process table | the listener is **PID 19764**, `python.exe`, `terminal/serve/server.py --engine strata --config D:\AI\Strata-SM_86\terminal\strata-qwen4-35b-a3b-quasar-qat-qwen4-35b-a3b-gguf.json --port 11072 --open`, its parent **PID 15832**. **The PID moves: read it again before every stop** |
+
+Two build trees of `strata-inkling` exist in the editing folder:
+
+- `build/photon-hier/scratch/cfg-cpu-ink/…` — `STRATA_ENABLE_CUDA=OFF`, the CPU backend only. **No card, no GPU run.**
+- `build/photon-hier/scratch/cfg-cuda/…` — `STRATA_ENABLE_CUDA=ON`, CUDA 13.3, arch 86, built inside `vcvars64.bat`
+  with `CUDACXX` exported (the VS 2022 Build Tools have no CUDA toolset and `-DCMAKE_CUDA_COMPILER` splits at the
+  space in `Program Files`). Both are configured with `-DSTRATA_BUILD_TESTS=ON`, so both carry the four test
+  executables.
+
+**Rebuild a tree before quoting it.** Both are Ninja trees, so a build runs inside
+`call "…\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"` and, for the CUDA one, with
+`set "CUDACXX=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.3\bin\nvcc.exe"`. Measured 2026-12-15: a
+`strata-inkling.exe` of `cfg-cpu-ink` from the previous evening printed **no** `settings:` lines and **no** width
+line, and a rebuild outside `vcvars64.bat` failed with three `fatal error C1083: 'cstdint'` before linking clean
+inside it (item 1.2). A log of a stale binary is a log of another program.
+
+A container of the reference is `build/photon-hier/photon_test_bundle.photon`: the **test bundle**, a 16-byte
+`base.gguf` and a 22500-byte sidecar at **width 32**. It is the right file for every item in section 1 and the wrong
+one for every item in section 2 — a width-32 sidecar against the engine's 2304 is refused with both numbers, which
+is itself one of the checks below.
+
+---
+
+## 1. The checks that need a build tree only
+
+Each one is run from the repository root, `c:\Users\owner\Documents\GitHub\Strata-SM_86`. None of them touches the
+card, the model files or port 11072.
+
+### 1.1 The engine reports the container, and stops where the widths differ
+
+**For.** Condition D of the acceptance page, and §3.5.3's one comparison that was missing anywhere in the code: the
+engine's hidden size against the sidecar's `width`. It has to say which number is which and end the run, not decode
+a wrong answer.
+
+**Check first.** `build\photon-hier\scratch\cfg-cuda\src\inkling2\strata-inkling.exe` exists and
+`build\photon-hier\photon_test_bundle.photon` exists.
+
+**Stop the server?** No.
+
+```bat
+build\photon-hier\scratch\cfg-cuda\src\inkling2\strata-inkling.exe ^
+  --photon build\photon-hier\photon_test_bundle.photon ^
+  --draft off --parallel 1 --selfcheck
+```
+
+**Expected, and the criterion.** Exit code **2**. On stderr one line beginning `strata-inkling: PHOTON:` that names
+both numbers — the engine's `kInkHidden / InkCfg::hidden` (2304) and the sidecar's `width` (32) — and on stdout the
+member table, the `hierarchy:` line, the `sidecar:` line and the `settings:` lines. Measured 2026-12-15 with the
+command above, log `build/photon-hier/scratch/ink-photon-selfcheck-cuda-clean.log`:
+
+```
+strata-inkling: PHOTON: this engine's hidden size (kInkHidden / InkCfg::hidden, 2304) against the sidecar's `width` (32): …
+photon build\photon-hier\photon_test_bundle.photon: format v1, 2 members, sidecar hierarchy.gguf
+  base.gguf offset 0 size 16
+  hierarchy.gguf offset 16 size 22500
+  hierarchy: chunk 64 prefix 4 tail 16 steps 8 source aa
+  sidecar: width 32 rank 16 chunk 64 prefix 4, trained weights
+```
+
+The criterion is: **exit code 2, and the line names 2304 and 32.** A run that exits 0 with a decoded token list is a
+failure here — that is the quietly wrong output condition D forbids.
+
+**Paste.** The whole log, and `echo %ERRORLEVEL%`.
+
+**Undo.** Nothing. It writes one file beside the container (`<container>.hierarchy.gguf`), which is a build artifact.
+
+**Roll back on failure.** `git checkout -- engine/src/inkling2/ink_main.cpp engine/src/inkling2/ink_photon_refusals.h`
+and re-run; both are Step 3's files, commit `a4ac939a6`.
+
+### 1.2 The same report on the CPU build, with no refusal
+
+**For.** The same report block, on the build without CUDA, to show that the numbers printed are the engine's own and
+not a card's — `InkCfg::hidden` on the CPU is the same figure as `kInkHidden` on the card, and neither is written
+out anywhere (Step 3's own comment, `ink_main.cpp` 1440-1445).
+
+```bat
+call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+cmake --build build\photon-hier\scratch\cfg-cpu-ink --target strata-inkling
+build\photon-hier\scratch\cfg-cpu-ink\src\inkling2\strata-inkling.exe ^
+  --photon build\photon-hier\photon_test_bundle.photon ^
+  --cpu --draft off --parallel 1 --selfcheck
+```
+
+**Expected, and the criterion.** Exit code **2**, and the same width line as 1.1 — the two builds must agree on the
+number. Measured 2026-12-15 after rebuilding the target, log
+`build/photon-hier/scratch/ink-photon-selfcheck-clean3.log`:
+
+```
+strata-inkling: PHOTON: this engine's hidden size (kInkHidden / InkCfg::hidden, 2304) against the sidecar's `width` (32): …
+  sidecar: width 32 rank 16 chunk 64 prefix 4, trained weights
+  settings: --cpu (yes)
+```
+
+and, beside it, the `settings:` lines this build prints and the CUDA build's do not (Step 3's report block,
+`ink_photon_run_report`).
+
+**The rebuild is part of the item, not a step around it.** The `strata-inkling.exe` of `cfg-cpu-ink` that was there
+on 2026-12-15 was from 23:26 of the previous day and printed **no** `settings:` lines and **no** width line at all,
+ending in `[selfcheck] PASS backend=cpu` with exit code 0 — the marker of a build older than Step 3. The Ninja tree
+is also configured without a compiler on the PATH: the build has to run **inside `vcvars64.bat`** or every
+`#include <cstdint>` is `fatal error C1083` (measured, `build/photon-hier/scratch/build-cpu-ink-step4.log`, 3
+errors; the same target inside `vcvars64.bat` links clean, `…-step4b.log`, 6 / 6). Quote the log of a build whose
+`strata-inkling.exe` timestamp is older than the commit it is supposed to show.
+
+**Paste / undo / roll back** as in 1.1. The files are Step 3's; the CPU build is configured by
+`build/photon-hier/scratch/cfg-cpu-ink` (`STRATA_ENABLE_CUDA=OFF`).
+
+### 1.3 What a PHOTON run refuses, numbered
+
+**For.** Condition D's five names. Each line starts with its own number and the numbers never move, so a script that
+greps `PHOTON 3:` keeps working.
+
+**Check first.** `build\photon-hier\scratch\cfg-cuda\ink_photon_refusals_test.exe`.
+
+```bat
+build\photon-hier\scratch\cfg-cuda\ink_photon_refusals_test.exe
+```
+
+**Expected, and the criterion.** Exit code 0 and every check `ok`. Measured 2026-12-15 through `ctest -R ink_photon`:
+**2 / 2 passed**. The five names are the drafter, the expert cache, `--parallel`, the K/V and MTP; each refusal names
+the setting, its number and the switch that lowers it.
+
+**Undo / roll back.** `engine/src/inkling2/ink_photon_refusals.h`, `engine/tests/core/ink_photon_refusals_test.cpp`
+(commit `a4ac939a6`).
+
+### 1.4 The reference's own selftest
+
+**For.** Condition C's reference is only a reference if it checks itself.
+
+```bat
+python engine\tests\photon\photon_hiergen_ref.py selftest
+```
+
+**Expected, and the criterion.** `selftest: 3/3` (measured repeatedly, most recently in the `photon_hiergen_ref_fixtures`
+CTest step: **Passed 3.35 s**, 2026-12-15). An interpreter with NumPy is needed; the configure's own probe writes
+`build/photon-hier/scratch/cfg-cuda/photon_test/probe-numpy.py` and tries, in order, `-DPHOTON_REF_PYTHON`, the
+configured Python, `engine/.venv`, `terminal/.venv`, `python3`, `python`.
+
+---
+
+## 2. The checks that need the card to itself
+
+The card holds the 11072 server: **24021 of 24576 MiB used on 2026-12-15**. Every item in this section needs the
+server down, because a second model does not fit beside it and because a speed figure measured against it is a
+contention figure, not a speed figure (the same lesson is recorded in `.ai_note.md` under Failed Attempts for the MTP
+A/B).
+
+### 2.0 Stopping and restarting the server
+
+**For.** Every item below.
+
+**Check first.**
+
+```bat
+netstat -ano | findstr :11072
+nvidia-smi --query-gpu=memory.total,memory.used,driver_version --format=csv
+```
+
+Write the LISTENING PID down — on 2026-12-15 it was **19764** (`python.exe`, `terminal/serve/server.py --engine strata
+--config D:\AI\Strata-SM_86\terminal\strata-qwen4-35b-a3b-quasar-qat-qwen4-35b-a3b-gguf.json --port 11072 --open`,
+parent **15832**). **It is not this number next time; read it again.**
+
+**Stop it.**
+
+```bat
+taskkill /PID 19764 /T /F
+```
+
+`/T` takes the child with it — the child is the component's own `strata.exe`, which is the process holding the VRAM.
+**Only by PID, and only after asking**: the rule is that the run folder `D:\AI\Strata-SM_86` and 11072 are not touched
+without the owner's word, and this is that word.
+
+**The criterion that the card is free.** `nvidia-smi` afterwards shows the model's memory gone; on this card that
+means `memory.used` back near 0 MiB rather than ~24000.
+
+**Undo (start it again).** From the run folder, the command the process table showed:
+
+```bat
+cd /d D:\AI\Strata-SM_86\terminal
+.venv\Scripts\python.exe serve\server.py --engine strata --config strata-qwen4-35b-a3b-quasar-qat-qwen4-35b-a3b-gguf.json --port 11072 --open
+```
+
+or, from a terminal with `strata` on the PATH: `strata launch --status` then `strata launch`. The owner's own
+one-click entry point is `D:\Desktop\Start-Strata-Q8.bat`.
+
+### 2.1 Condition A — a `.photon` URL reaches a running server
+
+**For.** The whole task: download → configuration → a server that answers. The 16.4 GiB container has never been
+downloaded on this PC.
+
+**Check first.**
+
+- free disk in the model folder: the container is 17,629,760,704 bytes of `base.gguf` plus 13,283,328 of
+  `hierarchy.gguf`, and `photon_fetch()` needs `todo + box_size` bytes free (`terminal/setup.py` 12199-12232);
+- `nvidia-smi` — a free card, and no other model resident;
+- the run folder or the editing folder, whichever this run is in (`terminal/setup.py`, `START-HERE.bat`).
+
+**Stop the server?** Yes, if the card is not free: 2.0.
+
+**The command.** The container, and the two ways into it:
+
+```bat
+cd /d D:\AI\Strata-SM_86
+START-HERE.bat --setup --family inkling-2-mini --photon <the .photon download address> --yes
+```
+
+or non-interactive, the same code:
+
+```bat
+cd /d D:\AI\Strata-SM_86\terminal
+python -X utf8 setup.py --family inkling-2-mini --photon <the .photon download address> --yes
+```
+
+The published address is
+`https://huggingface.co/Kiyo1130/Inkling2-mini-unlock-PHOTON/resolve/main/Inkling2-mini-unlock-PHOTON.photon`
+([`docs/photon-investigation.md`](photon-investigation.md) §2.5). To read the header before downloading anything:
+
+```bat
+python -X utf8 setup.py --photon <the .photon download address> --check
+```
+
+**Expected, and the criterion.**
+
+1. `--check` prints `PHOTON container: inkling2_loop -> inkling-2-mini`, the two members with their sizes and the
+   first 12 hex digits of their SHA-256, and the `hierarchy:` line — and downloads nothing
+   (`photon_plan_only`, `setup.py` 12265-12277);
+2. the install prints `PHOTON install: <container> -> <tag>.json`, takes both members out with the SHA-256 the
+   container declares, and writes a run config whose engine line is `--native <base.gguf> --photon <container>`
+   (`inkling_photon_install`, `install_inkling2` step 5 `photon_fetch()`);
+3. the start-up log of the running server carries
+   `strata generate: PHOTON: sidecar loaded; hierarchy NOT applied yet (decoding runs as a plain GGUF) - chunk 512 prefix 16, sidecar width 2304 rank 64 (trained weights)` — the figures come from the container, never from a literal;
+4. the OpenAI-compatible API answers: `GET /v1/models` lists the config's `model_name`, and one chat completion
+   returns tokens.
+
+**Paste.** The `--check` output, the install log from `PHOTON install:` to the start-up line, and the `/v1/models`
+answer.
+
+**Undo.** `START-HERE.bat --delete-model` (or `--keep-files` to keep the 16.4 GiB) — the install wrote one run config
+and one model folder; the pinned builds keep theirs.
+
+**Roll back on failure.** The install route is `terminal/setup.py` (commits `879ff624c`, `1b7b72864`, `41291fd05`,
+`732a5f721`) and the container reader is `terminal/strata_control/photon_container.py`. Nothing of the engine is
+involved until the server starts, so a failed download leaves only files under the model folder.
+
+**Open in this item** — see "Questions for owner" 1 and 2: which prefill mode a PHOTON run may use, and how the
+hierarchy and the DFlash 2 drafter interact. A refusal already covers the drafter (1.3), and the run today prints the
+**not applied** line.
+
+### 2.2 Condition B — `--photon off` is the untouched path
+
+**For.** The rule the whole work rests on: with `--photon off`, or with no flag at all, the greedy decode is the same
+token list as before.
+
+**Check first.** A card to itself (2.0) and a model file of the Inkling route.
+
+```bat
+build\photon-hier\scratch\cfg-cuda\src\inkling2\strata-inkling.exe --native <base.gguf> --photon off --draft off --gpu 0
+build\photon-hier\scratch\cfg-cuda\src\inkling2\strata-inkling.exe --native <base.gguf> --draft off --gpu 0
+```
+
+**Expected, and the criterion.** The two token lists are **identical**, and both equal the list a build of before
+this work prints for the same prompt. `INK_LOGITS_HASH=1` prints an FNV-1a of every step's raw logits bytes on
+stderr (`ink_main.cpp` 1613-1622), which makes the comparison bitwise instead of by eye.
+
+**Paste.** Both lists, and both hash runs.
+
+**Undo / roll back.** The engine's flag parsing is `ink_main.cpp`; the call site of the CPU adapter is
+`ink_cpu_backend.cpp` 441-462 and the CUDA one is `cuda/ink_cuda_backend.cu` `photon_run_rows`. Both are Step 2 and
+Step 4 (`c7315c4c8`, `62d9bb8bb`); rolling back either file leaves `--photon off` byte-identical by construction,
+because `photon_sidecar_given_` stays false.
+
+### 2.3 Condition C on the card — the hierarchy against a CUDA output
+
+**For.** The owner's item 2 of the four-point message: condition C is not CPU-only. The same cases, the same inputs,
+the same tolerances (rel_l2 ≤ 1e-5, max_abs ≤ 1e-4) against the card's output.
+
+**Check first.** A card to itself, and `tools/photon-acceptance.bat`'s own case list:
+`python engine\tests\photon\photon_hiergen_ref.py gen --list` prints `name<TAB>argument…`, which is the table the C++
+test reads, so the two sides cannot drift over which shapes are compared.
+
+**The command.**
+
+```bat
+cd /d D:\AI\Strata-SM_86
+build\photon-hier\scratch\cfg-cuda\photon_hiergen_test.exe --out build\photon-hier\scratch\cfg-cuda\photon_test --topk 8
+```
+
+**Expected, and the criterion.** `photon_hiergen_test: 0 failed, 0 skipped`, every intermediate compared by name.
+The CPU half of that is measured (0. above); the CUDA half — the same cases run through `strata-inkling` with a card —
+is **not run yet** and is what this item is for.
+
+**Paste.** The test's own last line and the case table it read.
+
+**Undo / roll back.** `engine/tests/photon/photon_hiergen_test.cpp`, `engine/src/photon/photon_hiergen.cpp`
+(`868dc1bcf`) and the adapter (`c7315c4c8`).
+
+### 2.4 Step 4's three run-time items (the CUDA call site, unmeasured)
+
+**For.** The three facts that Step 4's code says are needed to know what it costs. They are written into
+`photon_run_rows()`'s own comment and are measured nowhere until now.
+
+**Check first.** A card to itself, and a build of `cfg-cuda` (section 0).
+
+| item | how to measure it | what to paste |
+|---|---|---|
+| **the D2H copy** | the copy in `photon_run_rows` is `M × kInkHidden` floats (`M × 2304 × 4` bytes) on the forward's own stream, followed by `cudaStreamSynchronize`. Time `--bench --prompt-len N --gen M` with `--photon <container>` and without it, on the same card and the same build, and quote both tok/s and the free MiB before each run | the two tok/s lines, `nvidia-smi` before each |
+| **the CUDA Graph's scope** | `forward_seq()` captures a graph only under `use_cuda_graph && !swa_in_host && !ls_active && !has_img_step && no passes override && M == 1 && slot0 == 0 && !hybrid.needs_eager() && !elastic_kv.needs_eager_for_pos` (`ink_runner.cuh` 7390). Whether a capture survives a host round trip inside a step is a run-time fact: run a `--bench` at `M = 1`, `slot0 = 0` with the flag on and read whether the capture is taken | the flag's own start-up line, the two tok/s |
+| **condition C against the card** | 2.3, on a card output | the test's last line |
+
+**Criterion.** Nothing is a pass or a fail today — these are the first measurements. What they have to carry is a
+number with what it was measured on, which is the rule of `AGENTS.md`: a claim without a measurement is not a claim.
+
+**Paste / undo / roll back.** As 2.3. The files are `engine/src/inkling2/cuda/ink_cuda_backend.cu` and
+`engine/src/inkling2/cuda/CMakeLists.txt` (commit `62d9bb8bb`); `git checkout -- <either>` restores the pre-Step-4
+build, and `--photon off` is unchanged either way.
+
+### 2.5 Condition D — does it fit in 24 GB
+
+**For.** The acceptance page's D: a configuration that fits beside the existing caches, and the ones that do not end
+in an explicit numbered error.
+
+**Check first.** A card to itself; the free MiB of `nvidia-smi`.
+
+**The command.** The 2.1 install and run, with the five names added one at a time:
+
+```bat
+… --parallel 4
+… --vram-experts-gb 8
+… --kv-offload on
+… --draft dspark
+```
+
+**Expected, and the criterion.** Every one of the four prints its own `strata-inkling: PHOTON <n>: …` line with the
+number and the switch that lowers it, and the run ends — no quietly wrong output. The five names and their numbers
+are in `ink_photon_refusals.h` (1.3 runs the rule without a model).
+
+**Paste.** The four refusals, each with the command that produced it.
+
+**Undo / roll back.** As 1.3. The 24 GB fit itself is **not priced yet**: the per-chunk KV and the latents are not
+implemented, so `plan_vram_reserve()` / `plan_prefill_chunk()` and `SlotMemBudget` have no PHOTON figure to give.
+
+### 2.6 Condition E — quality and speed on the real model
+
+**For.** The last condition: PHOTON on against off on the real Inkling model — document Q&A and needle-in-a-haystack
+for quality, decode tok/s for speed, at 8K / 32K / 64K / 128K. **A poor result is not a stop**; the numbers go into
+the docs and the README as they come out.
+
+**Check first.** A card to itself; the 16.4 GiB container downloaded (2.1); `nvidia-smi` free of every other model.
+
+**The command.** The 2.1 run, once with the container and once with `--photon off`, the same prompt set, the same
+`--max-context`.
+
+**Expected, and the criterion.** Two columns per context length, both filled, both with the free MiB and the driver
+version beside them. The only outside figure today is
+[photon-scout](https://github.com/kr4ckhe4d/photon-scout) on an AMD R9700 (0.99x-1.08x below 64K, 1.42x at 128K,
+document Q&A 10/10 → 5/10) — **their hardware, their measurement**, and not a reason to expect the same here.
+
+**Paste.** Both columns, the two build hashes, `nvidia-smi` before each.
+
+**Undo / roll back.** Nothing on the card: a run writes nothing but its log. The documents are
+`docs/photon-acceptance.md` and the README's PHOTON section.
+
+---
+
+## 3. The acceptance script
+
+`tools/photon-acceptance.bat` (Step 6) runs what needs no card — the four test executables, the reference's
+`selftest`, the parity test over the three cases — and then states what the card and the 16.4 GiB download are for,
+carrying the download and the start **inside** it (the owner's stage 3). Nothing in it stops 11072 by itself; the
+stops of section 2 are the owner's, one at a time, with the PID read again each time.
+
+| condition | what measures it | today |
+|---|---|---|
+| A | the install step + the start-up line of the log | route in place; **never downloaded on this PC** |
+| B | the two greedy token lists | not run |
+| C | the parity test, CPU **and** CUDA | CPU **done** (`0 failed, 0 skipped`, and 5 / 5 tests in a CUDA configure on 2026-12-15); CUDA output **not run** |
+| D | the planner's numbers and the refusal list | the refusal rule is in and tested; the 24 GB fit is **not priced** |
+| E | the measured run | nothing measured |
+
+---
+
+## Questions for owner
+
+Not guessed; each one is an open point the code does not answer.
+
+1. **Does the Kiyo1130 `base.gguf` load in `strata-inkling` as it stands?** The container names
+   `architecture = inkling2_loop`, width 2304, `embedding_rows 201024`, `q8_0` embedding and 744 tensors, and
+   `ink_gguf_loader.h` accepts both `inkling2` and `inkling2_loop`, so on paper it fits — but the file is 16.4 GiB and
+   has never been downloaded here, so the metadata keys, the expert types and the tensor names are **unconfirmed for
+   this file**. The owner answered half of it (decision (i): `setup.py` extracts the members and passes `base.gguf` as
+   `--native`); what is left is the contents of the real file, which only a download settles.
+2. **Which prefill mode may a PHOTON run use?** The CUDA backend has three (`forward_seq_allvram_macro`, 8704 tokens;
+   `forward_seq_layer_major`; the chunked `eff_chunk_run_` path) and the sidecar's own chunk is 512. Whether the
+   hierarchy runs in all three, only in the chunked one, or has to pin the mode is not answered by the code.
+3. **How does the hierarchy interact with the DFlash 2 drafter?** Every GPU backend drafts, and a verify step commits
+   K/V and ShortConv state. Whether the per-chunk latents have to be rolled back with them, or drafting is off while
+   PHOTON is on, is undecided — today it is a refusal (1.3, `PHOTON 1:`), not a guess.
+4. **Is the 24 GB fit the Inkling acceptance target too?** Condition D was written for the Qwen4-35B-A3B PHOTON. The
+   Inkling file is 16.4 GiB of base weights on the same card, with 128 experts × 24 layers and 8 global K/V visits per
+   slot. Whether the numbers should be re-priced for the Inkling run is the owner's call.
+5. **How does the run folder get the `strata-inkling` binary of this source?** `setup.py --update` writes `engine/`
+   (the Strata engine) only, and a shape engine is a feed component, so the `engine/…` files of this work reach
+   `D:\AI\Strata-SM_86` only if the component is rebuilt from here — `strata components install-file`,
+   `START-HERE.bat --update --build`, or a copy of a freshly built `strata-inkling.exe` into the component folder.
+   And does `engine-cuda12/` need the same rebuild, or is this PC on CUDA 13 only?
+6. **Is `D:\AI\Strata-SM_86` a git clone with a branch and an `origin`?** `update_pull()` needs one; the answer
+   decides whether the owner can move this work with `--update` or has to copy the files by hand. (Measured
+   2026-12-15 from the running process table: the 11072 server runs
+   `D:\AI\Strata-SM_86\terminal\serve\server.py`, so that folder exists and serves; nothing in it was read, written,
+   started or stopped by this work.)
+7. **When does `photon_hierarchy_applied()` flip?** The owner's rule is the commit where the hierarchy actually
+   affects decoding and conditions B and C pass on the CPU **and** on the card. Until then every adapter call answers
+   `applied = false` and every run prints the **not applied** line — which is the state of all four commits
+   (`868dc1bcf`, `c7315c4c8`, `a4ac939a6`, `62d9bb8bb`).
+8. **What is the free-card window?** Sections 2.1-2.6 each need the card and 2.1 needs 16.4 GiB of disk. The order
+   the owner asked for is the three stages; whether one borrow of the card covers 2.1 → 2.3 → 2.6, or each gets its
+   own, decides how the acceptance script's own stops are written.
+
+---
+
+## How a result is pasted back
+
+Each item above ends with what to paste. Write it under the item's heading in this page, in a fenced block, with:
+
+- the **date** and the **build** (which configure, which commit — `git rev-parse --short HEAD`);
+- the **command**, exactly as run;
+- the **output** and the **exit code**;
+- `nvidia-smi` before the run, when a card was involved;
+- and, when it did not pass, what was tried before it failed.
+
+A finding that comes from reading code and not from a run is marked **unconfirmed static analysis** and stays out of
+the tables of section 0. That is the rule of `AGENTS.md`: never submit a measurement, a log or a reproduction step
+that was not produced.

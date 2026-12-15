@@ -8,9 +8,13 @@ and each engine carries a small adapter
 ([`docs/photon-investigation.md`](photon-investigation.md) §3.5.5). The Qwen4 route is wired and its hierarchy is
 **not implemented** — waiting for a trained sidecar (§2.3: the published one is all zero and cannot verify anything).
 
-**Status: none of A-E is met yet.** The reader is in and the hierarchy is not; `--photon` is the report path only, and
-a run says so at start-up ([`photon_start_line()`](../engine/src/photon/photon_sidecar.cpp)). What follows is the list
-as of 2026-12-15 (the owner's), each condition with what it is measured against and what is missing.
+**Status: none of A-E is met yet.** The reader is in, the shared hierarchy arithmetic is in and matches the reference,
+and both adapters hand it the engine's rows — CPU (`ink_cpu_backend.cpp`) and card
+(`cuda/ink_cuda_backend.cu`) — but the hierarchy does not change decoding yet, so `--photon` is still the report path
+only and a run says so at start-up ([`photon_start_line()`](../engine/src/photon/photon_sidecar.cpp)). What follows is
+the list as of 2026-12-15 (the owner's), each condition with what it is measured against and what is missing. The
+runs that need a card, a download or port 11072 stopped are written item by item in
+[`docs/photon-manual-verification.md`](photon-manual-verification.md).
 
 ---
 
@@ -61,8 +65,11 @@ the CUDA output of the engine**, not only against the CPU path. A case whose fre
   (`photon_hiergen_ref.py gen --list`) and writes under the build folder, so `ctest -C Debug -R photon` regenerates
   everything it needs and leaves nothing beside the sources.
 - Missing: the CUDA half. The CPU path is matched; nothing has been run against a card output yet (stage ②), and this
-  card had ~320 MiB free on 2026-12-15 (24008 of 24576 MiB in use, the 11072 server), so the CUDA runs belong in the
-  acceptance script until the card is free.
+  card had ~555 MiB free on 2026-12-15 (24021 of 24576 MiB in use, the 11072 server), so the CUDA runs belong in
+  [`docs/photon-manual-verification.md`](photon-manual-verification.md) item 2.3 and in the acceptance script until
+  the card is free. What is measured there already is that the same five tests pass in a **CUDA** configure
+  (`photon_sidecar_test`, `photon_hiergen_test`, `photon_hiergen_ref_fixtures`, `ink_photon_adapter_test`,
+  `ink_photon_refusals_test`: 5 / 5, 2026-12-15) — the arithmetic against the reference, not the card's own output.
 - Also missing: the hierarchy is not in a model's run yet (stage ②). The geometry comes from the sidecar in every
   case — no model value is written down in the PHOTON code (§3.5.5).
 
@@ -93,6 +100,11 @@ the comparison means something.
 
 ## Running them
 
+[`docs/photon-manual-verification.md`](photon-manual-verification.md) is the by-hand half: every item that needs a
+free card, a download or the server on 11072 stopped is written there with what it is for, what to check first, how to
+stop it (its PID), the command, the expected output and the criterion, how to paste the result, how to undo it and
+how to roll back on failure — and the unknowns sit under its "Questions for owner" instead of being guessed.
+
 `tools/photon-acceptance.bat` runs what can be run without a card (the reader's tests, the reference's `selftest`, the
 C++ checks) and then states what needs the card and the 16.4 GiB download. Nothing in it stops the server on 11072:
 check `nvidia-smi` first, since a running server holds the VRAM. From stage ② the script also carries the runs that
@@ -100,8 +112,8 @@ need a free card — condition C against a CUDA output and condition E — so th
 
 | condition | what measures it | status |
 |---|---|---|
-| A | the acceptance script's install step + the start-up line of the log | route in place, hierarchy pending |
+| A | the acceptance script's install step + the start-up line of the log | route in place, hierarchy pending; the 16.4 GiB container has never been downloaded on this PC |
 | B | the two greedy token lists (Inkling, Qwen4) | not run |
-| C | `photon_hiergen_ref.py gen` + the C++ parity test, CPU **and** CUDA | CPU: **done**, 0 failed, 0 skipped in all three cases. CUDA: not written yet |
-| D | the planner's numbers and the refusal list | pending |
+| C | `photon_hiergen_ref.py gen` + the C++ parity test, CPU **and** CUDA | CPU: **done**, 0 failed, 0 skipped in all three cases. CUDA: the same five tests pass in a CUDA configure (2026-12-15); the card's own output is not run yet |
+| D | the planner's numbers and the refusal list | the refusal rule is in and tested (`ink_photon_refusals_test`); the 24 GB fit is not priced |
 | E | the acceptance script's measured run | pending |

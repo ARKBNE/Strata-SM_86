@@ -90,7 +90,12 @@ one exists, and its hierarchy is **not implemented** ("waiting for a trained sid
   invisible.
 
 **Not done**: Phases B and later — hierarchical prefill, the top-down decoder, the generation loop and the server
-wiring — in every program. The on-card `--photon off` identity test is planned for once the hierarchy runs.
+wiring — in every program. The on-card `--photon off` identity test is planned for once the hierarchy runs. What is
+in, on the Inkling route: the shared arithmetic matching the reference (`868dc1bcf`), the one adapter path with its
+CPU call site (`c7315c4c8`), the explicit numbered refusals and the engine-width / sidecar-`width` comparison beside
+the report block (`a4ac939a6`), and the same call site on the card (`62d9bb8bb`, built, **not run on a GPU**). The
+runs that need a free card, a download or port 11072 stopped are written item by item in
+[docs/photon-manual-verification.md](docs/photon-manual-verification.md).
 
 **What a run says at start-up.** While the hierarchy is not in, a PHOTON run ends its start-up report with one line,
 written by `photon_start_line()` in [`engine/src/photon/photon_sidecar.cpp`](engine/src/photon/photon_sidecar.cpp) and
