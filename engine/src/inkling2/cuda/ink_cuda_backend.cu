@@ -5,6 +5,7 @@
 #include "ink_backend.h"
 #include "ink_batch.h"
 #include "ink_manifest.h"
+#include "ink_photon_adapter.h"
 
 #include "ink_cuda.cuh"
 #include "ink_dspark.cuh"
@@ -118,6 +119,14 @@ __global__ void k_ink_arch_probe(int* p) {
 }  // namespace strata::ink
 
 namespace ink2 {
+
+// The PHOTON hooks of the CUDA backend (declared here, defined after `InkCudaBackend`), the same pair the CPU backend
+// holds (ink_cpu_backend.cpp 130-131): free functions over `ink_backend.h`'s interface rather than new virtuals, because
+// that header's ABI does not move in this work (owner, 2026-12-15, Step 2), and recognised by `backend_name()` so no
+// RTTI is needed.  The difference from the CPU pair is the cast: this backend reports `"cuda"`, `"cuda-ep2"` or
+// `"cuda-ls"` from one class (310-312), so the name is matched by prefix instead of by equality.
+bool ink_cuda_backend_set_photon_sidecar(InkBackend* b, const strata::photon::SidecarTensors& sc);
+bool ink_cuda_backend_photon_report(const InkBackend* b, uint64_t& steps, bool& applied, std::string& why);
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------
 // VRAM sizing, in ONE place.
@@ -310,6 +319,9 @@ public:
     const char* backend_name() const noexcept override {
         return model_.ls_active ? "cuda-ls" : (model_.ep2_active ? "cuda-ep2" : "cuda");
     }
+
+    friend bool ink_cuda_backend_set_photon_sidecar(InkBackend*, const strata::photon::SidecarTensors&);
+    friend bool ink_cuda_backend_photon_report(const InkBackend*, uint64_t&, bool&, std::string&);
 
     int effective_max_ctx() const override { return initialized_ ? eff_max_ctx_ : 0; }
     int effective_chunk() const override { return initialized_ ? eff_chunk_run_ : 0; }
@@ -1797,6 +1809,10 @@ public:
                 } else {
                     runner_->forward_seq(toks.data(), p0, M, slot, want_taps);
                 }
+                // PHOTON: the rows of the chunk that just ran (Step 4, `photon_run_rows` below).  A card is needed to
+                // know what this costs and whether the step's CUDA Graph capture survives it, so both are written into
+                // docs/photon-manual-verification.md and nothing is measured here.
+                photon_run_rows(slot, toks.data(), M, runner_->d_cur);
                 runner_->has_img_step = false;
 
                 if (batch.capture_taps && dspark_ && dspark_->ready && !dspark_->multislot_ready && slot == 0 && p0 + M <= dspark_->max_ctx) {
@@ -2902,6 +2918,44 @@ public:
         return true;
     }
 
+    // PHOTON on the card (docs/photon-investigation.md §3.5.3 "Where the hierarchy actually sits", §3.5.5 question 2,
+    // Step 4 of the owner's plan).  The rows `k_ink_embed_norm` writes into `d_cur` - `[M, kInkHidden]`, the launch at
+    // ink_runner.cuh 6435 and the second one at 6579 - are the same rows `CpuBackend::forward_batch` holds in `cur`
+    // (ink_cpu_backend.cpp 418-431), so the ONE adapter path (`../ink_photon_adapter.h`) is called with them.
+    //
+    // It is a host call, and the call site is where both of its inputs are met: `toks` is the chunk's own host copy of
+    // `StepBatch::token_ids` (run_single_slot_seq 1743-1753) and `rows` are the rows the 48-visit body just wrote into
+    // the card's `d_cur`, the activation workspace (ink_runner.cuh 3004), which every visit overwrites while it runs.
+    // The copy is issued on the forward's own stream, so it is ordered behind that forward, and the stream is
+    // synchronised before the shared arithmetic reads the buffer - the hierarchy runs on host memory.
+    //
+    // Nothing here decides anything.  `ph.out.ctx` is read by the top-down decode of a later stage, so no part of it
+    // reaches the tokens of this step (the same rule as the CPU call site, ink_cpu_backend.cpp 459-461), and
+    // `photon_hierarchy_applied()` (photon_sidecar.hpp 64) is still false, which is what keeps this block out of every
+    // run - `--photon off` included - until that switch moves.  What the copy costs next to a step, whether a CUDA
+    // Graph capture of the step would survive it (the capture condition is ink_runner.cuh 7390) and how the card's
+    // answer compares with the reference (docs/photon-acceptance.md condition C) need a card and are written into
+    // docs/photon-manual-verification.md, not measured here.
+    void photon_run_rows(int slot, const int32_t* toks, int M, const float* rows) {
+        if (!photon_sidecar_given_ || M <= 0 || toks == nullptr || rows == nullptr) return;
+        if (photon_rows_.size() < (size_t)M * strata::ink::kInkHidden)
+            photon_rows_.assign((size_t)M * strata::ink::kInkHidden, 0.0f);
+        if (photon_ids_.size() < (size_t)M) photon_ids_.assign((size_t)M, 0ull);
+        // The shared arithmetic takes the tokens as `uint64_t` while the engine carries them as `int32_t` (a vocabulary
+        // of a few hundred thousand, so the widening is exact): the same conversion the CPU call site makes.
+        for (int k = 0; k < M; ++k) photon_ids_[static_cast<size_t>(k)] = static_cast<uint64_t>(toks[k]);
+        INK_CK(cudaMemcpyAsync(photon_rows_.data(), rows, (size_t)M * strata::ink::kInkHidden * sizeof(float),
+                               cudaMemcpyDeviceToHost, runner_->st));
+        INK_CK(cudaStreamSynchronize(runner_->st));
+        const InkPhotonHierarchy ph = ink_photon_hierarchy(
+            photon_sidecar_, static_cast<uint64_t>(strata::ink::kInkHidden), photon_ids_.data(),
+            static_cast<size_t>(M), photon_rows_.data(), static_cast<size_t>(strata::ink::kInkHidden), kInkPhotonTopk);
+        photon_last_why_ = ph.why;
+        photon_applied_ = ph.applied;
+        ++photon_steps_;
+        (void)slot;
+    }
+
 private:
     void ensure_pinned_logits(int nw, int V) {
         if (nw <= h_logits_cap_ && h_logits_pin_) return;
@@ -3044,6 +3098,18 @@ private:
     std::vector<int32_t> slot0_hist_;
     int dev_cc_ = 90;             // compute capability of the device (the drafter rule: emulated draft steps below sm_80)
     bool draft_forced_ = false;   // --draft on / STRATA_INK_DFLASH2_FORCE=1: the residency-first rule never vetoes the drafter (strata/core/ink_draft_rule.hpp)
+    // PHOTON (docs/photon-investigation.md §3.5.5 question 1): the sidecar of the container this backend runs over,
+    // given by `ink_cuda_backend_set_photon_sidecar()` after `make_cuda_backend()` and before `init()`, and empty for
+    // every run without one - the same four members the CPU backend holds (ink_cpu_backend.cpp 1356-1360).  The adapter
+    // is the only reader of their tensors: nothing in the backend knows their names or shapes.
+    strata::photon::SidecarTensors photon_sidecar_;
+    bool photon_sidecar_given_ = false;
+    std::string photon_last_why_;     // the last call's answer, for the run's report
+    bool photon_applied_ = false;     // whether the last call ran the hierarchy
+    uint64_t photon_steps_ = 0;       // how many forwards asked it
+    std::vector<float> photon_rows_;  // the rows that were copied down (pageable: nothing of the card overlaps with it)
+    std::vector<uint64_t> photon_ids_;   // the same chunk's tokens, widened for the shared arithmetic
+
     std::vector<std::vector<int32_t>> slot_hists_;
     int    c64_gov_steps_    = 0;
     double c64_gov_emit_sum_ = 0.0;
@@ -3052,6 +3118,43 @@ private:
 
 std::unique_ptr<InkBackend> make_cuda_backend() {
     return std::make_unique<InkCudaBackend>();
+}
+
+// The PHOTON sidecar of a run, handed to the CUDA backend after `make_cuda_backend()` and before `init()`, exactly as
+// the CPU backend takes it (ink_cpu_backend.cpp 1448-1464).  It is a free function over `ink_backend.h`'s interface and
+// not a new virtual there, because that header's ABI does not move in this work (owner, 2026-12-15, Step 2).
+//
+// The backend is recognised by `backend_name()`, the interface's own question, so no RTTI is needed and a backend of
+// another engine answers false without being touched.  Here that is a prefix and not an equality, because one class
+// reports three names from one flag (`cuda`, `cuda-ep2`, `cuda-ls`: 310-312) and the hierarchy has to reach all three.
+//
+// A sidecar that has not passed `check_sidecar` is still accepted: the adapter's readiness check
+// (`ink_photon_hierarchy_ready`) is where a bad geometry is reported, once, in one sentence.
+bool ink_cuda_backend_set_photon_sidecar(InkBackend* b, const strata::photon::SidecarTensors& sc) {
+    if (b == nullptr) return false;
+    const std::string name = b->backend_name();
+    if (name.compare(0, 4, "cuda") != 0) return false;
+    InkCudaBackend& cu = static_cast<InkCudaBackend&>(*b);
+    cu.photon_sidecar_ = sc;
+    cu.photon_sidecar_given_ = true;
+    return true;
+}
+
+// What the last PHOTON call answered, for a run's report: `steps` how many forwards asked, `applied` whether the last
+// one ran the hierarchy, `why` its sentence.  The same values the backend holds, read through the interface, so a
+// report needs no cast and no knowledge of the tensors.
+bool ink_cuda_backend_photon_report(const InkBackend* b, uint64_t& steps, bool& applied, std::string& why) {
+    steps = 0;
+    applied = false;
+    why.clear();
+    if (b == nullptr) return false;
+    const std::string name = b->backend_name();
+    if (name.compare(0, 4, "cuda") != 0) return false;
+    const InkCudaBackend& cu = static_cast<const InkCudaBackend&>(*b);
+    steps = cu.photon_steps_;
+    applied = cu.photon_applied_;
+    why = cu.photon_last_why_;
+    return true;
 }
 
 bool ink_cuda_q8f_supported(int gpu_index) {
