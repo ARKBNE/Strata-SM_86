@@ -59,6 +59,48 @@ reads as a column boundary):
   non-negative and add up to 1 within `1e-4`, every tensor is F32, `embedding_rms > 0`) and how the container is
   written.
 
+**A second reading of the same repository, 2026-12-15**, asked one question: *does its own specification say how the
+context is used in decoding* (the owner's item 3). Six files were fetched over HTTPS into
+`build/photon-ref/` — a scratch folder that git ignores, read there and not committed — and read:
+`PHOTON-FORMAT.md`, `README.md`, `PHOTON-ADAPTER.md`, `src/hiergen_model.h`, `src/photon_retrofit.h`,
+`runtime/README.md`, then `photon.py` and `src/convert_unlock.cpp` (the last two only after the first reading showed
+that `Session` is declared in the worker, not in the headers). The tree listing came from the GitHub API
+(`…/git/trees/HEAD?recursive=1`, 116 entries at `main`, α1.4.1).
+
+What the specification says, and what it leaves open. **It says a great deal about the order of the work and nothing
+about where the context enters the base model:**
+
+- `PHOTON-FORMAT.md` is the container only — the magic, the JSON header, the 4 KiB alignment, the two members, and the
+  optional `photon.mtp_*` fields. **No decode step, no session, no context.** It ends where this repository's own
+  `photon_file.hpp` ends.
+- `hiergen_model.h` — the part that does answer the question, at a level above the engine. `LearnedHierarchy`
+  (line 5) holds the tensors, `condition(parent)` (168-185) turns one parent row into `prefix` rows of `width` values
+  through `converter_down` / `converter_up` / `converter_gate` / `converter_bias` scaled by `embedding_rms`, and
+  `summarize()` (115-166) is the chunk's pooled-and-projected summary. The generation loop (602-…) keeps **two**
+  sessions: a `coarse` one fed the chunk latents and a `local` one fed the tokens. On every chunk rollover
+  `apply_parent()` (657-714) runs `hierarchy.condition(coarse.hidden())` and hands the result to
+  `local.prefill_latents(prefix_latents, …)` (693), before the tools prefix, the user header, the retrieved records
+  and the instruction copy. The comment at 730-732 states the rule in one sentence: *"The first chunk has no
+  preceding context. It starts directly from the original token embeddings. Later chunks receive only P(prefix) and
+  their own tokens, including during generation."*
+- The **session** is where the answer stops. `Session::prefill_latents()` is declared in the worker
+  (`src/convert_unlock.cpp` 818-842) and takes `std::vector<std::vector<float>>` — rows of `width` floats — which it
+  feeds through `llama_batch_ext_add_embd()` / `llama_batch_ext_add_embd(... embedding)`: the context enters as
+  **embeddings of the base model**, one row per prefix position, in place of a token lookup. It does not say which
+  tensor of the base model those rows stand in for, and it does not say how the two sessions' KV are priced or
+  checkpointed together. `Session` is built with `llama_model_n_embd_out(model) != width` deciding whether the
+  backend returns a *projected* hidden state (634, 648-652, 845-856), which is a llama.cpp fact, not a PHOTON one.
+- `README.md` describes the feature around it — `--header-first` (18-26), the `latent_serving_status` audit
+  (178: `raw_only` / `teacher_only_latents` / `serving_eligible_unverified` / `unverified_worker`), `--compact-kv`,
+  `--fast-prefill` — and never describes the geometry of the injection. `PHOTON-ADAPTER.md` is the training side
+  (the encoder / ICAE / LoRA route), not the serving side.
+
+**What follows for this repository.** The specification settles the *shape and the position* of the question — a
+`prefix`-long row block injected as the base model's embeddings, only for the chunks after the first, re-read on
+every rollover — and it settles that the answer is a model question below that level. §3.6 of
+[`photon-investigation.md`](photon-investigation.md) records the three options this leaves for Inkling and keeps the
+choice with the owner; nothing here was pasted, the lines above are named and read.
+
 **Was any of it copied?** The three items above were read for names, shapes and rules, not for text. What this
 repository writes is [`engine/src/photon/photon_file.cpp`](../engine/src/photon/photon_file.cpp) (300 lines),
 [`photon_sidecar.cpp`](../engine/src/photon/photon_sidecar.cpp) (160),

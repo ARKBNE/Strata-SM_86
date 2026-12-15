@@ -944,7 +944,7 @@ prints says so in as many words.
 | the shared arithmetic `hiergen()`, matched to the reference in three cases | **done** (`868dc1bcf`, `0 failed, 0 skipped`) |
 | the adapter, and both call sites, CPU and CUDA | **done** (`c7315c4c8`, `62d9bb8bb`) - the CUDA one compiled, not run on the card |
 | the numbered refusals and the width comparison | **done** (`a4ac939a6`, `strata-inkling --selfcheck` exit 2 naming 2304 against 32) |
-| handing a sidecar to the backend that runs the model | **done** (`ink_backend.h` 328-399, `ink_main.cpp` 1590-1607, both backends) - the tensors arrive and the test passes; **the output still reaches nothing**, see the paragraph above |
+| handing a sidecar to the backend that runs the model | **done** (`ink_backend.h` 328-393, `ink_main.cpp` 1590-1607, both backends, `3504965c5`) - the tensors arrive and the test passes; **the output still reaches nothing**, see the paragraph above |
 | reading `out.ctx` in the decode (a top-down decoder) | **missing** (§3 Step C, not started) - so a run's sidecar arrives at the backend and still changes no token |
 | per-chunk KV and the per-chunk latent cache, priced by `plan_vram_reserve()` / `SlotMemBudget` | **missing** (§3 Step C) |
 | the generation loop and the server wiring of a PHOTON run | **missing** (§3 Step D; the run config carries the flag only) |
@@ -960,7 +960,24 @@ change. The switch has two readers, `ink_photon_hierarchy_ready()` (the adapter,
    - a free function over `InkBackend` recognised by `backend_name()`, so the ABI of `ink_backend.h` does not move,
    and `--photon off` keeps its byte-identical path because `photon_sidecar_read` stays false for it;
 2. **decide where a `prefix`-long context is read** - `d_h_norm`, or the residual `cur` before the visits. The code
-   names neither; §3.5.3's table is the map, and the choice is a model question, not a PHOTON one;
+   names neither; §3.5.3's table is the map, and the choice is a model question, not a PHOTON one. **The owner's item
+   3 of 2026-12-15 asked whether PHOTON Rebuilt's own specification settles it. Partly it does**, and the record is
+   in [`docs/photon-references.md`](photon-references.md) §2's second reading; what the reference fixes, in its own
+   order of work:
+   - `LearnedHierarchy::condition(parent)` turns **one** parent row into `prefix` rows of `width` values
+     (`src/hiergen_model.h` 168-185, `converter_down` / `converter_up` / `converter_gate` / `converter_bias`, scaled
+     by `embedding_rms`) - the same `prefix × width` block `hiergen()` calls `out.ctx` here;
+   - it is produced from `coarse.hidden()`, the parent session's own output row, and handed to the base model as
+     **embeddings**: `local.prefill_latents(prefix_latents, …)` (673, 693) feeds rows of `width` floats through
+     `llama_batch_ext_add_embd()` (`src/convert_unlock.cpp` 818-842), i.e. **in place of a token lookup**;
+   - **the first chunk gets none of it** - it starts from the original token embeddings, and every chunk after the
+     first receives only `P(prefix)` and its own tokens, *including during generation* (the reference's own comment,
+     730-732; the rollover path is `apply_parent()` 657-714, called at 728, 783 and 830).
+   What the reference does **not** fix is the layer: `Session` is a llama.cpp wrapper, and whether the injected rows
+   stand in for the token embedding or for a post-norm hidden state is decided by `llama_model_n_embd_out(model) !=
+   width` and by which tensor the worker passes to `llama_set_embeddings()` (634, 648-652, 845-856) - a fact of that
+   worker, not of PHOTON. So the *shape*, the *position* (only after the first chunk, re-read on every rollover) and
+   the *channel* (embeddings) are settled; the *hook* is the owner's question 2, still open, with three options below;
 3. **per-chunk state**: the latents and the bounded-attention pool beside `SlotShortConvState`, copied by
    `save_prompt_checkpoint` / `restore_prompt_checkpoint`, priced by `SlotMemBudget`, and named by
    `conversation_identity()` (§3.5.3's last row);
@@ -976,6 +993,18 @@ change. The switch has two readers, `ink_photon_hierarchy_ready()` (the adapter,
 The order above is a reading of §3.5.3's hook table and of the acceptance page, not an approved plan; step 2 in
 particular is the one the owner's four questions leave open (§3.5.5 questions 2 and 3, and 2 and 3 of "Questions for
 owner" below).
+
+**Step 2's three options, with the reference's constraint in front of each.** The reference says the rows enter as
+embeddings, which rules out one of them and narrows the other two:
+
+| option | what it would be | against the reference |
+|---|---|---|
+| (a) a **prefill-only** injection: the `prefix` rows are read before the first real token of each chunk and never again | the cheapest: no per-chunk state, no second session, the existing `forward_batch()` prefill path unchanged | the reference re-reads `P(prefix)` on **every** rollover (657-714), so a chunk that grows past the first would decode with a stale context. It also needs `hiergen()` to be re-run per chunk, which today it is not - `hiergen()` takes the whole prompt at once |
+| (b) **inject at the token-embedding position**: the `prefix` rows replace the lookup of the first `prefix` positions of a chunk | the literal reading of `llama_batch_ext_add_embd()`; the base model needs no new hook, and Inkling's embed step is exactly a lookup plus `embed_norm` (`ink_cpu_backend.cpp` 1109, `k_ink_embed_norm`) | needs a row source that is not a token id, so `forward_batch()`'s `toks` argument cannot stay the only input; the engine has no `llama_batch_ext`-style entry point today |
+| (c) **inject after the embed norm**, at `d_h_norm` / `cur`: the `prefix` rows are added or spliced in front of the step's rows | the smallest change to the call sites, and `cur` is already the buffer the adapter reads (§3.5.3) | the reference's rows are *embeddings*, before any norm, so this adds a second normalisation the reference does not have; it is the one option whose numbers could be argued to differ from the reference's by construction |
+
+Nothing above is chosen: the owner's question 2 asks for one pinned mode and numbered errors for the rest, and the
+answer is recorded here and in "Questions for owner" when it comes.
 
 ---
 
