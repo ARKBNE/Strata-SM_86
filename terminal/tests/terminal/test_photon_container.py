@@ -270,9 +270,15 @@ def _install_run(tmp_path, monkeypatch):
         _roles = None
 
     written: dict = {}
+    asked: list = []                                  # every question the run asked, in order
 
-    def stop(*args, **kw):
-        raise AssertionError(f"setup asked a question it should not have: {args}")
+    def answer(question, choices, default, yes, shown=None, free=None):
+        """A PHOTON install asks the questions of this family and nothing of its own (owner, 2026-12-15), and a test
+        has to say which ones: the model question is never asked here (`a.model` is the container already), the size
+        question is not either (the container says what the model is), and the family's own questions are answered
+        with their default."""
+        asked.append(question)
+        return default
 
     a = A()
     monkeypatch.setattr(S, "photon_fetch", lambda aa, folder, i=None, **kw: _plain_fetch(i, Path(folder)))
@@ -297,7 +303,7 @@ def _install_run(tmp_path, monkeypatch):
     monkeypatch.setattr(S, "_multi_gpu_cards", lambda *args, **kw: [])
     monkeypatch.setattr(S, "inkling_picture_reader", lambda *args, **kw: None)
     monkeypatch.setattr(S, "inkling_expert_flags", lambda *args, **kw: [])
-    monkeypatch.setattr(S, "ask", stop)
+    monkeypatch.setattr(S, "ask", answer)
 
     S._PHOTON.clear()
     S._PHOTON.update(info)
@@ -306,6 +312,7 @@ def _install_run(tmp_path, monkeypatch):
     S._PHOTON["folder"] = tmp_path / "models" / "inkling-2-mini"
     assert S.install_inkling2(a, "inkling-2-mini", {"index": 0, "name": "a card", "vram_gb": 24.0},
                               False, None, 13, [], 8099, 64.0, None) == 0
+    a._asked = asked
     return a, written
 
 
@@ -330,6 +337,7 @@ def test_a_photon_run_config_names_the_container_and_its_base(tmp_path, monkeypa
     a, written = _install_run(tmp_path, monkeypatch)
     assert written, "the run config was written"
     cfg = written["cfg"]
+    assert a._asked == ["Context?"], a._asked       # the family's own question, answered with its default
     args = cfg["args"]
     assert args[0] == "--native" and args[1].endswith("base.gguf"), args
     assert "--photon" in args and args[args.index("--photon") + 1].endswith("sample.photon"), args
@@ -348,6 +356,20 @@ def test_the_photon_engine_argument_is_a_file_or_off():
     assert S.photon_engine_args("C:/models/inkling-2-mini/x.photon") == ["--photon", "C:/models/inkling-2-mini/x.photon"]
     assert S.photon_engine_args(None) == ["--photon", "off"]
     assert S.photon_engine_args("https://hf.co/o/r/resolve/main/x.photon") == ["--photon", "off"], "an address is not a file the engine can open"
+
+
+def test_the_photon_install_route_is_a_list_of_families():
+    """Owner, 2026-12-15: no model name in the PHOTON code.  Which families a container may be installed for is one
+    list in `setup.py` (`PHOTON_ROUTE_FAMILIES`) and a new engine joins it there; the reader's own mapping of
+    architectures to families is wider than the route list, and both cases are named by `main()` - an architecture the
+    reader does not know, and a family it knows without a route."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+    assert S.PHOTON_ROUTE_FAMILIES, "at least one family has a PHOTON install route"
+    assert S.PHOTON_ROUTE_FAMILIES <= set(S.INKLING_FAMILIES), S.PHOTON_ROUTE_FAMILIES
+    assert set(S.photon_container.ARCH_TO_FAMILY.values()) >= S.PHOTON_ROUTE_FAMILIES, \
+        "every family of the route list is one the reader names a family for"
 
 
 def test_the_build_entry_carries_the_container_owns_size():

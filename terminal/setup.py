@@ -14074,6 +14074,13 @@ def inkling_verify(dst: Path, name: str, own: bool) -> None:
 #: config and the start script are named after the container's file (`strata-<container stem>`).
 PHOTON_BUILD = "PHOTON"
 
+#: The families whose install route takes a PHOTON container (owner, 2026-12-15: a container is the model, and a new
+#: engine joins this list when its own install route can hand the container to its engine).  A family not in here is
+#: named, not installed (`main()`, the `_photon_source` block), and nothing in the PHOTON code knows a family name:
+#: the geometry comes from the container's sidecar (`engine/src/photon/`), the install route from the family's own
+#: installer (docs/photon-investigation.md §3.5.5).
+PHOTON_ROUTE_FAMILIES = frozenset(INKLING_FAMILIES)
+
 
 def _photon_build_entry(base: Path) -> dict:
     """An `inkling_fit.BUILDS` entry for a PHOTON container's base member, so the ordinary Inkling planner and
@@ -14344,20 +14351,26 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
         model = a.model or order[int(ask("Which size?", [str(i) for i in range(1, len(order) + 1)], str(order.index(rec["build"]) + 1), a.yes)) - 1]
     ok(f"size: {model}" + (f" (the container's {photon_box})" if photon else ""))
     tag = _PHOTON["tag"] if photon else run_tag(a, family, fam, model)      # a PHOTON install is named after its container
+    # A PHOTON install asks the questions of this family and nothing of its own (owner, 2026-12-15): the container
+    # replaces the pinned build table, so only the build-dependent answers - the size, which the container's own
+    # member table gives - come from the container instead of from a table. Everything else is the family's code: the
+    # same context question, the same `--context N` refusal rule (planned against the entry derived from the
+    # container's base.gguf), and the same start at the end.
+    fit_model = model                 # a PHOTON install plans against the container's own build entry
     ctx = a.context or inkling_family.DEFAULT_CONTEXT
     ctx_default = inkling_family.DEFAULT_CONTEXT
-    if not a.context and not photon:       # the chosen size, not the recommended one, decides how far the default has to step down
-        dcm = inkling_fit.default_context(model, vram_gib, ram_gib, bool(rec.get("unified", unified)), vision=vision, **plan_extra)
+    if not a.context:       # the chosen size, not the recommended one, decides how far the default has to step down
+        dcm = inkling_fit.default_context(fit_model, vram_gib, ram_gib, bool(rec.get("unified", unified)), vision=vision, **plan_extra)
         ctx = ctx_default = dcm["context"]
         if dcm["note"]:
             warn(dcm["note"])
     else:                   # a context the person named is never changed: refused with the number that would fit
-        chk = inkling_fit.context_check(model, ctx, vram_gib, ram_gib, bool(rec.get("unified", unified)), vision=vision, **plan_extra)
+        chk = inkling_fit.context_check(fit_model, ctx, vram_gib, ram_gib, bool(rec.get("unified", unified)), vision=vision, **plan_extra)
         if chk["refuse"]:
             fail(chk["message"], (f"for example: --context {chk['fits_at'] // 1024}k" if chk["fits_at"] else None))
         elif chk["message"]:
             warn(chk["message"])
-    if not a.context and not photon:
+    if not a.context:
         ctxs = inkling_family.CONTEXTS
         say()
         say("  Context length = how much text the model can see at once (128K by default; up to 1M supported).")
@@ -14365,16 +14378,11 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
             say(f"  {i}) {c // 1024}K tokens" + ("   (recommended)" if c == ctx_default else ""))
         ctx = ctxs[int(ask("Context?", [str(i) for i in range(1, len(ctxs) + 1)], str(ctxs.index(ctx_default) + 1), a.yes)) - 1]
         if ctx > ctx_default:   # picked in the menu: named by the person, so never changed; refused only when it cannot load, else said
-            chk = inkling_fit.context_check(model, ctx, vram_gib, ram_gib, bool(rec.get("unified", unified)), vision=vision, **plan_extra)
+            chk = inkling_fit.context_check(fit_model, ctx, vram_gib, ram_gib, bool(rec.get("unified", unified)), vision=vision, **plan_extra)
             if chk["refuse"]:
                 fail(chk["message"], (f"for example: --context {chk['fits_at'] // 1024}k" if chk["fits_at"] else None))
             elif chk["message"]:
                 warn(chk["message"])
-    if not a.context and photon:      # a PHOTON install: no question, and the context rule runs on the container's own file
-        dcp = inkling_fit.default_context(model, vram_gib, ram_gib, bool(rec.get("unified", unified)), vision=vision, **plan_extra)
-        ctx = dcp["context"]
-        if dcp["note"]:
-            warn(dcp["note"])
     par = max(1, min(inkling_family.MAX_PARALLEL, int(getattr(a, "parallel", None) or 1)))     # --parallel N: the slots the planner makes room for (0221 APPTUI: it planned for one)
     with (inkling_photon_build(_photon_entry) if _photon_entry else custom_build(inkling_fit, model, a)) as fit_build:
         placed = inkling_fit.place(fit_build, vram_gib, ram_gib, unified, ctx, vision, parallel=par, **plan_extra, **inkling_plan_kv(a, plan_extra.get("backend")))
@@ -15891,9 +15899,15 @@ def main() -> int:
     if getattr(a, "_photon_source", None):            # a PHOTON container is the model: its family is its own, read from its header (never from the address)
         arch = photon_container.read_header(a._photon_source).architecture
         a.family = photon_container.family_of(arch)
-        if a.family not in INKLING_FAMILIES:
-            fail(f"the container is of {arch or 'an unknown architecture'}, which has no PHOTON container route yet",
-                 "today: --family " + ", ".join(sorted(INKLING_FAMILIES)))
+        if a.family is None:
+            fail(f"the container is of {arch or 'an unknown architecture'}, which Strata does not name a family for",
+                 "the reader knows: " + ", ".join(sorted(photon_container.ARCH_TO_FAMILY.values())))
+        if a.family not in PHOTON_ROUTE_FAMILIES:
+            # The install route of a family is that family's own code (`inkling_photon_install` for Inkling-2-Mini),
+            # and there is one only for a family whose engine program takes `--photon`. A container of another family
+            # is named, not installed; `PHOTON_ROUTE_FAMILIES` is the list, and a new engine joins it there.
+            fail(f"the container is of {a.family}, whose install route takes no PHOTON yet",
+                 "today: --family " + ", ".join(sorted(PHOTON_ROUTE_FAMILIES)))
         family = a.family
     if family in OWN_PATH_FAMILIES:                    # Qwen3.6: its own engine path, its own steps 2-7
         return install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)

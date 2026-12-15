@@ -657,12 +657,14 @@ The Inkling-2-Mini constants are fixed in
 The shared reader already exists for this program: `strata_photon` is built from `engine/src/photon/` and
 `engine/CMakeLists.txt` re-declares it for a CPU-only configure, so linking it into `strata-inkling`
 (`engine/src/inkling2/CMakeLists.txt`, next to `strata_inkling_core`) needs no new code. What is missing is the
-hook: `--photon` in `ink_main.cpp`'s parser and the hierarchy call inside `forward_batch`'s path.
+hook: `--photon` in `ink_main.cpp`'s parser and the hierarchy call inside `forward_batch`'s path. The last four rows
+of the table are this engine's adapter of §3.5.5, read from its own code: they are the only place a model's names and
+figures may appear, and every geometry in them comes from the sidecar.
 
-### 3.5.4 The plan for this program (owner, 2026-12-14)
+### 3.5.4 The plan for this program (owner, 2026-12-14; the questions, 2026-12-15)
 
-This is the **main route**: `strata-q4-lite` and `strata`, where `--photon` is wired today, are the Qwen4 route and
-report only. What follows is the work on Inkling, in this order.
+This is the **verification route**: `strata-q4-lite` and `strata`, where `--photon` is wired today, are
+supported-model routes and report only (§3.5.5). What follows is the work on Inkling, in this order.
 
 - [x] **Link `strata_photon` into `strata-inkling`** and add `--photon off|on|<file>` to
   [`ink_main.cpp`](../engine/src/inkling2/ink_main.cpp)'s parser, default `off`. `off` must be byte-identical to the
@@ -683,7 +685,19 @@ report only. What follows is the work on Inkling, in this order.
     `--native <base.gguf> --photon <container>` (`photon_engine_args()`). The container IS the model for the run, so
     no pinned build list changes; `--check` reads the header only and a `--gguf-dir` of the person's own files gets
     `--photon off` with a warning, because the engine opens a file and not an address. Reachable from the command
-    line (`--photon FILE_OR_URL --family inkling-2-mini`); **not in a menu yet, and not yet started on a card**.
+    line (`--photon FILE_OR_URL --family inkling-2-mini`) and from the model question: a `.photon` address or a path
+    typed at `"Which model? [1]:"` is read through the same code (`setup.py`'s `free_answer_at` /
+    `photon_container_url`, `main()`'s `_photon_source` block), and so is the non-interactive `--model <URL>`.
+    Which families may be installed from a container is one list (`setup.py`'s `PHOTON_ROUTE_FAMILIES`), so a new
+    engine joins it and no other line changes. **Not yet started on a card.**
+  - **The questions of a PHOTON install** (owner, 2026-12-15): the container replaces the pinned build table, so only
+    the build-dependent answers - the size, which the container's own member table gives (`_photon_build_entry`) -
+    come from the container instead of from a table. Everything else is the family's own code: the context question
+    is asked for a PHOTON run as well, and a `--context N` the person named is refused or warned about by the same
+    rule, planned against the entry derived from the container's `base.gguf`. The thinking / effort / Loop /
+    control-vector questions live in another family's installer (`qwen4_*` in `setup.py`) and this family has none of
+    them today; nothing in the PHOTON code adds one. `test_photon_container.py` records which questions a PHOTON
+    install does ask (`a._asked == ["Context?"]`).
   - **(ii) a `.photon` branch in the loader**, only if (i) turns out to be not enough. What (i) cannot cover: the
     engine being handed a `.photon` path directly (a person's own file, `--native x.photon`), and keeping the two
     members as one unit if the base file is later re-quantised. Both would need the loader to know the container.
