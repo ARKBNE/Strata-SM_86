@@ -2,21 +2,27 @@
 
 Status: **Phase A is committed** (`46a995246`, the container reader, the sidecar checks and the `--photon
 off|on|<file>` switch, `engine/src/photon/` + `engine/tests/photon/photon_sidecar_test.cpp`); the reader is one shared
-target, `strata_photon` (`44679cb1b`), and the flag is in **both** programs (`1031ed2ad`, `generate.cpp`).
-**§3.5 is the Inkling path**: which program runs a Kiyo1130 `base.gguf` and where its PHOTON hooks are.
-**Step B0 is done**
+target, `strata_photon` (`44679cb1b`), and the flag is in **three** programs (`1031ed2ad`, `generate.cpp`;
+`fa59eb4da`, `strata-inkling`). **§3.5 is the Inkling path**: which program runs a Kiyo1130 `base.gguf`, where its
+PHOTON hooks are, and which acceptance conditions are written against it. **Step B0 is done**
 (§3.3: the reference and the expected-data generator on a fixed-seed NON-ZERO sidecar). **The sidecar probe is
 settled** (§2.5: `gguf-py` reads both published sidecars completely, the fixed header layout is written down and
 verified by three consistency checks, and `check_sidecar` accepts both architecture names). §2.4 says which
 program a normal run uses and what that means for Phase B; §3.2 records what `--photon off` is verified against;
-§3.4 is the design sketch of Phase B. **Phase B is stopped** and resumes on its two conditions (§3 Step B): a
-trained, non-zero sidecar for Qwen4-35B-A3B, and the owner's instruction.
+§3.4 is the design sketch of Phase B **on the Qwen4 route** (prepared, not implemented - the trained sidecar is
+missing); §3.5.5 is the design policy the two routes share. **Phase B is stopped on the Qwen4 route** and resumes on
+its two conditions (§3 Step B). **The Inkling route is the live one**: its sidecar is trained (§2.6), so the
+hierarchy is being built there and verified against that container.
 
 PHOTON is *Parallel Hierarchical Operation for Top-down Networks*
 ([arXiv:2512.20687](https://arxiv.org/abs/2512.20687)), a per-layer hierarchy ("HierGen") that is trained on top of
-an already trained model and applied at inference time. In this repository the target is
-**Qwen4-35B-A3B on an RTX 3090 (sm_86, 24 GB)**, Windows and Linux, behind an opt-in switch that is **off by
-default**.
+an already trained model and applied at inference time. This checkout has **no target model**: the aim is that PHOTON
+is usable independently of any one model, and the code is written that way - the sidecar read, the geometry and the
+hierarchy's arithmetic in one shared module, a small adapter per engine where the base model is computed (§3.5.5).
+The only PHOTON model confirmed so far is **Inkling-2-Mini** (Kiyo1130, `architecture: inkling2_loop`, a trained
+sidecar), and it is the **verification model** for acceptance A-E. **Qwen4-35B-A3B** is kept as a
+**supported-model route**: wired, hierarchy not implemented, waiting for a trained sidecar. The hardware is an RTX
+3090 (sm_86, 24 GB), Windows and Linux, behind an opt-in switch that is **off by default**.
 
 ---
 
@@ -187,7 +193,9 @@ Consequences for the plan:
    (uniform 1/64 in practice) and passed through unchanged. `embedding_rms` is the only non-trivial constant
    (0.0084 = 1/sqrt(14200)-class scale). This is what the repository's README itself calls
    "practicely broken lol", and it means **this file is a format specimen, not a quality model**: PHOTON quality
-   cannot be measured with it. A trained sidecar is a prerequisite for Phases B-E and is an owner decision.
+   cannot be measured with it. A trained sidecar is a prerequisite for Phases B-E and is an owner decision. **This
+   is why the Qwen4 route carries no hierarchy today** ("not implemented, waiting for a trained sidecar", §3.5.5):
+   with an identity sidecar an on/off comparison would show nothing.
 3. `pooling_slope = -0.35` and `prefix_gain = 1.0` are calibration constants that a Phase B implementation needs
    (they are in the metadata, not in the tensors), so the loader must read `photon.calibration` too.
 4. `tools/photon_probe.py` reads a member's own GGUF header (§2.5): both published sidecars parse with the one
@@ -294,8 +302,10 @@ all-zero tensors: 0 of 9 -> none
 0.9997 +- 0.009 around 1.0 and the projections carry real values at the 1e-2 scale; `photon.chunk_weights`
 sums to 1.0 and `photon.salience` is a real 2304-vector. So:
 
-- acceptance condition E (real-model quality and decode speed) has a **usable sidecar**: unlike §2.3's specimen,
-  this one can answer "does the hierarchy help", and the identity check of Phase A is not its only meaning;
+- acceptance conditions A-E are written against **this container and no other**, because it is the only PHOTON model
+  confirmed so far; condition E (real-model quality and decode speed) in particular has a **usable sidecar**: unlike
+  §2.3's specimen, this one can answer "does the hierarchy help", and the identity check of Phase A is not its only
+  meaning;
 - the `inkling2_photon` sidecar is the file the end-to-end run should serve, since `check_sidecar` now accepts
   it (§2.5) and its `base.gguf` is the model the container names (`photon.source_sha256 = 7899c36e…`);
 - the shapes match §2.2's contract for a 2304-wide model: width 2304 = 36 * 64, prefix 16, chunk 512.
@@ -375,6 +385,9 @@ Design policy:
      the published one is the identity path (§2.3), so it cannot show a quality difference;
   2. the **owner says to start**.
   Nothing before that is a reason to open the phase: B0's data and the design of §3.4 are ready and waiting.
+  **On this route the phase stays "not implemented (waiting for a trained sidecar)".** The same arithmetic is being
+  built on the Inkling route, where a trained sidecar exists (§3.5); the Qwen4 route then needs the adapter of
+  §3.5.5 and nothing else, unless the geometry does not match.
   / Target: `engine/src/photon/hiergen_prefill.*`, `engine/src/program/generate.cpp`,
   `engine/src/inkling2/ink_main.cpp` and `engine/src/inkling2/cuda/ink_cuda_backend.cu` (§3.5)
 - [ ] **Step C - top-down decoder + per-chunk KV.** Bounded attention inside a chunk, a per-chunk KV pool,
@@ -695,6 +708,51 @@ Unconfirmed, recorded in `.ai_note.md` under "Questions for owner" rather than g
 `inkling2_loop` `base.gguf` of the Kiyo1130 container loads in `strata-inkling` as it stands (the file is 16.4 GiB
 and has not been downloaded on this PC), which of the CUDA backends' prefill modes a PHOTON run may use, and how
 the hierarchy interacts with the DFlash 2 drafter that every GPU backend drafts with.
+
+### 3.5.5 The design policy: no model inside the PHOTON code (owner, 2026-12-15)
+
+The owner's premise is that PHOTON must not be tied to one model, so the code is split in two, and the line between
+them is the line this policy protects.
+
+**Shared, in `engine/src/photon/` + `engine/include/strata/photon/` (the `strata_photon` target):**
+
+| what | where | model-specific? |
+|---|---|---|
+| the `.photon` v1 container: magic, header, members, the source SHA-256 | `photon_file.*` | no |
+| the sidecar: names, shapes, dtypes, `check_sidecar`, `read_sidecar`, `SidecarTensors` | `photon_sidecar.*` | no |
+| the geometry a hierarchy run needs - `width`, `rank`, `chunk_size`, `prefix_tokens`, `prompt_tail_tokens`, the per-chunk weights, `embedding_rms`, salience - **read from the sidecar and the container's `runtime.hierarchy`, never written as literals** | `SidecarTensors`, `photon_start_line()` | no |
+| the hierarchy's arithmetic: chunk down/up, the context encoder, the pooling, the top-down reconstruction, and the start-up line | `photon_sidecar.*` today; `hiergen_*` in Phase B | no |
+| the start-up line and the single switch `photon_hierarchy_applied()` | `photon_sidecar.*`, the header | no |
+
+**Per engine, a small adapter** - the only place a model's own name or shape may appear. It answers four questions
+for the engine that runs the base model:
+
+1. *where the geometry comes from* - the sidecar's tensors and the container's `runtime.hierarchy` (both are already
+   model-independent inputs);
+2. *where in the base model's forward path the hierarchy is called* - §3.5.3's hook table for `strata-inkling`,
+   §3.4 for the `qwen4exp` path of `generate.cpp`;
+3. *what the per-chunk latents cost and where they live* - the engine prices them (`plan_vram_reserve()`,
+   `SlotMemBudget` here) because that is engine knowledge;
+4. *what has to be refused* - `--drafter`, `--expert-cache`, `--parallel`, `--kv-streaming`, MTP, with the numbers.
+
+**What is implemented against this policy now.** `strata_photon` is linked by three engines
+(`engine/src/inkling2/CMakeLists.txt`, `engine/CMakeLists.txt`, `engine/src/q4lite/CMakeLists.txt`) and every number
+printed by the PHOTON report comes from the sidecar: the Inkling container's `width 2304` / `rank 64` / `chunk 512` /
+`prefix 16` and the Qwen4 container's `width 2048` / `rank 64` / `chunk 64` / `prefix 4` are read, not assumed, and
+`photon_sidecar_test` runs the same checks over a sidecar of a different geometry. The adapter for the Inkling
+forward path is the work of §3.5.4 (Phase B on that route).
+
+**The routes, and their status, as facts.**
+
+| route | `--photon` | the hierarchy | status |
+|---|---|---|---|
+| `strata-inkling` (Inkling-2-Mini, `inkling2_loop`) | wired (`fa59eb4da`) | **to be built** (§3.5.3's hooks) | the **verification** route: the trained sidecar of §2.6 exists, so acceptance A-E can be measured against this container |
+| `strata` (GGUF, the `qwen4exp` path) | wired (`1031ed2ad`) | **not implemented** - waiting for a trained sidecar | a supported-model route; §3.4's design sketch is what its adapter would need |
+| `strata-q4-lite` (`.strata` v1.1) | wired (`46a995246`) | **not implemented** - waiting for a trained sidecar | the same, and it prints its own start-up line because it runs no hierarchy of its own |
+| `terminal/setup.py`'s install route | `--photon FILE_OR_URL --family …` | - | family-agnostic: it reads whatever `runtime.source.architecture` the container names, and refuses one whose family has no install route yet (`setup.py`, the family resolution) |
+
+Adding a route later is an adapter, not a change to the PHOTON code: a `--photon` flag in that program's parser, the
+hook positions of §3.5.3 read from that program's own code, and the refusal list of item 4.
 
 ---
 

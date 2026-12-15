@@ -40,19 +40,27 @@ coarsest latent stream. That description is the paper's abstract, which is what 
 
 What this fork implements is **not the paper's model but the PHOTON Rebuilt format**: HierGen inference from a
 hierarchy *sidecar* bolted onto an already trained GGUF model, read from a `.photon` container
-([`docs/photon-references.md`](docs/photon-references.md) §2). There are two targets on an RTX 3090 (sm_86):
-**Inkling-2-Mini** (the Kiyo1130 container, `architecture: inkling2_loop`; its sidecar is trained —
-[docs/photon-investigation.md](docs/photon-investigation.md) §2.6) and **Qwen4-35B-A3B**. The work is
-**incomplete**: the reader is in, the hierarchy is not.
+([`docs/photon-references.md`](docs/photon-references.md) §2). The aim is that PHOTON works **without depending on
+one particular model**: the sidecar's read, the geometry (`width`, `rank`, `chunk`, …) and the hierarchy's
+arithmetic live in one shared place, and each engine only has a small adapter where the base model is computed
+([docs/photon-investigation.md](docs/photon-investigation.md) §3.5.5). The work is **incomplete**: the reader is in,
+the hierarchy is not.
+
+**The models.** The only PHOTON model that has been confirmed so far is **Inkling-2-Mini** — the Kiyo1130 container,
+`architecture: inkling2_loop`, with a **trained** sidecar
+([docs/photon-investigation.md](docs/photon-investigation.md) §2.6) - and it is used here as the **verification
+model**: the acceptance checks A-E are written against it and nothing else. No trained sidecar has been found for
+**Qwen4-35B-A3B**; the `--photon` wiring of that route is kept ready so a PHOTON-capable Qwen4 can be run as soon as
+one exists, and its hierarchy is **not implemented** ("waiting for a trained sidecar").
 
 **Where `--photon` stands, per program** — the switch is `off|on|<file>`, default `off`, and in all three it only
 *reports* so far:
 
-| program | `--photon` | what it is for |
+| program | `--photon` | route |
 |---|---|---|
-| [`strata-q4-lite`](engine/src/q4lite) (`.strata` v1.1) | wired (`46a995246`) | Qwen4-35B-A3B, report only |
-| [`strata`](engine/src/program/generate.cpp) (GGUF) | wired (`1031ed2ad`) | Qwen4-35B-A3B, report only |
-| [`strata-inkling`](engine/src/inkling2) (Inkling-2-Mini) | wired (`fa59eb4da`) | the **main** route; the plan and the hooks are in [docs/photon-investigation.md](docs/photon-investigation.md) §3.5.4 |
+| [`strata-inkling`](engine/src/inkling2) (Inkling-2-Mini) | wired (`fa59eb4da`) | the **verification** route: the plan, the hook positions and the acceptance conditions are in [docs/photon-investigation.md](docs/photon-investigation.md) §3.5 |
+| [`strata`](engine/src/program/generate.cpp) (GGUF) | wired (`1031ed2ad`) | supported-model route: wired, hierarchy **not implemented** (trained sidecar pending) |
+| [`strata-q4-lite`](engine/src/q4lite) (`.strata` v1.1) | wired (`46a995246`) | supported-model route: wired, hierarchy **not implemented** (trained sidecar pending) |
 
 **Done** (commits `46a995246`, `a85fdb809`, `b506e70a9`, `f57a909ba`, `44679cb1b`, `1031ed2ad`, `a2349c0f4`,
 `c80c754c9`, `fa59eb4da`):
@@ -99,18 +107,20 @@ turns and the same line becomes `PHOTON: on / chunk 64 / sidecar width 32 rank 1
 the text live in one place, and the sentence is checked by `photon_sidecar_test`. A container without a sidecar member
 has no geometry to report and says so instead.
 
-**The order this work is going in** (the owner's, 2026-12-14): (1) `setup.py` reads a `.photon`, downloads it, checks
-each member's SHA-256, saves the members and records the sidecar's path — **done** on the command line
+**The order this work is going in** (the owner's): (1) `setup.py` reads a `.photon`, downloads it, checks each
+member's SHA-256, saves the members and records the sidecar's path — **done** on the command line
 (`--photon FILE_OR_URL --family …`; no menu yet, and no PHOTON run has been started on this PC: nothing below §3.5.4
-of the plan has a card to run on); (2) the CUDA hierarchy — the prefill chunking, the top-down decoder and the
-per-chunk KV, with the geometry read from the sidecar; (3) only then PHOTON turned on by itself. The automatic
-activation is deliberately last: with the report path alone, `--photon on|<file>` would print that PHOTON is on while
-doing nothing.
+of the plan has a card to run on); (2) the CUDA hierarchy on the Inkling route — the prefill chunking, the top-down
+decoder and the per-chunk KV, with the geometry read from the sidecar and verified against the Inkling-2-Mini
+container; (3) only then PHOTON turned on by itself. The automatic activation is deliberately last: with the report
+path alone, `--photon on|<file>` would print that PHOTON is on while doing nothing.
 
-**Quality is unverified.** No trained (non-zero) sidecar for Qwen4-35B-A3B has been found, so nothing can be
-measured against the plain path. The sidecar of
+**Quality is unverified.** Nothing has been measured against the plain path yet, because no PHOTON run has been made
+on a card. For the models this repository can see, the sidecars are: the Inkling-2-Mini one **trained** (§2.6, nine
+tensors, none of them all zero), and for Qwen4-35B-A3B none at all — the sidecar of
 [NDTNHT4/Qwen4-35B-A3B-FP8-Abliterated-IQ4_XS-PHOTON](https://huggingface.co/NDTNHT4/Qwen4-35B-A3B-FP8-Abliterated-IQ4_XS-PHOTON)
-was measured here and its five projections are **all zero** with the gate all one — an identity path
+was measured here and its five projections are **all zero** with the gate all one, an identity path that cannot show
+a quality difference, so that model cannot be used for verification
 ([docs/photon-investigation.md](docs/photon-investigation.md) §2.3).
 
 **One caution from outside**: [photon-scout](https://github.com/kr4ckhe4d/photon-scout), on an AMD R9700, reports a
@@ -120,13 +130,15 @@ the plan: it measures quality (document Q&A, needle-in-a-haystack) once Phase B 
 if HierGen is clearly worse
 ([docs/photon-investigation.md](docs/photon-investigation.md) §3.1), rather than measuring speed.
 
-The point of the section is that a 3090-generation card is where this is being attempted, with the plan, the
-measurements and the open questions written down rather than implied. The next hands are welcome.
+The point of the section is that PHOTON is being attempted without tying it to one model, on a 3090-generation card,
+with the plan, the measurements and the open questions written down rather than implied. The next hands are welcome.
 
 ### How to help
 
 - **Phases B and up** — the CUDA kernels for the hierarchy. Step B0's reference implementation and its generated
   expected data are the passing criterion, so a kernel change is checked against numbers, not against a look.
+- **A second PHOTON model** — another container with a **trained** sidecar (any base model) is what would show
+  whether the adapters hold up outside Inkling-2-Mini; a Qwen4 one would also unlock the quality gate there.
 - **A calibrated hierarchy sidecar for Qwen4-35B-A3B** — an offer of one, or a write-up of how to build it, is the
   single thing that unlocks the quality gate.
 - **A review of the hook design** — the `qwen4exp` path of `generate.cpp`
