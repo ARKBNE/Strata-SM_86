@@ -10,7 +10,9 @@ settled** (§2.5: `gguf-py` reads both published sidecars completely, the fixed 
 verified by three consistency checks, and `check_sidecar` accepts both architecture names). **Stage ① of the three is
 done**: the shared hierarchy arithmetic (`engine/src/photon/photon_hiergen.cpp`) matches `photon_hiergen_ref.py`
 inside condition C's tolerances on all three sidecar cases - `photon_hiergen_test: 0 failed, 0 skipped` - and the
-insertion into a model's forward path is stage ② (§3.5.5). §2.4 says which
+insertion into a model's forward path is stage ② (§3.5.5). **Stage ② is written and built, not run on the card**
+(`c7315c4c8`, `a4ac939a6`, `62d9bb8bb`), and **§3.6 says where the hierarchy's output enters decoding and what the
+flip of `photon_hierarchy_applied()` still needs**. §2.4 says which
 program a normal run uses and what that means for Phase B; §3.2 records what `--photon off` is verified against;
 §3.4 is the design sketch of Phase B **on the Qwen4 route** (prepared, not implemented - the trained sidecar is
 missing); §3.5.5 is the design policy the two routes share. **Phase B is stopped on the Qwen4 route** and resumes on
@@ -830,11 +832,113 @@ stages that come next run in this order:
 2. the Inkling insertion on §3.5.3's hooks and the explicit errors of condition D, in the commit that flips
    `photon_hierarchy_applied()` - **the next step**.
 3. `tools/photon-acceptance.bat`, which runs the card-free parts and states the rest - the 16.4 GiB download and the
-   start are **in the script**, and the AI runs none of them.
+    start are **in the script**, and the AI runs none of them. **Stage (2) is `c7315c4c8`, `a4ac939a6` and
+    `62d9bb8bb`; stage (3) is `9d1d35698`, and `tools/photon-acceptance.bat` ran its card-free part end to end on this
+    PC (`38 passed` for the reader, `selftest: 3 / 3`, `photon_hiergen_test: 0 failed, 0 skipped`, the width refusal at
+    exit 2).** What is left of the three is §3.6's list and the card.
 
 The automatic switch-on of the install route is reading (a): the run config carries `--photon <container>` (today's
 `photon_engine_args()`), so the person never types the flag. Reading (b), an engine-side resolve of a container the
 engine was not handed, is not implemented.
+
+### 3.6 Where the hierarchy's output enters decoding, and what the flip still needs (owner, 2026-12-15)
+
+Written after stages (2) and (3) so the next step starts from a measured list and not from memory. Every figure below
+is read from the tree of 2026-12-15 or measured on this PC; a number that neither says is under "Questions for owner".
+
+**What one call returns, and where the rows come from.** `ink_photon_hierarchy()`
+([`engine/src/inkling2/ink_photon_adapter.h`](../engine/src/inkling2/ink_photon_adapter.h) 93-112) takes a
+`SidecarTensors`, the engine's hidden size, the token ids and the rows the engine's embed step wrote, calls
+`hiergen()` with `sidecar_groups(sc)` as the pool count, and returns an `InkPhotonHierarchy`: `applied`, `why` and a
+`HiergenOut`. The rows are `cur` in `CpuBackend::forward_batch`
+([`ink_cpu_backend.cpp`](../engine/src/inkling2/ink_cpu_backend.cpp) 426-462, `cur` at 426, the call at 453-455) and
+`d_cur` on the card ([`ink_cuda_backend.cu`](../engine/src/inkling2/cuda/ink_cuda_backend.cu) 2939-2957, the call at
+1815). They are the embed_norm RMSNorm of every row of the step - the same rows `k_ink_embed_norm` writes
+(§3.5.3) - and `rows_per_token` is `InkCfg::hidden` / `kInkHidden`, 2304.
+
+**Every value `hiergen()` produces, and where each one would be added.** `rows_per_token` equals `sc.width` (a refusal
+otherwise, `photon_hiergen.cpp` 114-116), so "width" is 2304 throughout this table and the shapes are the Inkling
+sidecar's of §2.6.
+
+| value | shape | where it is computed | what the base model would do with it |
+|---|---|---|---|
+| `out.embeddings` | `(n * width,)` | the caller's own rows, copied (`photon_hiergen.cpp` 132-135) | nothing; it is returned so a caller without a table of its own needs no agreement on a file |
+| `out.chunks[i].pooled` | `(groups * width,)` = 9216 | `photon_hiergen.cpp` 176-183, the group means | the only input of the next row |
+| `out.chunks[i].down` | `(rank,)` = 64 | 222-226, `pooled @ chunk_down (9216, 64)` then `@ chunk_up (64, 2304)` | the chunk's latent, reported and kept in `down32` |
+| `out.chunks[i].up` | `(width,)` = 2304 | 224, `down @ chunk_up` | the chunk's reconstruction; `up32` keeps the **last** chunk's (254) |
+| `out.chunks[i].scores` | `(chunk,)` = 512 | 194-200, `(log max(row^2, 1e-12) mean - chunk_weights[i]) * pooling_slope` | the pooling's input |
+| `out.chunks[i].weights` | `(chunk,)` | 204, the masked softmax over `scores` | mixes the chunk's rows into `lat` |
+| `out.chunks[i].topk` | up to 8 indices | 208-217, a stable sort of the weights | reporting only (`kInkPhotonTopk`, the adapter's own constant) |
+| `out.lat32` / `lat64` | `(chunk_count * width,)` | 232-246, the rows of a chunk against their weights | the context encoder's input |
+| `out.ctx_norm` | `(width,)` = 2304 | 288-292, the rmsnorm of the gated, `embedding_rms`-scaled context | `ctx_rms` is measured over it |
+| **`out.ctx`** | `(prefix,)` = **16** | 293-294, the first `prefix` values of `ctx_norm` | **the prefix the decode would continue from - the one value that reaches anything, and today nothing** |
+| `out.tail_tokens` | `min(tail, n)` = 128 ids | 132 | nothing yet: §3.5.4's "kept token by token" has no reader |
+| `out.pooled_rms`, `down_rms`, `up_rms`, `lat_rms`, `ctx_rms` | scalars | 296-303 | reporting and the parity test |
+
+**What the output does to the tokens today: nothing.** Of `ph`, the two call sites keep three scalars - `ph.why`,
+`ph.applied` and the step counter (`ink_cpu_backend.cpp` 456-458, `ink_cuda_backend.cu` 2953-2955) - into the
+backends' own members (`ink_cpu_backend.cpp` 1356-1360, `ink_cuda_backend.cu` 3105-3111), and `ph.out` is a local of
+the block: when the call returns it is gone, `HiergenOut` having no owner anywhere. The three members are read by
+`ink_cpu_backend_photon_report()` (`ink_cpu_backend.cpp` 1469-1480) and `ink_cuda_backend_photon_report()`
+(`ink_cuda_backend.cu` 129, 324), and **neither has a caller in the tree**. The logits a step returns are computed from
+`cur` / `d_cur` alone: 48 visits over the rows in the same order as before (`ink_cpu_backend.cpp` 490-520), `logits_out`
+filled at the end, and the sampler reads `logits` in `ink_main.cpp` 1623-1636. Two things hold that, and they are
+independent: the switch `photon_hierarchy_applied()` is `false`
+([`photon_sidecar.hpp`](../engine/include/strata/photon/photon_sidecar.hpp) 64), and the code that would read a
+context does not exist. `hiergen()`'s own arithmetic is the whole of the hierarchy that runs - there is no KV write, no
+per-chunk cache and no decode step in `engine/src/photon/` today.
+
+**A second gap found while reading, not guessed:** nothing hands a sidecar to a backend.
+`ink_cpu_backend_set_photon_sidecar()` (`ink_cpu_backend.cpp` 1457-1464) and `ink_cuda_backend_set_photon_sidecar()`
+(`ink_cuda_backend.cu` 3133-3140) exist; `ink_main.cpp` includes `ink_photon_refusals.h` (19) but neither adapter
+header, calls neither setter, and holds no sidecar member of its own. The `photon_state == 2` block (1414-1510) opens
+the container, writes the sidecar member to `<container>.hierarchy.gguf`, checks it, prints the report and the
+refusals, returns 2 on a width mismatch and otherwise prints the start-up line - and `want`, the `SidecarTensors` it
+read, stays inside that block. The backends are built at 1562 (`make_default_backend`) after the block closes, so
+today a run's `photon_sidecar_given_` is false, both call sites answer at their first line (`ink_cpu_backend.cpp` 447,
+`ink_cuda_backend.cu` 2940), and the adapter is reached in the tree only from
+`engine/tests/core/ink_photon_adapter_test.cpp`, which builds its own sidecar by hand. Marked **unconfirmed static
+analysis**: it is a reading of the code, and the `--photon` route has not been run on a card.
+
+**What is implemented, and what is not.**
+
+| part | state |
+|---|---|
+| the container reader, the sidecar check, `--photon off\|on\|<file>` in three programs | **done** (`46a995246`, `1031ed2ad`, `fa59eb4da`) |
+| the shared arithmetic `hiergen()`, matched to the reference in three cases | **done** (`868dc1bcf`, `0 failed, 0 skipped`) |
+| the adapter, and both call sites, CPU and CUDA | **done** (`c7315c4c8`, `62d9bb8bb`) - the CUDA one compiled, not run on the card |
+| the numbered refusals and the width comparison | **done** (`a4ac939a6`, `strata-inkling --selfcheck` exit 2 naming 2304 against 32) |
+| handing a sidecar to the backend that runs the model | **missing** - see the gap above |
+| reading `out.ctx` in the decode (a top-down decoder) | **missing** (§3 Step C, not started) |
+| per-chunk KV and the per-chunk latent cache, priced by `plan_vram_reserve()` / `SlotMemBudget` | **missing** (§3 Step C) |
+| the generation loop and the server wiring of a PHOTON run | **missing** (§3 Step D; the run config carries the flag only) |
+| `photon.salience` | read and shape-checked (`photon_sidecar.cpp` 144-145, 174) and **used by nothing**: `hiergen()` scores a token by `chunk_weights`, not by a salience dot product (§2.2's "salience dot product" is not what runs) |
+| `photon.mtp_down` / `photon.mtp_up` | read (`has_mtp()`) and refused when present (`ink_photon_refusals.h` 162-166); no hierarchy of their own |
+| the MTP / expert-cache / `--parallel` measurements of step E | **missing** |
+
+**What turning `photon_hierarchy_applied()` to `true` takes** - the owner's item 3, and the reason it is not a one-line
+change. The switch has two readers, `ink_photon_hierarchy_ready()` (the adapter, 67-68) and `photon_start_line()`
+(`photon_sidecar.cpp` 206), and both must become true *together with* work that does not exist yet:
+
+1. **hand the sidecar to the backend** (`ink_main.cpp`, after `make_default_backend()` at 1562): a free function over
+   `InkBackend`, so the ABI of `ink_backend.h` does not move;
+2. **decide where a `prefix`-long context is read** - `d_h_norm`, or the residual `cur` before the visits. The code
+   names neither; §3.5.3's table is the map, and the choice is a model question, not a PHOTON one;
+3. **per-chunk state**: the latents and the bounded-attention pool beside `SlotShortConvState`, copied by
+   `save_prompt_checkpoint` / `restore_prompt_checkpoint`, priced by `SlotMemBudget`, and named by
+   `conversation_identity()` (§3.5.3's last row);
+4. **price the memory** so `plan_vram_reserve()` / `plan_prefill_chunk()` carry a PHOTON figure, and answer condition D
+   with a number instead of a refusal for the five names;
+5. **the CUDA Graph** question of §3.5.3 (`use_cuda_graph`, `ink_runner.cuh` 7390): whether a host round trip inside a
+   captured step survives, or the hook is excluded from the capture. Measured nowhere (`docs/photon-manual-verification.md` 2.4);
+6. **the decode loop and the server**, `--photon` as a run-config key, sampling unchanged (§3 Step D);
+7. **the two conditions the flip needs**: B on both routes (the identical greedy list, `--photon off` against no flag)
+   and C on the CPU **and** the card's output (`docs/photon-manual-verification.md` 2.2 and 2.3). Until both are
+   measured, the line stays `hierarchy NOT applied yet`.
+
+The order above is a reading of §3.5.3's hook table and of the acceptance page, not an approved plan; step 2 in
+particular is the one the owner's four questions leave open (§3.5.5 questions 2 and 3, and 2 and 3 of "Questions for
+owner" below).
 
 ---
 
