@@ -352,7 +352,9 @@ int main(int argc, char** argv) {
     for (const std::string& w : o.ignored)
         std::fprintf(stderr, "strata-q4-lite: note: %s is accepted and ignored (that feature is not built into this engine yet)\n", w.c_str());
     // PHOTON (docs/photon-investigation.md): `--photon off` is the default and the untouched path.  A container
-    // (`--photon <file>`) is read and reported here; the hierarchy itself runs from Phase B onwards.
+    // (`--photon <file>`) is read and reported here.  This engine has no PHOTON hierarchy (the Qwen4 route is
+    // report-only, docs §3.5.4), so the start-up line is the same one the other programs print, read from the
+    // container's own hierarchy block: "hierarchy NOT applied yet".
     if (o.photon_state == 2) {
         ph::PhotonFile pf;
         std::string perr;
@@ -368,8 +370,10 @@ int main(int argc, char** argv) {
                     (unsigned long long)pf.hierarchy().prompt_tail_tokens,
                     (unsigned long long)pf.hierarchy().training_steps,
                     pf.hierarchy().source_sha256.substr(0, 16).c_str());
-        std::fprintf(stderr, "strata-q4-lite: note: --photon reads the container only; the hierarchy runs from Phase B "
-                             "onwards (docs/photon-investigation.md)\n");
+        std::printf("strata-q4-lite: PHOTON: container read; hierarchy NOT applied yet (this engine runs no PHOTON "
+                    "hierarchy) - chunk %llu prefix %llu (docs/photon-investigation.md)\n",
+                    (unsigned long long)pf.hierarchy().chunk_size,
+                    (unsigned long long)pf.hierarchy().prefix_tokens);
     } else if (o.photon_state == 3) {
         std::fprintf(stderr, "strata-q4-lite: note: --photon on needs a container (--photon <file.photon>); "
                              "running the plain path until one is given\n");

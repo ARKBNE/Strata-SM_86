@@ -154,6 +154,26 @@ void read_sidecar(const GgufFile& g, SidecarTensors& out) {
                             all_zero(out.converter_up) && all_zero(out.converter_bias) && all_one(out.converter_gate);
 }
 
+// The one start-up line of a PHOTON run.  Two shapes, and the only difference between them is whether the hierarchy
+// runs: until it does (Phases B and later) the line says the sidecar is loaded and NOT applied, so a run never
+// reports PHOTON as if it were doing something it is not; from the commit where it runs, `photon_hierarchy_applied()`
+// turns true and the second shape takes over.  `want` is a sidecar that passed `check_sidecar`; `chunk` / `prefix` are
+// the numbers the hierarchy would run with (the container's hierarchy block, which the sidecar agrees with).
+std::string photon_start_line(const SidecarTensors& want, uint64_t chunk, uint64_t prefix) {
+    // The figures are the container's hierarchy block, falling back to the sidecar's own, and the sidecar's width
+    // and rank - the geometry the hierarchy reads.  No number is printed that neither file carries.
+    const uint64_t ch = chunk ? chunk : want.chunk;
+    const uint64_t pr = prefix ? prefix : want.prefix;
+    const char* const which =
+        want.weights_are_zero ? "the published zero weights (identity path)" : "trained weights";
+    if (photon_hierarchy_applied())
+        return "PHOTON: on / chunk " + std::to_string(ch) + " / sidecar width " + std::to_string(want.width) +
+               " rank " + std::to_string(want.rank) + " (" + which + ")";
+    return "PHOTON: sidecar loaded; hierarchy NOT applied yet (decoding runs as a plain GGUF) - chunk " +
+           std::to_string(ch) + " prefix " + std::to_string(pr) + ", sidecar width " +
+           std::to_string(want.width) + " rank " + std::to_string(want.rank) + " (" + which + ")";
+}
+
 std::string sidecar_report(const GgufFile& g) {
     std::string s;
     const char* const keys[] = {"general.architecture", "photon.chunk_size", "photon.prefix_tokens", "photon.rank",

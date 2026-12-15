@@ -58,11 +58,11 @@ hierarchy *sidecar* bolted onto an already trained GGUF model, read from a `.pho
 `c80c754c9`, `fa59eb4da`):
 
 - the `.photon` v1 container reader and the HierGen sidecar checks
-  ([`engine/src/photon/`](engine/src/photon), the shared `strata_photon` target, 19 CPU checks in
+  ([`engine/src/photon/`](engine/src/photon), the shared `strata_photon` target, 25 CPU checks in
   [`photon_sidecar_test`](engine/tests/photon/photon_sidecar_test.cpp)), and the `--photon off|on|<file>` switch in
   all three programs above;
 - the same container layout read in Python
-  ([`terminal/strata_control/photon_container.py`](terminal/strata_control/photon_container.py), 19 checks in
+  ([`terminal/strata_control/photon_container.py`](terminal/strata_control/photon_container.py), 25 checks in
   [`test_photon_container.py`](terminal/tests/terminal/test_photon_container.py)) and a `setup.py --photon FILE_OR_URL`
   that reads a container's header — the model, the sidecar, the family its `runtime.source` names, the hierarchy's
   chunk / prefix / tail (`setup.py`'s `photon_read()`);
@@ -83,6 +83,21 @@ hierarchy *sidecar* bolted onto an already trained GGUF model, read from a `.pho
 
 **Not done**: Phases B and later — hierarchical prefill, the top-down decoder, the generation loop and the server
 wiring — in every program. The on-card `--photon off` identity test is planned for once the hierarchy runs.
+
+**What a run says at start-up.** While the hierarchy is not in, a PHOTON run ends its start-up report with one line,
+written by `photon_start_line()` in [`engine/src/photon/photon_sidecar.cpp`](engine/src/photon/photon_sidecar.cpp) and
+printed by all three programs:
+
+```
+PHOTON: sidecar loaded; hierarchy NOT applied yet (decoding runs as a plain GGUF) - chunk 64 prefix 4, sidecar width
+32 rank 16 (trained weights)
+```
+
+so nobody reads `--photon <file>` as a claim that the hierarchy ran. From the commit where it runs,
+`photon_hierarchy_applied()` (in [`engine/include/strata/photon/photon_sidecar.hpp`](engine/include/strata/photon/photon_sidecar.hpp))
+turns and the same line becomes `PHOTON: on / chunk 64 / sidecar width 32 rank 16 (trained weights)` — the switch and
+the text live in one place, and the sentence is checked by `photon_sidecar_test`. A container without a sidecar member
+has no geometry to report and says so instead.
 
 **The order this work is going in** (the owner's, 2026-12-14): (1) `setup.py` reads a `.photon`, downloads it, checks
 each member's SHA-256, saves the members and records the sidecar's path — **done** on the command line

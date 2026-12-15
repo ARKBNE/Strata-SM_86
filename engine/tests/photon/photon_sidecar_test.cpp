@@ -212,6 +212,29 @@ int main(int argc, char** argv) {
             check(std::fabs(sum - 1.0) < 1e-4, "chunk_weights sum to 1");
             check(got.chunk_down.size() == width * 4 * rank && got.converter_up.size() == rank * width * prefix,
                   "the tensor sizes match their shapes");
+
+            // The one start-up line of a PHOTON run (docs/photon-investigation.md §3.5.4, the owner's item 2).  It is
+            // the line every program prints, so the sentence is checked here rather than in a program's test: while
+            // the hierarchy does not run it says so plainly, and it never claims a number the sidecar does not have.
+            const std::string line = photon_start_line(got, 64, 4);
+            std::printf("  start line: %s\n", line.c_str());
+            check(line.find("PHOTON: sidecar loaded; hierarchy NOT applied yet") == 0,
+                  "the start-up line says the hierarchy is not applied yet");
+            check(line.find("plain GGUF") != std::string::npos, "the start-up line says what runs instead");
+            check(line.find("width " + std::to_string(width)) != std::string::npos &&
+                      line.find("rank " + std::to_string(rank)) != std::string::npos &&
+                      line.find("chunk " + std::to_string(got.chunk)) != std::string::npos &&
+                      line.find("prefix " + std::string("4")) != std::string::npos,
+                  "the start-up line carries the sidecar's own figures");
+            check(line.find("trained weights") != std::string::npos, "the start-up line names the weights it read");
+            check(photon_hierarchy_applied() == false, "the hierarchy is off until Phases B and later");
+            {   // a container whose hierarchy block is empty falls back to the sidecar's own chunk / prefix
+                SidecarTensors bare = got;
+                bare.width = 8; bare.rank = 4; bare.chunk = 64; bare.prefix = 4;
+                const std::string l2 = photon_start_line(bare, 0, 0);
+                check(l2.find("chunk 64") != std::string::npos && l2.find("prefix 4") != std::string::npos,
+                      "the line falls back to the sidecar's chunk and prefix");
+            }
         } catch (const std::exception& e) {
             std::printf("  exception: %s\n", e.what()); std::fflush(stdout);
             ++g_fail;

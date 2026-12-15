@@ -1406,10 +1406,10 @@ int main(int argc, char** argv) {
 
     // PHOTON (docs/photon-investigation.md §3.5.4): `--photon off` and the absent flag take the untouched
     // path and print nothing.  A container is opened, its sidecar checked and the whole thing reported
-    // before the model is loaded, the way the `strata` program does it.  The hierarchy runs from Phase B
-    // on, so the report ends with that fact rather than with a number.  It sits with the other read-only
-    // commands: the report needs no card and no model, so `--info` and `--selfcheck` answer the same way
-    // with or without a container.
+    // before the model is loaded, the way the `strata` program does it, and the run ends with the one
+    // start-up line of `photon_start_line()`: "hierarchy NOT applied yet" until Phases B and later make it
+    // "PHOTON: on / chunk / sidecar".  It sits with the other read-only commands: the report needs no card
+    // and no model, so `--info` and `--selfcheck` answer the same way with or without a container.
     if (photon_state == 2) {
         strata::photon::PhotonFile pf;
         std::string perr;
@@ -1435,9 +1435,9 @@ int main(int argc, char** argv) {
                 if (!out) { fprintf(stderr, "strata-inkling: photon: cannot write %s\n", sidecar_path.c_str()); return 2; }
                 out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
             }
+            strata::photon::SidecarTensors want;      // the one start-up line below reports from it
             try {
                 strata::GgufFile g(sidecar_path);
-                strata::photon::SidecarTensors want;
                 std::string cerr;
                 const std::string why = strata::photon::check_sidecar(g, want, cerr);
                 if (!why.empty()) { fprintf(stderr, "strata-inkling: photon: %s\n", why.c_str()); return 2; }
@@ -1455,9 +1455,16 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "strata-inkling: photon: %s: %s\n", sidecar_path.c_str(), e.what());
                 return 2;
             }
+            // The one start-up line of a PHOTON run (docs §3.5.4, the owner's item 2): until the hierarchy runs it
+            // says so plainly, and `photon_hierarchy_applied()` in photon_sidecar.hpp is the single switch that
+            // turns it into "PHOTON: on / chunk / sidecar".  A container without a sidecar member has no geometry
+            // to report and keeps the note it had.
+            printf("strata-inkling: %s\n",
+                   strata::photon::photon_start_line(want, pf.hierarchy().chunk_size, pf.hierarchy().prefix_tokens).c_str());
+        } else {
+            fprintf(stderr, "strata-inkling: note: --photon reads the container; it has no sidecar member, so there "
+                            "is no hierarchy to apply (docs/photon-investigation.md)\n");
         }
-        fprintf(stderr, "strata-inkling: note: --photon reads the container and checks the sidecar; the "
-                        "hierarchy runs from Phase B onwards (docs/photon-investigation.md)\n");
     } else if (photon_state == 3) {
         fprintf(stderr, "strata-inkling: note: --photon on needs a container (--photon <file.photon>); "
                         "running the plain path until one is given\n");
