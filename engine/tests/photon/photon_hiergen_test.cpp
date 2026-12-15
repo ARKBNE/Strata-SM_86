@@ -5,14 +5,21 @@
 // geometry has to come from the sidecar in every case - no model value is written down in the PHOTON code
 // (docs/photon-investigation.md §3.5.5).
 //
-//   photon_hiergen_test [--dir DIR] [--topk N]
+//   photon_hiergen_test [--dir DIR] [--topk N] [--out DIR] [--python EXE]
 //
 // `--dir` names a folder `photon_hiergen_ref.py gen` wrote (`sidecar.gguf`, `tokens.i32`, `embeddings.f32`,
 // `expected.json`, `manifest.json`) and every intermediate of it is compared.  With no argument the test runs the
-// three cases of condition C from the folders named below, and reports a case whose data is not there as a **skip**
-// with the command that would produce it: a comparison that never ran is not a comparison that passed.  Nothing
-// here needs a GPU.
+// cases of condition C - the list the reference itself prints with `--list`, not a copy kept here - and reports a
+// case whose data is not there as a **skip** with the command that would produce it: a comparison that never ran is
+// not a comparison that passed.  Nothing here needs a GPU.
 //
+// `--out DIR` is where the reference's own data is generated when the folder is not there yet (`engine/CMakeLists.txt`
+// passes the build folder's `photon_test/`, so `ctest` produces it and nothing lands in the repository root).  The
+// default is the process's temporary folder, which is why running from the repository root leaves nothing behind.
+// `--python EXE` is the interpreter; CMake hands the one it probed for NumPy (`STRATA_PHOTON_PYTHON`), and the
+// fallback is `python` on the PATH.
+//
+// The reference's table (its `--list`) names, for the three cases of condition C:
 //   ref-q4        a random sidecar at the Qwen4 shape    (width 2048, rank 16, chunk 64, prefix 4, tail 16)
 //   ref-ink       a random sidecar at the Inkling shape  (width 2304, rank 64, chunk 512, prefix 16, tail 128)
 //   ref-real-ink  the real Inkling sidecar, out of a container whose hierarchy member is a sidecar
@@ -20,9 +27,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <random>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -46,11 +55,31 @@ static void skip(const std::string& what) {
     ++g_skip;
 }
 
+/// The folder this repository keeps its reference in, as `engine/CMakeLists.txt` defines it.  A hand run without
+/// that definition falls back to the path relative to the checkout.
+#ifndef STRATA_PHOTON_REF
+#define STRATA_PHOTON_REF "engine/tests/photon"
+#endif
+
+/// The interpreter that can run the reference (NumPy), as CMake probed it.  Empty means "take `python` from PATH".
+#ifndef STRATA_PHOTON_PYTHON
+#define STRATA_PHOTON_PYTHON ""
+#endif
+
 /// A file is where the program says it is, whatever the spelling: `ref-q4/manifest.json` and `./ref-q4/manifest.json`
 /// are the same file, and an `ifstream` on the first name opens it.
 static bool has_file(const std::string& path) {
     std::ifstream f(path);
     return static_cast<bool>(f);
+}
+
+static bool read_text(const std::string& path, std::string& out) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    std::ostringstream all;
+    all << f.rdbuf();
+    out = all.str();
+    return true;
 }
 
 // ---- the files the reference writes ----
@@ -476,25 +505,168 @@ static void compare_case(const Case& c) {
     check(c.tail == tail, c.name + " tail_tokens");
 }
 
-/// Where a case's data is: the folder named on the command line, the case's own name, or the same name under the
-/// build folder `gen` writes to.  The first one that holds a `manifest.json` wins.
-static std::string case_dir(const std::string& named, const std::string& name) {
+/// The cases of condition C: the folder each one's data goes in, and the arguments that generate it.  Both come from
+/// the reference's own file (`photon_hiergen_ref.py --list`), so this test and the generator cannot disagree about
+/// which shapes are compared.  An empty list means the table could not be read, and then every case is a stated skip.
+struct RefCase {
+    std::string name;
+    std::vector<std::string> args;
+};
+
+static std::string ref_script() { return std::string(STRATA_PHOTON_REF) + "/photon_hiergen_ref.py"; }
+
+/// The two files the generator's own run needs: a batch file holding the command and the file its output goes to,
+/// both in the process's temporary folder.  The names belong to this program, so two runs of it cannot collide.
+static std::string ref_scratch(const std::string& what) {
+    return (std::filesystem::temp_directory_path() / ("strata_photon_" + what)).string();
+}
+
+/// One value for a batch file's `set "NAME=<value>"` line, the way cmd wants it: a backslash in front of a closing
+/// quote doubles it (cmd's own rule), so a Windows folder path - handed with forward slashes, which CreateProcess
+/// accepts - and a value with a space both survive.  A value holding a quote is the one thing this cannot express,
+/// and none of the reference's arguments has one.
+static std::string bat_arg(const std::string& value) {
+    std::string out;
+    size_t run = 0;
+    for (const char c : value) {
+        if (c == '\\') {
+            ++run;
+            continue;
+        }
+        if (c == '"') out.append(run + 1, '\\');
+        else out.append(run, '\\');
+        run = 0;
+        out += c;
+    }
+    out.append(run, '\\');
+    return out;
+}
+
+/// Run `photon_hiergen_ref.py <argv...>` and read what it printed.  The command is written to a batch file in the
+/// temporary folder and that file is run: `system()` from a console program on Windows did not pass a quoted command
+/// line to Python intact (`'python" "C:' is not recognized`) while the same command in a .bat ran, so the quoting
+/// belongs to the batch file and not to the shell.  The interpreter, the script and the output file are batch
+/// variables; every argument of `argv` stands quoted where it is, so a path with a space is one argument and no
+/// argument can be swallowed by the quoting of the line around it.  `printed` holds what the generator wrote;
+/// False with `why` set means the case is a stated skip, not a failure.
+static bool ref_run(const std::string& tag, const std::vector<std::string>& argv, const std::string& python,
+                    std::string& printed, std::string& why) {
+    const std::string bat = ref_scratch(tag + ".bat");
+    const std::string log = ref_scratch(tag + ".log");
+    std::string line = "\"%PY%\" \"%REF%\"";
+    for (const std::string& a : argv) line += " \"" + a + "\"";
+    {
+        std::ofstream f(bat, std::ios::binary);
+        if (!f) { why = bat + ": could not be written"; return false; }
+        f << "@echo off\r\n";
+        f << "set \"PY=" << bat_arg(python) << "\"\r\n";
+        f << "set \"REF=" << bat_arg(ref_script()) << "\"\r\n";
+        f << "set \"LOG=" << bat_arg(log) << "\"\r\n";
+        f << line << " > \"%LOG%\" 2>&1\r\n";
+        f << "exit /b %ERRORLEVEL%\r\n";
+    }
+    // The batch file is kept when the run failed: the skip below names the file it was run through, so whoever reads
+    // that skip can run the very file and see what the generator said.
+    const int rcv = std::system(("call \"" + bat + "\"").c_str());
+    const bool have = read_text(log, printed);
+    std::error_code ec;
+    if (rcv == 0) std::filesystem::remove(std::filesystem::path(bat), ec);
+    std::filesystem::remove(std::filesystem::path(log), ec);
+    if (rcv != 0) {
+        why = "photon_hiergen_ref.py " + tag + " exited " + std::to_string(rcv) + " (run through " + bat + ")"
+              + (have && !printed.empty() ? " - it said: " + printed : std::string());
+        return false;
+    }
+    return true;
+}
+
+/// The case table (`--list`) and a case's own data (`gen`), the two runs of this file that are not a comparison.  The
+/// tag is the file the batch file is written under; `argv` is what the reference is asked for, `--out` included.
+static bool ref_list(std::string& table, std::string& why, const std::string& python) {
+    return ref_run("list", {"gen", "--list"}, python, table, why);
+}
+
+static bool ref_generate(const std::string& tag, const std::vector<std::string>& argv, const std::string& python,
+                         std::string& printed, std::string& why) {
+    return ref_run(tag, argv, python, printed, why);
+}
+
+/// Read the reference's case table: one line per case, `name<TAB>argument<TAB>...`.  A missing script, an interpreter
+/// without NumPy or a table that names nothing gives an empty list rather than an error, and the run reports it as a
+/// skip - one stated skip instead of three cases that never ran.
+static std::vector<RefCase> read_cases(const std::string& python, std::string& err) {
+    std::vector<RefCase> cases;
+    if (!std::filesystem::exists(ref_script())) {
+        err = STRATA_PHOTON_REF ": no photon_hiergen_ref.py";
+        return cases;
+    }
+    std::string table;
+    if (!ref_list(table, err, python)) return cases;
+    size_t at = 0;
+    while (at < table.size()) {
+        const size_t nl = table.find('\n', at);
+        std::string line = table.substr(at, nl == std::string::npos ? std::string::npos : nl - at);
+        at = (nl == std::string::npos) ? table.size() : nl + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        RefCase rc;
+        size_t from = 0;
+        bool first = true;
+        while (from <= line.size()) {
+            const size_t tab = line.find('\t', from);
+            const std::string field = line.substr(from, tab == std::string::npos ? std::string::npos : tab - from);
+            if (field.empty() && (tab == std::string::npos || tab + 1 >= line.size())) break;
+            if (first) { rc.name = field; first = false; } else { rc.args.push_back(field); }
+            if (tab == std::string::npos) break;
+            from = tab + 1;
+        }
+        if (!rc.name.empty()) cases.push_back(rc);
+    }
+    if (cases.empty() && err.empty()) err = "the generator named no case";
+    return cases;
+}
+
+/// Where the reference's data lives: `--dir` when one was named, the case's own name, otherwise the same name under
+/// `--out` (the build folder, when CMake passes one) and finally this process's temporary folder - so a run from
+/// anywhere writes into one folder and never beside the sources.
+static std::string case_dir(const std::string& named, const std::string& name, const std::string& out) {
     if (!named.empty()) return named;
-    const std::string here = name;
-    const std::string built = "build/photon-hier/" + name;
-    return has_file(here + "/manifest.json") ? here : built;
+    if (has_file(name + "/manifest.json")) return name;
+    if (!out.empty()) return out + "/" + name;
+    return (std::filesystem::temp_directory_path() / ("strata_photon_" + name)).string();
+}
+
+/// One case that has no data yet: `photon_hiergen_ref.py gen` writes it, then the comparison runs on it.  The
+/// generator is this repository's own file, run with the Python that CMake found (`Python3_EXECUTABLE`) through the
+/// same batch file `ref_run` writes, and its output is what the test compares - so the case is generated, never pasted.
+static bool generate(const RefCase& rc, const std::string& dir, const std::string& python, std::string& err) {
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);   // the folder can already be there (a second run)
+    if (ec) { err = dir + ": " + ec.message(); return false; }
+    if (!std::filesystem::exists(ref_script())) {
+        err = STRATA_PHOTON_REF ": no photon_hiergen_ref.py";
+        return false;
+    }
+    std::vector<std::string> argv = {"gen", "--out", dir};
+    argv.insert(argv.end(), rc.args.begin(), rc.args.end());
+    std::string said;
+    if (!ref_generate("gen-" + rc.name, argv, python, said, err)) return false;
+    return has_file(dir + "/manifest.json") && has_file(dir + "/expected.json");
 }
 
 int main(int argc, char** argv) {
-    std::string named;
+    std::string named, out, python;
     uint64_t topk = 8;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--dir") && i + 1 < argc) named = argv[++i];
         else if (!std::strcmp(argv[i], "--topk") && i + 1 < argc) topk = static_cast<uint64_t>(std::stoul(argv[++i]));
-        else { std::printf("usage: photon_hiergen_test [--dir DIR] [--topk N]\n"); return 2; }
+        else if (!std::strcmp(argv[i], "--out") && i + 1 < argc) out = argv[++i];
+        else if (!std::strcmp(argv[i], "--python") && i + 1 < argc) python = argv[++i];
+        else { std::printf("usage: photon_hiergen_test [--dir DIR] [--topk N] [--out DIR] [--python EXE]\n"); return 2; }
     }
+    if (python.empty()) python = STRATA_PHOTON_PYTHON;
+    if (python.empty()) python = "python";
     if (!named.empty()) {
-        const std::string dir = case_dir(named, "");
+        const std::string dir = case_dir(named, "", out);
         Case c;
         std::string err;
         if (!run_case(dir, topk, c, err)) {
@@ -508,18 +680,34 @@ int main(int argc, char** argv) {
         std::printf("photon_hiergen_test: %d failed, %d skipped\n", g_fail, g_skip);
         return g_fail ? 1 : 0;
     }
-    // The three cases of condition C, from the folders the acceptance script names.
-    const char* const names[] = {"ref-q4", "ref-ink", "ref-real-ink"};
-    for (const char* n : names) {
-        Case c;
-        std::string err;
-        const std::string dir = case_dir("", n);
-        if (run_case(dir, topk, c, err)) {
-            compare_case(c);
-        } else {
-            skip(std::string(n) + ": " + err + " - write it with "
-                                             "python engine/tests/photon/photon_hiergen_ref.py gen --out " +
-                 (dir == std::string(n) ? dir : "build/photon-hier/" + std::string(n)));
+    // The cases of condition C, in the reference's own table.  A case without data is generated into `--out` and
+    // compared in the same run, so `ctest` needs nothing prepared by hand.
+    std::string why;
+    const std::vector<RefCase> cases = read_cases(python, why);
+    if (cases.empty()) {
+        skip(std::string("the reference's cases: ") + why);
+    } else {
+        for (const RefCase& rc : cases) {
+            const std::string dir = case_dir("", rc.name, out);
+            Case c;
+            std::string err;
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                if (run_case(dir, topk, c, err)) break;
+                if (attempt == 0) {          // no data yet: write it, then read it again
+                    std::printf("  %s: generating into %s\n", rc.name.c_str(), dir.c_str());
+                    if (!generate(rc, dir, python, err)) break;
+                }
+            }
+            if (!c.chunks.empty()) {
+                compare_case(c);
+                std::printf("  %s: %llu chunks, ctx rms %.6f, lat rms %.6f\n", rc.name.c_str(),
+                            static_cast<unsigned long long>(c.chunks.size()),
+                            c.ctx.empty() ? 0.0 : c.ctx[0], c.lat_rms);
+            } else {
+                std::string cmd = std::string(python) + " " + ref_script() + " gen --out " + dir;
+                for (const std::string& a : rc.args) cmd += " " + a;
+                skip(rc.name + ": " + (err.empty() ? "no data" : err) + " - write it with " + cmd);
+            }
         }
     }
     std::printf("photon_hiergen_test: %d failed, %d skipped\n", g_fail, g_skip);

@@ -378,10 +378,27 @@ def write_all(sc: dict, out: Path, tokens: np.ndarray, groups: int) -> None:
     (out / "manifest.json").write_text(json.dumps(manifest, indent=1), encoding="utf-8")
 
 
-def main() -> int:
+#: The three cases of acceptance condition C (`docs/photon-acceptance.md`): the folder the data is written to, and
+#: the arguments that generate it.  They live here - in the reference's own file - and the C++ parity test reads the
+#: same table with `--list`, so the two sides cannot drift apart over which shapes are compared.
+CASES = (
+    ("ref-q4", ("--width", "2048", "--rank", "16", "--chunk", "64", "--prefix", "4", "--tail", "16",
+                "--tokens", "320")),
+    ("ref-ink", ("--width", "2304", "--rank", "64", "--chunk", "512", "--prefix", "16", "--tail", "128",
+                 "--tokens", "2048")),
+    ("ref-real-ink", ("--real", "--tokens", "320")),
+)
+
+
+def parser() -> argparse.ArgumentParser:
+    """The command line: `gen` with one case's arguments, `selftest`, `--all` for every case, `--list` for the C++ test."""
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("what", choices=("gen", "selftest"))
     p.add_argument("--out", default="photon_ref")
+    p.add_argument("--all", action="store_true",
+                   help="write every case of condition C, each into <out>/<its own folder> (CMake's fixture)")
+    p.add_argument("--list", action="store_true",
+                   help="print the cases as 'name<TAB>argument<TAB>...' and stop (what the C++ test reads)")
     p.add_argument("--seed", type=int, default=12345)
     p.add_argument("--width", type=int, default=64)
     p.add_argument("--rank", type=int, default=4)
@@ -392,7 +409,31 @@ def main() -> int:
     p.add_argument("--tokens", type=int, default=48)
     p.add_argument("--groups", type=int, default=4)
     p.add_argument("--real", action="store_true", help="the real model's shape (2048 / 16 / 64 / 4 / 16)")
+    return p
+
+
+def write_case(p: argparse.ArgumentParser, argv: list, out: Path, seed: int, steps: int, groups: int) -> int:
+    """One case's data into `out`, from `argv` (that case's own arguments, exactly as they were on the command line)."""
+    a = p.parse_args(["gen"] + list(argv) + ["--seed", str(seed), "--steps", str(steps),
+                                             "--groups", str(groups), "--out", str(out)])
+    if a.real:
+        a.width, a.rank, a.chunk, a.prefix, a.tail = (REAL["width"], REAL["rank"], REAL["chunk"], REAL["prefix"],
+                                                      REAL["tail"])
+    sc = make_sidecar(a.width, a.rank, a.chunk, a.prefix, a.tail, a.steps, a.seed)
+    ids = np.random.default_rng(a.seed).integers(0, 1000, size=a.tokens, dtype=np.int32)
+    write_all(sc, out, ids, groups)
+    print(f"wrote {out}: {a.width} x {a.rank}, chunk {a.chunk}, prefix {a.prefix}, tail {a.tail}, "
+          f"seed {a.seed}, {a.tokens} tokens, {groups} groups")
+    return 0
+
+
+def main() -> int:
+    p = parser()
     a = p.parse_args()
+    if a.list:
+        for name, args in CASES:
+            print(name + "\t" + "\t".join(args))
+        return 0
 
     if a.what == "selftest":
         ok = 0
@@ -432,15 +473,12 @@ def main() -> int:
         print(f"selftest: {ok} / {ok} checks passed")
         return 0
 
-    if a.real:
-        a.width, a.rank, a.chunk, a.prefix, a.tail = (REAL["width"], REAL["rank"], REAL["chunk"], REAL["prefix"],
-                                                      REAL["tail"])
-    sc = make_sidecar(a.width, a.rank, a.chunk, a.prefix, a.tail, a.steps, a.seed)
-    ids = np.random.default_rng(a.seed).integers(0, 1000, size=a.tokens, dtype=np.int32)
-    write_all(sc, Path(a.out), ids, a.groups)
-    print(f"wrote {a.out}: {a.width} x {a.rank}, chunk {a.chunk}, prefix {a.prefix}, tail {a.tail}, "
-          f"seed {a.seed}, {a.tokens} tokens, {a.groups} groups")
-    return 0
+    if a.all:
+        for name, args in CASES:
+            if write_case(p, list(args), Path(a.out) / name, a.seed, a.steps, a.groups):
+                return 1
+        return 0
+    return write_case(p, sys.argv[1:], Path(a.out), a.seed, a.steps, a.groups)
 
 
 if __name__ == "__main__":

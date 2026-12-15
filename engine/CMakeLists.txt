@@ -1106,20 +1106,105 @@ if(STRATA_BUILD_TESTS AND NOT TARGET strata_photon)
     target_link_libraries(strata_photon PUBLIC strata_warnings)
   endif()
 endif()
-if(STRATA_BUILD_TESTS AND TARGET strata_photon AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/photon/photon_sidecar_test.cpp")
+# Both PHOTON tests write their own files (a container, a sidecar, the reference's expected data) and they write them
+# under the build folder, never beside the sources: `photon_test/` is created here and passed as `--out` / `--dir`.
+# The temporary folder is the fallback a hand run takes, so a run from the repository root leaves nothing in it.
+set(_photon_tests "${CMAKE_CURRENT_SOURCE_DIR}/tests/photon")
+set(_photon_scratch "${CMAKE_CURRENT_BINARY_DIR}/photon_test")
+file(MAKE_DIRECTORY "${_photon_scratch}")
+# The reference is a NumPy program, so the interpreter that can run it is probed the way `iq_parity`'s fixture
+# generator's is (`cmake/strata_gpu_engine.cmake`): the configured Python, the setup's .venv, the system python3,
+# then `-DPHOTON_REF_PYTHON=...` outright.  Without one the parity test says what it skipped instead of failing.
+if(STRATA_BUILD_TESTS AND TARGET strata_photon AND EXISTS "${_photon_tests}/photon_hiergen_ref.py")
+  find_package(Python3 COMPONENTS Interpreter QUIET)
+  set(_photon_python "")
+  set(_photon_candidates "")
+  if(PHOTON_REF_PYTHON)
+    list(APPEND _photon_candidates ${PHOTON_REF_PYTHON})
+  else()
+    if(Python3_Interpreter_FOUND)
+      list(APPEND _photon_candidates ${Python3_EXECUTABLE})
+    endif()
+    # The configured interpreter, the repository's own venvs (`engine/.venv`, then the `terminal/.venv` setup.py
+    # makes), then the names on the PATH - the same order `iq_parity`'s probe uses.  Every candidate is asked about
+    # before the search gives up, so a PC whose configured Python has no NumPy finds the one that does.
+    list(APPEND _photon_candidates "${CMAKE_CURRENT_SOURCE_DIR}/.venv/bin/python"
+                                "${CMAKE_CURRENT_SOURCE_DIR}/.venv/Scripts/python.exe"
+                                "${CMAKE_CURRENT_SOURCE_DIR}/../terminal/.venv/Scripts/python.exe"
+                                "${CMAKE_CURRENT_SOURCE_DIR}/../terminal/.venv/bin/python"
+                                python3
+                                python)
+  endif()
+  if(PHOTON_REF_PYTHON)
+    message(STATUS "strata photon: -DPHOTON_REF_PYTHON=${PHOTON_REF_PYTHON} was given; only that one is probed")
+  endif()
+  # The answer of every candidate is recorded, so a configure says which interpreter was tried and what the last one
+  # answered.  Only `RESULT_VARIABLE` is used: an `execute_process` of a console program on Windows does not always
+  # put its output in a file or in a captured pipe, and then every interpreter looks missing.
+  set(_photon_probe_log "")
+  foreach(_cand IN LISTS _photon_candidates)
+    if(_cand STREQUAL "")
+      continue()
+    endif()
+    # The script is written to a file and handed by path.  `-c "import numpy"` reaches MSBuild's argument vector with
+    # the quotes glued to the text, so every candidate failed and the probe read as "this machine has no Python"; a
+    # file cannot be mis-split, and the answer it gives is the one the reference itself needs.
+    file(WRITE "${_photon_scratch}/probe-numpy.py" "import numpy\nprint(numpy.__version__)\n")
+    execute_process(COMMAND ${_cand} "${_photon_scratch}/probe-numpy.py"
+                    OUTPUT_QUIET ERROR_QUIET RESULT_VARIABLE _photon_probe)
+    string(STRIP "${_photon_probe}" _photon_probe_s)
+    string(REPLACE ";" " " _photon_cand_s "${_cand}")
+    list(APPEND _photon_probe_log "${_photon_cand_s} -> ${_photon_probe_s}")
+    if(_photon_probe EQUAL 0)
+      set(_photon_python "${_cand}")
+      break()
+    endif()
+  endforeach()
+  if(_photon_python STREQUAL "")
+    string(REPLACE ";" "; " _photon_tried "${_photon_probe_log}")
+    message(STATUS "strata photon: no interpreter with numpy was found (tried ${_photon_tried}) - the parity test "
+                   "generates nothing and states its skips; -DPHOTON_REF_PYTHON=<python with numpy> names one")
+  else()
+    message(STATUS "strata photon: the reference's interpreter is '${_photon_python}'")
+  endif()
+endif()
+if(STRATA_BUILD_TESTS AND TARGET strata_photon AND EXISTS "${_photon_tests}/photon_sidecar_test.cpp")
   enable_testing()
   add_executable(photon_sidecar_test tests/photon/photon_sidecar_test.cpp)
   target_link_libraries(photon_sidecar_test PRIVATE strata_photon)
-  add_test(NAME photon_sidecar_test COMMAND photon_sidecar_test)
+  add_test(NAME photon_sidecar_test WORKING_DIRECTORY "${_photon_scratch}"
+           COMMAND photon_sidecar_test --dir "${_photon_scratch}")
 endif()
 # The hierarchy's parity test against Step B0's reference (docs/photon-acceptance.md condition C).  It reads the
-# data `engine/tests/photon/photon_hiergen_ref.py gen` wrote and compares every intermediate; without a `--dir` it
-# runs the cases whose data it can build itself and says what it skipped.
-if(STRATA_BUILD_TESTS AND TARGET strata_photon AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/photon/photon_hiergen_test.cpp")
+# data `engine/tests/photon/photon_hiergen_ref.py gen` wrote and compares every intermediate; a case whose folder is
+# not there yet is generated into `--out` by the Python this configure found, and a case that still cannot run is a
+# stated skip - a comparison that never ran is not a comparison that passed.
+if(STRATA_BUILD_TESTS AND TARGET strata_photon AND EXISTS "${_photon_tests}/photon_hiergen_test.cpp")
   enable_testing()
   add_executable(photon_hiergen_test tests/photon/photon_hiergen_test.cpp)
   target_link_libraries(photon_hiergen_test PRIVATE strata_photon)
-  add_test(NAME photon_hiergen_test COMMAND photon_hiergen_test)
+  target_compile_definitions(photon_hiergen_test PRIVATE
+    STRATA_PHOTON_REF="${_photon_tests}")
+  if(NOT _photon_python STREQUAL "")
+    target_compile_definitions(photon_hiergen_test PRIVATE STRATA_PHOTON_PYTHON="${_photon_python}")
+  endif()
+  # `WORKING_DIRECTORY` is the build folder, not the repository root: the reference's `--out` folders are written
+  # beside the test, so a hand run of the executable from a checkout leaves nothing in that checkout.
+  add_test(NAME photon_hiergen_test WORKING_DIRECTORY "${_photon_scratch}"
+           COMMAND photon_hiergen_test --out "${_photon_scratch}" --topk 8)
+  set_tests_properties(photon_hiergen_test PROPERTIES TIMEOUT 1800)
+  if(NOT _photon_python STREQUAL "")
+    # Generation is a separate CTest fixture, in the `iq_parity_fixtures` manner: the generator runs once, its
+    # failure is reported as a failure, and the comparison test reads what it wrote.  SKIP_RETURN_CODE 3 keeps
+    # "no interpreter with numpy" a stated skip instead of a red check.
+    add_test(NAME photon_hiergen_ref_fixtures
+             COMMAND ${_photon_python} ${_photon_tests}/photon_hiergen_ref.py gen
+                     --out ${_photon_scratch} --all)
+    set_tests_properties(photon_hiergen_ref_fixtures PROPERTIES
+      FIXTURES_SETUP photon_hiergen_data SKIP_RETURN_CODE 3)
+    set_tests_properties(photon_hiergen_test PROPERTIES
+      FIXTURES_REQUIRED photon_hiergen_data SKIP_RETURN_CODE 3)
+  endif()
 endif()
 
 # What this configure registered, so a missing capability is a stated skip (tools/check prints this line too).

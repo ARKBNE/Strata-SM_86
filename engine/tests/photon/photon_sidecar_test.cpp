@@ -9,9 +9,15 @@
 // Without an argument the test builds a container in memory from a synthetic sidecar (a fixed seed, non-zero
 // weights - the published one is all zeros and would hide a transposed shape) and reads it back.  With a path it
 // also reads that file and reports what is in it.  Nothing here needs a GPU.
+//
+// The container and the sidecars are written into the process's temporary folder, as the other engine tests do
+// (`tests/core/gguf_split_test.cpp` and the rest): a run from the repository root leaves nothing in it, and two
+// runs at the same time do not share one file name.  `--dir DIR` writes them in `DIR` instead - that is the build
+// folder's `photon_test/`, which is what `engine/CMakeLists.txt` passes.
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <random>
 #include <string>
@@ -28,6 +34,26 @@ static void check(bool ok, const std::string& what) {
     std::printf("  %s %s\n", ok ? "ok  " : "FAIL", what.c_str());
     std::fflush(stdout);
     if (!ok) ++g_fail;
+}
+
+namespace fs = std::filesystem;
+
+/// Where the test's own files go: `--dir DIR` when it was given (a build folder), the process's temporary folder
+/// otherwise, in one folder of its own so a run cannot collide with another program's scratch.
+static fs::path scratch_dir() {
+    return fs::temp_directory_path() / "strata_photon_sidecar_test";
+}
+
+static void use_dir(const fs::path& dir) {
+    fs::create_directories(dir);
+}
+
+/// Writes `bytes` to `dir / name` and returns the path as a string, the way the readers take one.
+static std::string write_bytes(const fs::path& dir, const char* name, const std::vector<uint8_t>& bytes) {
+    const fs::path p = dir / name;
+    std::ofstream f(p, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    return p.string();
 }
 
 // ---- writing a container the way the format does ----
@@ -75,7 +101,7 @@ static std::vector<uint8_t> gguf_of(const std::vector<std::pair<std::string, std
     // The size of the header is counted while the header is written, so the payload can be placed at the
     // aligned boundary that follows it: `pad_to` moves the cursor, it does not reserve anything.
     const uint64_t align = 32;
-    Writer w(4 + 4 + 8 + 8 + 1 << 20);
+    Writer w((4 + 4 + 8 + 8 + 1) << 20);
     w.bytes("GGUF", 4);
     w.u32(3);                                           // version (u32, like gguf-py and this reader)
     w.u64(tensors.size());                              // n_tensors
@@ -134,6 +160,17 @@ static std::vector<uint8_t> gguf_of(const std::vector<std::pair<std::string, std
 int main(int argc, char** argv) {
     const uint64_t width = 32, rank = 16, chunk = 64, prefix = 4;
 
+    // Arguments: `--dir DIR` (where this test's files go) and, as the rest of the test takes them, one `.photon`
+    // that is read and reported as well.
+    fs::path dir = scratch_dir();
+    std::string real;
+    for (int i = 1; i < argc; ++i) {
+        if (!std::strcmp(argv[i], "--dir") && i + 1 < argc) dir = argv[++i];
+        else if (argv[i][0] == '-') { std::printf("usage: photon_sidecar_test [--dir DIR] [<a .photon>]\n"); return 2; }
+        else real = argv[i];
+    }
+    use_dir(dir);
+
     // The sidecar of the real model: the same shapes and settings (chunk 64, prefix 4, rank 16, tail 16,
     // steps 8) and the same tensor set.  The values are random, not zero.
     std::vector<std::pair<std::string, std::vector<uint64_t>>> tensors = {
@@ -168,11 +205,7 @@ int main(int argc, char** argv) {
     bundle.insert(bundle.end(), 16, 0);                        // base.gguf at payload offset 0
     bundle.insert(bundle.end(), sidecar.begin(), sidecar.end());  // hierarchy.gguf at payload offset 16
 
-    const char* tmp = "photon_test_bundle.photon";
-    {
-        std::ofstream f(tmp, std::ios::binary);
-        f.write(reinterpret_cast<const char*>(bundle.data()), static_cast<std::streamsize>(bundle.size()));
-    }
+    const std::string tmp = write_bytes(dir, "photon_test_bundle.photon", bundle);
 
     PhotonFile pf;
     std::string err;
@@ -192,11 +225,7 @@ int main(int argc, char** argv) {
 
     // 2. the sidecar's own checks, through the GGUF reader
     {
-        const char* tmp2 = "photon_test_sidecar.gguf";
-        {
-            std::ofstream f2(tmp2, std::ios::binary);
-            f2.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-        }
+        const std::string tmp2 = write_bytes(dir, "photon_test_sidecar.gguf", bytes);
         // The reader of this repository opens the file; the sidecar checks are the ones the engine runs.
         try {
             strata::GgufFile g(tmp2);
@@ -250,11 +279,7 @@ int main(int argc, char** argv) {
                                                          {"photon.chunk_size", "64"}, {"photon.prefix_tokens", "4"},
                                                          {"photon.rank", "16"}, {"photon.prompt_tail_tokens", "16"},
                                                          {"photon.training_steps", "8"}});
-        const char* tmp3 = "photon_test_sidecar_inkling.gguf";
-        {
-            std::ofstream f3(tmp3, std::ios::binary);
-            f3.write(reinterpret_cast<const char*>(inkling.data()), static_cast<std::streamsize>(inkling.size()));
-        }
+        const std::string tmp3 = write_bytes(dir, "photon_test_sidecar_inkling.gguf", inkling);
         try {
             strata::GgufFile g(tmp3);
             SidecarTensors want;
@@ -275,11 +300,7 @@ int main(int argc, char** argv) {
                                                        {"photon.chunk_size", "64"}, {"photon.prefix_tokens", "4"},
                                                        {"photon.rank", "16"}, {"photon.prompt_tail_tokens", "16"},
                                                        {"photon.training_steps", "8"}});
-        const char* tmp4 = "photon_test_sidecar_other.gguf";
-        {
-            std::ofstream f4(tmp4, std::ios::binary);
-            f4.write(reinterpret_cast<const char*>(other.data()), static_cast<std::streamsize>(other.size()));
-        }
+        const std::string tmp4 = write_bytes(dir, "photon_test_sidecar_other.gguf", other);
         try {
             strata::GgufFile g(tmp4);
             SidecarTensors want;
@@ -293,26 +314,22 @@ int main(int argc, char** argv) {
     }
 
     // 4. a real file, when one is given
-    if (argc > 1) {
-        PhotonFile real;
+    if (!real.empty()) {
+        PhotonFile opened;
         std::string rerr;
-        check(real.open(argv[1], rerr), std::string("open ") + argv[1] + ": " + rerr);
-        for (const Member& m : real.members())
+        check(opened.open(real, rerr), std::string("open ") + real + ": " + rerr);
+        for (const Member& m : opened.members())
             std::printf("  member %s offset %llu size %llu sha256 %s\n", m.name.c_str(),
                         (unsigned long long)m.offset, (unsigned long long)m.size, m.sha256.substr(0, 16).c_str());
         std::printf("  hierarchy: chunk %llu prefix %llu tail %llu steps %llu calibration %s\n",
-                    (unsigned long long)real.hierarchy().chunk_size, (unsigned long long)real.hierarchy().prefix_tokens,
-                    (unsigned long long)real.hierarchy().prompt_tail_tokens,
-                    (unsigned long long)real.hierarchy().training_steps,
-                    real.hierarchy().calibration.empty() ? "(none)" : "yes");
-        if (const Member* m = real.sidecar()) {   // the published sidecar, checked the way the engine checks it
-            std::vector<uint8_t> bytes;
-            if (real.read_member(*m, bytes, rerr)) {
-                const char* tmp5 = "photon_test_sidecar_real.gguf";
-                {
-                    std::ofstream f5(tmp5, std::ios::binary);
-                    f5.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-                }
+                    (unsigned long long)opened.hierarchy().chunk_size, (unsigned long long)opened.hierarchy().prefix_tokens,
+                    (unsigned long long)opened.hierarchy().prompt_tail_tokens,
+                    (unsigned long long)opened.hierarchy().training_steps,
+                    opened.hierarchy().calibration.empty() ? "(none)" : "yes");
+        if (const Member* m = opened.sidecar()) {   // the published sidecar, checked the way the engine checks it
+            std::vector<uint8_t> member;
+            if (opened.read_member(*m, member, rerr)) {
+                const std::string tmp5 = write_bytes(dir, "photon_test_sidecar_real.gguf", member);
                 try {
                     strata::GgufFile g(tmp5);
                     SidecarTensors want;
