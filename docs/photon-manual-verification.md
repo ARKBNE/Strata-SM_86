@@ -421,6 +421,7 @@ is **not run yet** and is what this item is for.
 | **the D2H copy** | the copy in `photon_run_rows` is `M × kInkHidden` floats (`M × 2304 × 4` bytes) on the forward's own stream, followed by `cudaStreamSynchronize`. Time `--bench --prompt-len N --gen M` with `--photon <container>` and without it, on the same card and the same build, and quote both tok/s and the free MiB before each run | the two tok/s lines, `nvidia-smi` before each |
 | **the CUDA Graph's scope** | `forward_seq()` captures a graph only under `use_cuda_graph && !swa_in_host && !ls_active && !has_img_step && no passes override && M == 1 && slot0 == 0 && !hybrid.needs_eager() && !elastic_kv.needs_eager_for_pos` (`ink_runner.cuh` 7390). Whether a capture survives a host round trip inside a step is a run-time fact: run a `--bench` at `M = 1`, `slot0 = 0` with the flag on and read whether the capture is taken | the flag's own start-up line, the two tok/s |
 | **condition C against the card** | 2.3, on a card output | the test's last line |
+| **where the context enters (question 9)** | the same capture, with 16 rows of `width` floats sitting where a token lookup would have put them (`d_cur`, `ink_runner.cuh` 6435-6438) instead of a copy to host memory. That is the one measurement that separates the three options on cost, and it is the same start as the row above - [`docs/photon-context-hook.md`](photon-context-hook.md) §5 experiment 1 | whether the capture is taken and reused, and the two tok/s |
 
 **Criterion.** Nothing is a pass or a fail today — these are the first measurements. What they have to carry is a
 number with what it was measured on, which is the rule of `AGENTS.md`: a claim without a measurement is not a claim.
@@ -602,6 +603,15 @@ Not guessed; each one is an open point the code does not answer.
    price is not**: 2.1 → 2.5 is 11 model loads and 2.6 adds 8 more with `8 x (4 + N + M)` runs inside them (section 2's
    table, and 2.6), while the time of one load and the time of one run are both **not measured** on this PC. The
    first cell of 2.6 is what turns "one window or several" into a figure.
+9. **Where does the `prefix`-long context enter the base model?** Three options - (a) prefill only, (b) at the
+   token-embedding position, (c) after the embed norm at `d_h_norm` / `cur` - are written out for a decision in
+   [`docs/photon-context-hook.md`](photon-context-hook.md): what the reference's own specification settles
+   (`condition()` 168-185, `apply_parent()` 657-714, the comment at 730-732, `prefill_latents()` 818-842), where it
+   stops (`use_projected_hidden`, `convert_unlock.cpp` 634 - a fact of the reference's worker and not of PHOTON), what
+   each option costs against `--photon off` and against the CUDA Graph, and three experiments that would settle it.
+   **None of the three is run and no code changed for the page.** Two of them need no card - the RMSNorm comparison
+   runs on B0's own `expected.json`, the third reads a container header over HTTP - and the one that does is 2.4's
+   CUDA Graph item, already listed there.
 
 ---
 

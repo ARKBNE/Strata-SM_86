@@ -963,10 +963,12 @@ change. The switch has two readers, `ink_photon_hierarchy_ready()` (the adapter,
    - a free function over `InkBackend` recognised by `backend_name()`, so the ABI of `ink_backend.h` does not move,
    and `--photon off` keeps its byte-identical path because `photon_sidecar_read` stays false for it;
 2. **decide where a `prefix`-long context is read** - `d_h_norm`, or the residual `cur` before the visits. The code
-   names neither; §3.5.3's table is the map, and the choice is a model question, not a PHOTON one. **The owner's item
-   3 of 2026-12-15 asked whether PHOTON Rebuilt's own specification settles it. Partly it does**, and the record is
-   in [`docs/photon-references.md`](photon-references.md) §2's second reading; what the reference fixes, in its own
-   order of work:
+   names neither; §3.5.3's table is the map, and the choice is a model question, not a PHOTON one. **Written out for a
+   decision on 2026-12-15, in [`docs/photon-context-hook.md`](photon-context-hook.md)** - which tensor, which layer,
+   what each option costs, the recommendation with the facts and the inference apart, and three proposed experiments,
+   none run. **The owner's item 3 of 2026-12-15 asked whether PHOTON Rebuilt's own specification settles it. Partly it
+   does**, and the record is in [`docs/photon-references.md`](photon-references.md) §2's second reading; what the
+   reference fixes, in its own order of work:
    - `LearnedHierarchy::condition(parent)` turns **one** parent row into `prefix` rows of `width` values
      (`src/hiergen_model.h` 168-185, `converter_down` / `converter_up` / `converter_gate` / `converter_bias`, scaled
      by `embedding_rms`) - the same `prefix × width` block `hiergen()` calls `out.ctx` here;
@@ -1013,16 +1015,28 @@ particular is the one the owner's four questions leave open (§3.5.5 questions 2
 owner" below).
 
 **Step 2's three options, with the reference's constraint in front of each.** The reference says the rows enter as
-embeddings, which rules out one of them and narrows the other two:
+embeddings, which rules out one of them and narrows the other two. **The full version - which tensor, which layer,
+what each one costs, the recommendation with the facts and the inference apart, and three proposed experiments - is
+[`docs/photon-context-hook.md`](photon-context-hook.md), written for the owner's decision on 2026-12-15.** The table
+below is the short form and the two files agree:
 
 | option | what it would be | against the reference |
 |---|---|---|
-| (a) a **prefill-only** injection: the `prefix` rows are read before the first real token of each chunk and never again | the cheapest: no per-chunk state, no second session, the existing `forward_batch()` prefill path unchanged | the reference re-reads `P(prefix)` on **every** rollover (657-714), so a chunk that grows past the first would decode with a stale context. It also needs `hiergen()` to be re-run per chunk, which today it is not - `hiergen()` takes the whole prompt at once |
-| (b) **inject at the token-embedding position**: the `prefix` rows replace the lookup of the first `prefix` positions of a chunk | the literal reading of `llama_batch_ext_add_embd()`; the base model needs no new hook, and Inkling's embed step is exactly a lookup plus `embed_norm` (`ink_cpu_backend.cpp` 1109, `k_ink_embed_norm`) | needs a row source that is not a token id, so `forward_batch()`'s `toks` argument cannot stay the only input; the engine has no `llama_batch_ext`-style entry point today |
-| (c) **inject after the embed norm**, at `d_h_norm` / `cur`: the `prefix` rows are added or spliced in front of the step's rows | the smallest change to the call sites, and `cur` is already the buffer the adapter reads (§3.5.3) | the reference's rows are *embeddings*, before any norm, so this adds a second normalisation the reference does not have; it is the one option whose numbers could be argued to differ from the reference's by construction |
+| (a) a **prefill-only** injection: the `prefix` rows are read before the first real token of each chunk and never again | the cheapest: no per-chunk state, no second session, the existing `forward_batch()` prefill path unchanged | the reference re-reads `P(prefix)` on **every** rollover (657-714), so a chunk that grows past the first would decode with a stale context. It also needs `hiergen()` to be re-run per chunk, which today it is not - `hiergen()` takes the whole prompt at once (`photon_hiergen.cpp` 107-152) |
+| (b) **inject at the token-embedding position**: the `prefix` rows replace the lookup of the first `prefix` positions of a chunk | the literal reading of `llama_batch_ext_add_embd()`; the base model needs no new hook, and Inkling's embed step is exactly a lookup plus `embed_norm` (`k_ink_embed_norm`, `ink_kernels.cuh` 17-112; the CPU half at `ink_cpu_backend.cpp` 431-440) | needs a row source that is not a token id, so `forward_batch()`'s `toks` argument cannot stay the only input; the engine has no `llama_batch_ext`-style entry point today |
+| (c) **inject after the embed norm**, at `d_h_norm` / `cur`: the `prefix` rows are added or spliced in front of the step's rows | the smallest change to the call sites, and `cur` is already the buffer the adapter reads (§3.5.3) | the reference's rows are *embeddings*, before any norm, so this adds a second normalisation the reference does not have; it is the one option whose numbers could be argued to differ from the reference's by construction. `d_cur` and `d_h_norm` are **different places** - the embed output (`ink_runner.cuh` 6435-6438) and the final output after 48 visits (6552, 8058-8074) - and the label names both |
 
 Nothing above is chosen: the owner's question 2 asks for one pinned mode and numbered errors for the rest, and the
 answer is recorded here and in "Questions for owner" when it comes.
+
+**Two facts the longer reading added, and neither is a code change.** The first is that the per-chunk work is larger
+than the choice and is the same for all three: `hiergen()` is whole-prompt with no per-chunk state, while the
+reference re-runs `condition()` on every rollover, so a context of the second chunk does not exist today whatever
+option is taken. The second is that the reference's own rule stops one line above the question -
+`use_projected_hidden = embeddings && llama_model_n_embd_out(model) != width` (`build/photon-ref/convert_unlock.cpp`
+634) - and the container's `base.gguf` carries `token_embd.weight [2304, 201024]` and `token_embd_norm.weight [2304]`
+(`build/photon-hier/scratch/base-gguf-header.txt` 75-76), which under that rule is the plain-embedding branch. Both
+are **conditional readings** and are written as such in `docs/photon-context-hook.md` §1.1, §2 and §4.
 
 ### 3.7 The container's `base.gguf` header, read over HTTP (owner's Q1, 2026-12-15)
 

@@ -16,6 +16,13 @@ the list as of 2026-12-15 (the owner's), each condition with what it is measured
 runs that need a card, a download or port 11072 stopped are written item by item in
 [`docs/photon-manual-verification.md`](photon-manual-verification.md).
 
+**One decision stands between here and condition C, and it is the owner's.** Where a `prefix`-long context enters the
+base model — which tensor, which layer, how it is read — is written out for a decision in
+[`docs/photon-context-hook.md`](photon-context-hook.md): the three options, what the reference's own specification
+settles and where it stops, what each option costs against `--photon off` and against the CUDA Graph, the
+recommendation with the facts and the inference apart, and three experiments that would settle it, none run. It
+decides the shape of the work under conditions B, C and E but it changes no number on this page.
+
 ---
 
 ## The conditions
