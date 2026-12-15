@@ -37,23 +37,34 @@ checked on **both** the Inkling route (`strata-inkling`) and the Qwen4 route (`s
   has never had a card to itself (port 11072 serves the 24 GB card).
 - Missing: the two token lists, one per route.
 
-### C. The hierarchy matches the reference implementation
+### C. The hierarchy matches the reference implementation - on the CPU **and** against the card's output
 
 Against [`photon_hiergen_ref.py`](../engine/tests/photon/photon_hiergen_ref.py) — the Step B0 reference, with its
-geometry parameterised — within **rel_l2 ≤ 1e-5** and **max_abs ≤ 1e-4**, in three cases:
+geometry parameterised — within **rel_l2 ≤ 1e-5** and **max_abs ≤ 1e-4**, in three cases. The three are not written
+down twice: they live in the reference's own `CASES` and `photon_hiergen_ref.py gen --list` prints them as
+`name<TAB>argument…`, which is what the C++ test reads. Today they are:
 
-1. a random sidecar at the **Qwen4 shape** (width 2048, rank 16, chunk 64, prefix 4, tail 16);
-2. a random sidecar at the **Inkling shape** (width 2304, rank 64, chunk 512, prefix 16, tail 128);
-3. the **real Inkling sidecar** (§2.6).
+1. a random sidecar at the **Qwen4 shape** (width 2048, rank 16, chunk 64, prefix 4, tail 16, 320 tokens);
+2. a random sidecar at the **Inkling shape** (width 2304, rank 64, chunk 512, prefix 16, tail 128, 2048 tokens);
+3. the **real Inkling sidecar** (§2.6), on the same 320 tokens.
+
+**And, from stage ② (owner, 2026-12-15, item 2): the same cases with the same inputs and the same tolerances against
+the CUDA output of the engine**, not only against the CPU path. A case whose free VRAM is too small is run from
+`tools/photon-acceptance.bat` instead of from the build tree, and the script says which one it skipped and why.
 
 - Today: the C++ arithmetic (`engine/src/photon/photon_hiergen.cpp`) matches the reference inside both tolerances.
   `photon_hiergen_test` reports **`0 failed, 0 skipped`** on all three cases (cases 1-3 above, built from the
   `ref-*` folders `photon_hiergen_ref.py gen` writes), and on `--dir ref-small` - a 48-token prompt with a tail, six
   chunks, the last of them short. Every intermediate is compared by name: `first_token`, `n_tokens`, `group_size`,
   `down`, `up`, `scores`, `weights`, `pooled_rms`, `lat_rms`, `weights_sum`, `topk`, the five summary figures, `ctx`
-  and `tail_tokens`. The reference's `selftest` passes 3/3.
-- Missing: the arithmetic is done; the hierarchy is not in a model's run yet (stage ②). The geometry comes from the
-  sidecar in every case — no model value is written down in the PHOTON code (§3.5.5).
+  and `tail_tokens`. The reference's `selftest` passes 3/3. The test now reads the case list from the reference
+  (`photon_hiergen_ref.py gen --list`) and writes under the build folder, so `ctest -C Debug -R photon` regenerates
+  everything it needs and leaves nothing beside the sources.
+- Missing: the CUDA half. The CPU path is matched; nothing has been run against a card output yet (stage ②), and this
+  card had ~320 MiB free on 2026-12-15 (24008 of 24576 MiB in use, the 11072 server), so the CUDA runs belong in the
+  acceptance script until the card is free.
+- Also missing: the hierarchy is not in a model's run yet (stage ②). The geometry comes from the sidecar in every
+  case — no model value is written down in the PHOTON code (§3.5.5).
 
 ### D. It fits, and the unsupported combinations say so with numbers
 
@@ -84,12 +95,13 @@ the comparison means something.
 
 `tools/photon-acceptance.bat` runs what can be run without a card (the reader's tests, the reference's `selftest`, the
 C++ checks) and then states what needs the card and the 16.4 GiB download. Nothing in it stops the server on 11072:
-check `nvidia-smi` first, since a running server holds the VRAM.
+check `nvidia-smi` first, since a running server holds the VRAM. From stage ② the script also carries the runs that
+need a free card — condition C against a CUDA output and condition E — so that a card can be borrowed only once.
 
 | condition | what measures it | status |
 |---|---|---|
 | A | the acceptance script's install step + the start-up line of the log | route in place, hierarchy pending |
 | B | the two greedy token lists (Inkling, Qwen4) | not run |
-| C | `photon_hiergen_ref.py gen` + the C++ parity test | **done**: 0 failed, 0 skipped in all three cases |
+| C | `photon_hiergen_ref.py gen` + the C++ parity test, CPU **and** CUDA | CPU: **done**, 0 failed, 0 skipped in all three cases. CUDA: not written yet |
 | D | the planner's numbers and the refusal list | pending |
 | E | the acceptance script's measured run | pending |

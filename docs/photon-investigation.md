@@ -660,9 +660,31 @@ The Inkling-2-Mini constants are fixed in
 The shared reader already exists for this program: `strata_photon` is built from `engine/src/photon/` and
 `engine/CMakeLists.txt` re-declares it for a CPU-only configure, so linking it into `strata-inkling`
 (`engine/src/inkling2/CMakeLists.txt`, next to `strata_inkling_core`) needs no new code. What is missing is the
-hook: `--photon` in `ink_main.cpp`'s parser and the hierarchy call inside `forward_batch`'s path. The last four rows
-of the table are this engine's adapter of §3.5.5, read from its own code: they are the only place a model's names and
-figures may appear, and every geometry in them comes from the sidecar.
+hook: `--photon` in `ink_main.cpp`'s parser - **done, `fa59eb4da`** - and the hierarchy call inside
+`forward_batch`'s path, which is what §3.5.4's third box is. The last four rows of the table are this engine's
+adapter of §3.5.5, read from its own code: they are the only place a model's names and figures may appear, and every
+geometry in them comes from the sidecar.
+
+**Where the hierarchy actually sits (read 2026-12-15, the same table from the other side).** The token row is turned
+into `d_cur` (`[max_batch, kInkHidden]`) by `k_ink_embed_norm` (`ink_kernels.cuh` 17: a lookup, an RMSNorm with
+`model.llm.embed_norm.weight`, and an image-row bypass) at the head of every forward - `forward_seq()`
+(`ink_runner.cuh` 7380), `emit_visits_prefix_to()` (6576), `emit_visits_coda_from()` (6644) and the all-VRAM macro
+(6775); the final hidden state of every row is `d_h_norm`, which the head reads (`head_logits_from`, 8060). So the
+shared arithmetic of stage ① (`engine/src/photon/photon_hiergen.cpp`, `hiergen()` over a `SidecarTensors` and a token
+row) has exactly one input and one output that a model's own code must connect: the row of tokens it pools, and the
+per-chunk latents it writes back. Nothing in `strata_photon` knows about `d_cur`, `d_h_norm` or a visit; the engine
+names them. That is the adapter of §3.5.5's questions 2 and 3, and the price of question 3 is what
+`plan_vram_reserve()` / `SlotMemBudget` have to add.
+
+Two facts of the same reading that change what a run may do. `kInkHidden = 2304` is a **constant** of
+`ink_cuda.cuh` 180 and `check_sidecar` reads a sidecar's width from its own tensors and refuses a shape that does not
+hold (`photon_sidecar.cpp` 129-145), but **nothing today compares the two**: the engine's width is not a check the
+PHOTON code has yet, so a sidecar of another width would load and report. Adding that comparison (the two numbers in
+the refusal) belongs to stage ②, with the rest of the adapter. And
+`forward_seq()` captures a **CUDA graph** for a one-token step (`use_cuda_graph`, 7390-7418): a per-chunk latent
+write that is not part of that capture, or a host round trip inside it, either breaks the capture - which falls back
+to eager mode and prints one line - or has to be excluded from it. Which of the two the hook needs is not decided
+here; it is the first thing stage ② measures.
 
 ### 3.5.4 The plan for this program (owner, 2026-12-14; the questions, 2026-12-15)
 
