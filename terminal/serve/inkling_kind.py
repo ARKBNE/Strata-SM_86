@@ -224,13 +224,42 @@ PHOTON_FLAG_BYTES = b"--photon"
 READER_FLAG_BYTES = b"--vision-reader"
 
 
+class PhotonRefused(ValueError):
+    """`"photon": "on"` and the model cannot run that way (owner, 2026-12-16): one reason line and a non-zero exit
+    code, never the plain model started as if the setting had been honoured.  A `ValueError`, so every caller that
+    already turns a bad run config into a stop - `serve/server.py`'s `main()` turns one into `[strata] config ...`
+    and exit 1 - turns this into one as well."""
+
+
+#: The bytes that can end an option name inside a program: the end of the file, a space, a tab, a line break, a NUL,
+#: a quote, a comma, a semicolon or an equals sign.  A letter, a digit, `-`, `_` or `/` after the match means the
+#: name runs on (`--photon-strict`, `--photon_dir`), which is another option and no answer to "does it know
+#: --photon" (owner, 2026-12-16, item 4).
+_OPTION_ENDS = b"\0 \t\r\n\"',;="
+
+
+def _known_option(data: bytes, flag_bytes: bytes) -> bool:
+    """Is `flag_bytes` a whole option name in the program's bytes?  A plain `flag in data` matches `--photon-mode` and
+    `--photon_dir` as well, so the byte that follows the match has to be one that can end a name (`_OPTION_ENDS`),
+    or the end of the file."""
+    at = data.find(flag_bytes)
+    while at >= 0:
+        after = data[at + len(flag_bytes): at + len(flag_bytes) + 1]
+        if not after or after in _OPTION_ENDS:
+            return True
+        at = data.find(flag_bytes, at + 1)
+    return False
+
+
 def program_takes(exe, flag_bytes: bytes) -> bool:
     """Does the engine program `exe` know the option `flag_bytes` names?  Read out of the program's own bytes, the way
     `slot_cache_args` asks for `--slot-cache-mib`: no process is started and an engine that is already running is not
-    touched.  `--help` would say the same, but running the program needs its libraries and can pop a crash dialog."""
+    touched.  `--help` would say the same, but running the program needs its libraries and can pop a crash dialog.
+    A match has to be the option's own name and nothing else: `--photon` in a program that only knows
+    `--photon-strict` says no (`_known_option`)."""
     try:
         with open(str(exe), "rb") as f:
-            return flag_bytes in f.read()
+            return _known_option(f.read(), flag_bytes)
     except (OSError, TypeError, ValueError):
         return False
 
@@ -249,26 +278,43 @@ def photon_switch(cfg: dict) -> str:
     return v if v in ("auto", "on", "off") else "auto"
 
 
+def boxes_beside(model: str | None) -> list[str]:
+    """Every `.photon` in the folder of the model file `model`, by name (owner, 2026-12-16).
+
+    A container whose members were cut out stays where it was, so this search is what recognises a model that carries
+    one in a run config that names no container: a config an install of an earlier Strata wrote, before the
+    `photon_container` key existed.  Two or more are answered as a list and no choice is made here - which one the
+    model was cut from is a fact the config has to say (`photon_container`, or `--photon <file>`), never a coin toss
+    between two files of the same folder."""
+    if not model:
+        return []
+    return sorted(str(p) for p in Path(str(model)).parent.glob("*.photon"))
+
+
 def photon_box_of(cfg: dict) -> str | None:
     """The `.photon` container this run config can hand to an engine, as a file on the disk or None: the
     `photon_container` key (a download address is not a file an engine can open), a `--photon <file>` an install of
     an earlier Strata left in `args`, or a container beside the config's own model file.
 
     A container whose members were cut out stays where it was, so the last of the three is how a model that carries
-    one is recognised when no key was written."""
+    one is recognised when no key was written.  Where the folder holds two or more of them none is picked (owner,
+    2026-12-16): which one the model was cut from is a fact the config has to say, and `photon_box_beside()` is what
+    `photon_args` names when the folder holds more than one."""
     items = [str(a) for a in (cfg.get("args") or ())]
     named = [cfg.get("photon_container")]
-    named += [a for i, a in enumerate(items) if a == PHOTON_FLAG and i + 1 < len(items)]
+    named += [items[i + 1] for i, a in enumerate(items[:-1]) if a == PHOTON_FLAG]
     for value in named:
         t = str(value or "").strip()
         if t and not t.startswith(("http://", "https://")) and Path(t).suffix.lower() == ".photon" and Path(t).is_file():
             return t
-    native = model_of(cfg)
-    if native:
-        found = sorted(Path(native).parent.glob("*.photon"))
-        if found:
-            return str(found[0])
-    return None
+    found = boxes_beside(model_of(cfg))
+    return found[0] if len(found) == 1 else None
+
+
+def photon_box_beside(cfg: dict) -> list[str]:
+    """The containers beside the run config's own model file: what `photon_box_of` reads when it does not take the
+    third method, and what `photon_args` names when there is more than one to choose between."""
+    return boxes_beside(model_of(cfg))
 
 
 def photon_takes_flag(exe) -> bool:
@@ -279,20 +325,36 @@ def photon_takes_flag(exe) -> bool:
 def photon_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
     """The engine's `--photon` for this run config, and only for an engine that takes it (owner, 2026-12-16).
 
-    `"photon": "off"` is the untouched path and nothing is added.  `"on"` hands the container over even where the
-    record names none; `"auto"` (the default, and what every config written before the key has) hands it over when a
-    container is there.  An engine without the flag - the released 0.1.81 - gets none and runs the model it has, with
-    one plain line where the engine used to answer `unknown option: --photon` and exit 2."""
+    `"photon": "off"` is the untouched path and nothing is added.  `"auto"` (the default, and what every config
+    written before the key has) hands a container over when one is there, and runs the plain model with one plain
+    line where there is none - the older behaviour, unchanged (owner, 2026-12-16, item 2).
+
+    `"on"` is a decision, and a decision that cannot be kept is not silently dropped: one reason line and
+    `PhotonRefused`, which `serve/server.py` turns into a `[strata] config ...` line and a non-zero exit code,
+    instead of the plain model started as if the setting had been honoured.  Both ways it can be kept are named:
+    an engine without the flag (the released 0.1.81) and a run config with no container on the disk."""
     want = photon_switch(cfg)
     if want == "off":
         return []
     box = photon_box_of(cfg)
     if not photon_takes_flag(exe):
-        if announce and (want == "on" or box is not None):
+        # the engine cannot be asked to hand a container over: `"on"` stops, `"auto"` says so once and runs the model
+        if want == "on":
+            raise PhotonRefused('"photon" is on and this engine cannot read a PHOTON container, so the model would '
+                                'run plain: update Strata for an engine that can, or set "photon" to "off" in the '
+                                "run config when the plain model is what is wanted")
+        if announce and box is not None:
             print("[strata] Inkling-2-Mini: this engine cannot read a PHOTON container, so the model runs plain "
                   "(update Strata for the engine that can)", flush=True)
         return []
     if box is None:
+        if want == "on":
+            # the container is a fact about the model, so `"on"` without one is a wrong setting, not a plain start
+            found = photon_box_beside(cfg)
+            why = (f", and {len(found)} are beside the model ("
+                   f"{', '.join(Path(p).name for p in found[:4])}{'...' if len(found) > 4 else ''}): the run config "
+                   "has to say which one it is" if len(found) > 1 else ", and none is on the disk")
+            raise PhotonRefused(f'"photon" is on but no .photon container is named in the run config' + why)
         if announce:
             print('[strata] Inkling-2-Mini: "photon" is on but no .photon container is on the disk, so the model '
                   "runs plain", flush=True)

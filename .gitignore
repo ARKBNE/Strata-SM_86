@@ -135,5 +135,5 @@ _tmp_audit/
 .ai_note/
 
 # a folder literally named '%temp%' at the repository root: a shell that did not expand
-# %TEMP% created it (see .ai_note/lessons.md). Ignored so the same slip stays invisible.
+# %TEMP% created it. Ignored so the same slip stays invisible.
 /%temp%/

@@ -10697,12 +10697,23 @@ def photon_flag_in(exe) -> bool:
     """Does the program `exe` know `--photon`?  `serve/inkling_kind.py` asks the same question of the program it is
     about to start (`photon_takes_flag`); this is that question at install time, read from the same bytes so that a
     setup run and a start cannot disagree.  `serve` is on the path only in a start, so the rule is kept here in one
-    place and the two stay equal by name."""
+    place and the two stay equal by name.
+
+    A whole option name only (owner, 2026-12-16, item 4): `--photon-mode` and `--photon_dir` in the bytes are other
+    options, the same reading `serve/inkling_kind._known_option` makes."""
     try:
         with open(str(exe), "rb") as f:
-            return b"--photon" in f.read()
+            data = f.read()
     except (OSError, TypeError, ValueError):
         return False
+    ends = b"\0 \t\r\n\"',;="
+    at = data.find(b"--photon")
+    while at >= 0:
+        after = data[at + len(b"--photon"): at + len(b"--photon") + 1]
+        if not after or after in ends:
+            return True
+        at = data.find(b"--photon", at + 1)
+    return False
 
 
 def _photon_package_of(shape: str) -> Path | None:
@@ -12576,16 +12587,19 @@ def photon_box_of(cfg: dict) -> str | None:
     return None
 
 
-def photon_box_beside(cfg: dict) -> str | None:
-    """A `.photon` file next to the run config's own model file: the container an install was made from, found from
-    the model instead of from a record.  A container whose members were cut out stays where it was, so this is how a
-    model that carries one is recognised with no key at all."""
+def photon_box_beside(cfg: dict) -> list[str]:
+    """The `.photon` files next to the run config's own model file: the containers an install may have been made from,
+    found from the model instead of from a record.  A container whose members were cut out stays where it was, so this
+    is how a model that carries one is recognised with no key at all.
+
+    A list, and `photon_wanted` takes one of them: the folder holds exactly one, or the choice is the run config's and
+    not a coin toss (owner, 2026-12-16, item 3).  The same rule as `serve/inkling_kind.photon_box_of`, whose third
+    method is this search."""
     items = [str(a) for a in (cfg.get("args") or ())]
     native = next((items[i + 1] for i, a in enumerate(items) if a in ("--native", "--model") and i + 1 < len(items)), None)
     if not native:
-        return None
-    found = sorted(Path(native).parent.glob("*.photon"))
-    return str(found[0]) if found else None
+        return []
+    return sorted(str(p) for p in Path(native).parent.glob("*.photon"))
 
 
 def photon_wanted(cfg: dict) -> bool:
@@ -12596,8 +12610,10 @@ def photon_wanted(cfg: dict) -> bool:
         return False
     if want == "on":
         return True
+    # the search beside the model counts only when the folder holds exactly one container (owner, 2026-12-16, item 3):
+    # a model with two of them next to it is not a model whose container can be worked out from its files
     return (photon_sidecar_of(cfg) is not None or photon_box_of(cfg) is not None
-            or photon_box_beside(cfg) is not None)
+            or len(photon_box_beside(cfg)) == 1)
 
 
 _SOURCE_PICK: dict = {}                            # the Download source pick of this run, measured once by qwen4_pick_source (a per-run cache, like _EXT_LISTING)
