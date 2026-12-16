@@ -8265,6 +8265,8 @@ def args_dropped(old: dict, cfg: dict) -> list[str]:
 
 
 SHAPE_ENGINE: dict = {}       # the model-shape engine the chosen model runs on: {"shape": "q4_lite"} (strata_control/shape_engine.py); empty: the Strata engine
+#: The programs a later start of this shape can be handed, newest first (note_engine_order fills it, launch_script_status reads it).
+SHAPE_ENGINES: list = []
 
 
 def engine_exe(eng: Path) -> str:
@@ -8274,6 +8276,13 @@ def engine_exe(eng: Path) -> str:
         return str(SHAPE_ENGINE["local_exe"])
     if SHAPE_ENGINE.get("shape"):
         from strata_control import shape_engine
+        if SHAPE_ENGINE.get("photon_package"):
+            # A PHOTON container (owner, 2026-12-16): only an engine of this source can read one, and the released
+            # package of the shape (0.1.81) answers `unknown option: --photon` and ends with exit 2.  The build of this
+            # source is kept as a package of the same shape in the same folder (strata_control/shape_engine.py), and
+            # the run config names that folder, so `strata components remove` and a `strata update` treat it as it is.
+            # The released packages of the other models are not touched.
+            return str(Path(SHAPE_ENGINE["photon_package"]) / shape_engine.exe_name(SHAPE_ENGINE["shape"]))
         if SHAPE_ENGINE.get("program"):               # a component with two programs (strata-q4-lite): the one this model's source runs on
             return engine_component.program_reference(shape_engine.component_id(SHAPE_ENGINE["shape"]), SHAPE_ENGINE["program"])
         return shape_engine.reference(SHAPE_ENGINE["shape"])
@@ -8360,6 +8369,107 @@ def add_custom_fields(cfg: dict) -> None:
     cfg["model_name"] = custom_models.model_alias(_CUSTOM["family"], _CUSTOM["label"])
     if _CUSTOM["family"] == "hy4-flash" and cfg.get("drafting") != "off":
         cfg["drafting"] = "auto"                       # the drafter is used while it helps and left off when it does not (hy4_kind: auto means the family's default)
+
+
+def launch_command(cfg_path: Path, port: int | None = None, open_browser=True) -> list:
+    """The command line the start script hands to the shell: the server, this config, this port, `--open` only where
+    the browser opens (#609).  `write_run_script` writes it into run-<model>.bat / .sh and `setup --output jsonl`
+    reports it, so the two can never name different commands."""
+    cmd = [sys.executable, str(ROOT / "serve" / "server.py"), "--engine", "strata", "--config", str(cfg_path),
+           "--port", str(port or 8080)]
+    return cmd + (["--open"] if open_browser is True else [])
+
+
+def launch_script_status(cfg_path: Path, *, engines=None,
+                         timeout: float = float(os.environ.get("STRATA_LAUNCH_CHECK_S", 240))) -> dict:
+    """Does the start script just written hand over an engine that starts?  (owner, 2026-12-16, item 4)
+
+    The script hands one command to the shell, and until now the install said "All set." and exited before that
+    command had run: a run config whose engine answered `unknown option: --photon` and ended with exit 2 was handed
+    over without a word (the owner's 0.1.81 install, 2026-12-16).  So the engine program is asked here, one start at a
+    time, the way a start asks it (`shape_engine._test_start`), with the engine options the launcher itself would
+    build - `serve/inkling_kind.engine_args`, so `--photon` for a container, `--vision-reader` and the cache flags go
+    through the same rule the start uses and the check cannot disagree with it.
+
+    No card, no model and no server: `--version` of the program needs none of the three, `engine_args` reads the config
+    only, and the run takes a few seconds (it loads the program's own libraries).  The programs tried are the ones
+    this install recorded, newest first (`note_engine_order`); `engines=None` is the config's own `exe`.  `{"ok": True,
+    "engine": ...}` when one of them runs, else `{"ok": False, "line": ..., "tried": [...]}` with the program's own
+    reason in `line`."""
+    cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8-sig"))
+    wanted = [str(x) for x in (engines if engines is not None else [cfg.get("exe")]) if x]
+    tried: list = []
+    for exe in wanted:
+        row = {"exe": exe, "name": Path(exe).name, "folder": Path(exe).parent.name, "ok": False, "why": ""}
+        tried.append(row)
+        try:
+            row["why"] = _probe_program(exe, _launch_engine_args(cfg, exe), timeout)
+            row["ok"] = row["why"] == ""
+        except Exception as exc:                                     # noqa: BLE001 - any failure is a reason, never a crash of the install
+            row["why"] = f"{type(exc).__name__}: {exc}"
+        if row["ok"]:
+            break
+    if tried and tried[-1]["ok"]:
+        return {"ok": True, "engine": tried[-1]["exe"], "tried": len(tried)}
+    names = ", ".join(f"{r['name']} ({r['folder']})" for r in tried if r["name"]) or "none"
+    why = next((r["why"] for r in tried if r["why"]), "")
+    line = f"{cfg_path.name}: the engine {names} did not start" + (f" - {why}" if why else "")
+    return {"ok": False, "line": line, "engines": names, "tried": tried}
+
+
+def _launch_engine_args(cfg: dict, exe: str) -> list:
+    """The engine options the start script hands `exe` for this run config: `serve/inkling_kind.engine_args`, the
+    launcher's own rule, so the check and the start cannot disagree (`--photon`, `--vision-reader`, the cache flags).
+    Any other model keeps the arguments it has: `strata-inkling` is the only shape whose options are decided here."""
+    sys.path.insert(0, str(ROOT))                    # `serve` is on the path in a start (serve/server.py); setup adds it to ask the same code
+    try:
+        from serve import inkling_kind
+        if inkling_kind.is_inkling(cfg) or inkling_kind.is_inkling_exe(exe):
+            return inkling_kind.engine_args(cfg, exe, announce=False)
+    finally:
+        sys.path.pop(0)
+    return list(cfg.get("args") or [])
+
+
+def _probe_program(exe: str, args: list, timeout: float) -> str:
+    """`""` when the program `exe` starts with the options `args` (the ones the start script hands it), else the
+    program's own last line: `unknown option: --photon`, a missing library, an unreadable model.
+
+    Two commands, in this order, and the first that runs ends the check: the program with those options, then the same
+    program with none of them, so a refusal of one option is told apart from an engine that cannot run at all.  An
+    `unknown option` line moves on to the next command; any other answer is the reason and is kept as it is.
+
+    No card and no model is involved in either, but both load the program's own libraries and take a moment, and the
+    program's folders go on the library path first as a start puts them there (strata_control/shape_engine.py
+    `_test_start`)."""
+    import subprocess
+    from strata_control.childenv import quiet_crash_env
+    env = quiet_crash_env(dict(os.environ))
+    var = "PATH" if WIN else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
+    dirs = [d for d in engine_component.package_lib_dirs(Path(exe).parent) if Path(d).is_dir()]
+    if dirs:
+        env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
+    line = ""
+    for cmd in _probe_commands(exe, args):
+        done = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout,
+                              cwd=str(Path(exe).parent), env=env)
+        first = ((done.stdout or "").strip().splitlines() or [""])[0]
+        if done.returncode == 0 and first.startswith("strata"):
+            return ""
+        tail = ((done.stderr or "").strip().splitlines() or [first or f"exit {done.returncode}"])[-1]
+        line = tail[:200]
+        if "unknown option" not in line:
+            return line
+    return line
+
+
+def _probe_commands(exe: str, args: list) -> list:
+    """The commands `launch_script_status` runs for one program: the program with the options the start script hands
+    it, and then - when those are the launcher's own (`strata-inkling`, where `--photon` and `--vision-reader` are
+    decided) - the same program with none of them, so that a refusal of one flag is told apart from an engine that
+    cannot run at all."""
+    opts = [a for a in args if a.startswith("--")]
+    return [[str(exe), "--version", *opts], [str(exe), "--version"]] if opts else [[str(exe), "--version"]]
 
 
 def write_setup_config(cfg_path: Path, cfg: dict, source: Path | None = None, explicit: list[str] | None = None, after_carry=None) -> None:
@@ -10129,9 +10239,9 @@ def use_cuda12(cards, cfg_path: Path, cfg: dict, yes: bool) -> dict:
 
 
 def write_run_script(model, cfg_path, port, open_browser=True):
-    """run-<model>.bat / .sh: the server with this config; `open_browser` False (#609: --no-browser) leaves --open out."""
-    serve = [sys.executable, str(ROOT / "serve" / "server.py"), "--engine", "strata", "--config", str(cfg_path),
-             "--port", str(port)] + (["--open"] if open_browser else [])
+    """run-<model>.bat / .sh: the server with this config; `open_browser` False (#609: --no-browser) leaves --open out.
+    The command line is `launch_command`, the one an install checks before it hands the script over."""
+    serve = launch_command(cfg_path, port, open_browser)
     home().mkdir(parents=True, exist_ok=True)           # #7012: the Terminal's install folder may not exist yet
     if WIN:
         script = home() / f"run-{model.lower()}.bat"
@@ -10474,6 +10584,14 @@ def shape_engine_cuda_defs(gpu: dict, toolkit, yes: bool) -> list:
                                *toolkit_root_defs(nvcc)])
 
 
+#: The version a shape engine built here is packed under (owner, 2026-12-16, item 2).  A local program names no
+#: version of its own (`strata-inkling --version` prints only its name), and the version a package is filed under is
+#: what `strata components` and a start read to pick one: a package of a model shape keeps the version this source
+#: tree's own builds carry, and it stays under it however many of them are added (strata_control/local_engine.py
+#: `_version_of` reads this from the BUILD.json the build writes).
+SHAPE_BUILD_VERSION = "0.1.74"
+
+
 def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool = False) -> Path | None:
     """Compile a shape engine (`hy4` -> `strata-hy4`, `inkling2` -> `strata-inkling`) locally from `engine/` when `--build` is passed (#6588).
     Returns the installed engine directory containing the built executable + `BUILD.json`, or None if unsupported."""
@@ -10530,11 +10648,104 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
     shutil.copy2(built, dst)
     if not WIN:
         dst.chmod(dst.stat().st_mode | 0o755)
-    meta = {"version": "local", "backend": "hip" if hip else ("metal" if sys.platform == "darwin" else "cuda"),
+    meta = {"version": SHAPE_BUILD_VERSION, "backend": "hip" if hip else ("metal" if sys.platform == "darwin" else "cuda"),
             "source": "local", "shape": shape, "entrypoint": exe_name}
     (out_dir / "BUILD.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     ok(f"built {target} locally: {dst}")
     return out_dir
+
+
+def photon_engine_package(a, shape: str, gpu: dict, hip: bool, cuda_tk) -> Path | None:
+    """The engine package a PHOTON container needs, for `install_inkling2` step 4 (owner, 2026-12-16, item 2).
+
+    A released package of the shape cannot read a container: the distributed `strata-inkling` 0.1.81 answers
+    `unknown option: --photon` and ends with exit 2, and the flag is not in its bytes (`photon_flag_in` reads that:
+    47,484,416 bytes, no `--photon`).  Only an engine of this source has it, so the source tree here builds
+    `strata-inkling` and `local_engine.add_build` puts it beside the released packages of the shape, as a package of
+    that shape - never inside the Strata engine's folder, and never over another model's engine.
+
+    The build is made once and then reused: a package of this source whose program takes `--photon` is returned as it
+    is.  None when there is nothing to build from (no `engine/CMakeLists.txt`, a source that does not build it), and
+    the caller says so and installs the released engine, whose model then runs plain (`photon_args` prints why)."""
+    from strata_control import local_engine, shape_engine
+    shape = shape or shape_engine.INKLING_SHAPE
+    exe = shape_engine.exe_name(shape)
+    have = _photon_package_of(shape)
+    if have is not None:
+        return have
+    if not a.build:
+        say(f"  a PHOTON container needs an engine of this source: {exe} with --photon. Building it once "
+            f"(cmake + a compiler); a later run reuses it.")
+    built = build_shape_engine(shape, gpu, hip, cuda_tk, getattr(a, "yes", False))
+    if built is None or not (built / exe).is_file():
+        return None
+    try:
+        added = local_engine.add_build(home(), built, backend="hip" if hip else ("metal" if sys.platform == "darwin" else "cuda"),
+                                       detected=None, shape=shape)
+    except local_engine.AddBuildError as exc:
+        warn(str(exc))
+        return None
+    folder = Path(added["path"])
+    if not photon_flag_in(folder / exe):
+        warn("the engine built from this source has no --photon either, so a PHOTON container runs plain on it")
+        return None
+    ok(f"PHOTON engine: {folder.name} ({exe} reads --photon)")
+    return folder
+
+
+def photon_flag_in(exe) -> bool:
+    """Does the program `exe` know `--photon`?  `serve/inkling_kind.py` asks the same question of the program it is
+    about to start (`photon_takes_flag`); this is that question at install time, read from the same bytes so that a
+    setup run and a start cannot disagree.  `serve` is on the path only in a start, so the rule is kept here in one
+    place and the two stay equal by name."""
+    try:
+        with open(str(exe), "rb") as f:
+            return b"--photon" in f.read()
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def _photon_package_of(shape: str) -> Path | None:
+    """The installed package of `shape` whose program reads a PHOTON container (`--photon` in its bytes), newest
+    first; None when no installed one does.  Nothing is built here: this only looks."""
+    from strata_control import shape_engine
+    for exe in _shape_packages(shape):
+        if photon_flag_in(exe):
+            return exe.parent
+    return None
+
+
+def _shape_packages(shape: str) -> list[Path]:
+    """The programs of the installed packages of `shape`, newest first: what the run config's `exe` can name."""
+    from strata_control import shape_engine
+    try:
+        found = shape_engine.installed(shape)
+    except Exception:                                   # noqa: BLE001 - an unreadable folder is simply no package
+        return []
+    out = []
+    for item in reversed(found):
+        try:
+            out.append(Path(item.root) / (item.entrypoint or shape_engine.exe_name(shape)))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def note_engine_order(shape: str) -> list:
+    """The engine programs a later start of this shape can be handed, newest first (`engine_exe` records them here and
+    `launch_script_status` tries them): the shape's own installed packages, and the PHOTON one first when step 4 built
+    one.  Only the programs of this shape - a package of another model is never tried and never replaced."""
+    from strata_control import shape_engine
+    SHAPE_ENGINES.clear()
+    for exe in _shape_packages(shape):
+        if exe.is_file() and str(exe) not in SHAPE_ENGINES:
+            SHAPE_ENGINES.append(str(exe))
+    photon = SHAPE_ENGINE.get("photon_package")
+    if photon:
+        exe = Path(photon) / shape_engine.exe_name(shape)
+        if exe.is_file() and str(exe) not in SHAPE_ENGINES:
+            SHAPE_ENGINES.insert(0, str(exe))
+    return list(SHAPE_ENGINES)
 
 
 def shape_engine_step(a, gpu, vision, *, hip: bool = False, cuda_tk=None):
@@ -12130,9 +12341,12 @@ def qwen4_ext_base(model: str | None) -> str:
 
 # ---- PHOTON containers (a `.photon` URL, or `hf:owner/repo` whose resolve URL ends in one) ----
 #: The per-run record of a container this setup read: {"url", "header", "family", "members": {role: Path}} and, once
-#: it is being installed, "folder" and "paths" (photon_fetch) plus "tag"/"box" (the run's own name, inkling_photon_install).
-#: Written by photon_read(), read by photon_fetch() and by `install_inkling2`, which passes the container to the
-#: engine as `--photon` and its base member as `--native` (docs §3.5.4, decision (i)).
+#: it is being installed, "folder" and "paths" (photon_fetch), "tag"/"box" (the run's own name,
+#: inkling_photon_install) and "file" - the container on this PC (photon_fetch), which is what the run config's
+#: `"photon"` switch is decided from (`photon_switch_value`: a file on the disk is "auto", anything else "off").
+#: Written by photon_read(), read by photon_fetch() and by `install_inkling2`, which records the container in the run
+#: config's own `"photon"` key (PHOTON_KEY) and names its base member as `--native` (docs §3.5.4, decision (i)): the
+#: engine's `--photon` flag is added by the launcher at start time, never written into the config.
 _PHOTON: dict = {}
 
 
@@ -12191,7 +12405,7 @@ def photon_read(source: str, *, timeout: float = 30.0) -> dict:
             + str(hierarchy.get("prefix_tokens", "?")) + ", tail " + str(hierarchy.get("prompt_tail_tokens", "?"))
             + ", " + str(hierarchy.get("training_steps", "?")) + " training steps")
     _PHOTON.clear()
-    _PHOTON.update(url=url, header=header, family=family,
+    _PHOTON.update(url=url, source=source, header=header, family=family,
                    members={m.name: m for m in (header.base, side) if m is not None})
     return {"url": url, "header": header, "family": family, "members": _PHOTON["members"]}
 
@@ -12272,6 +12486,7 @@ def photon_fetch(a, folder: Path, info: dict | None = None, *, download=download
         out["base" if dst.name == header.base.name else "sidecar"] = dst
     _PHOTON["folder"] = folder
     _PHOTON["paths"] = out
+    _PHOTON["file"] = str(box)                       # the container itself, where the run config's switch is read from
     return out
 
 
@@ -12287,21 +12502,102 @@ def photon_plan_only(a, source: str) -> int:
     say(f"  {info['family']} would be installed from it; the members go to {folder}:")
     for m in header.members:
         say(f"    {m.name}: {m.size:,} bytes")
-    say(f"  nothing was downloaded (--photon only reads the header; the members are taken out by an install)")
+    say("  nothing was downloaded (--photon only reads the header; the members are taken out by an install)")
     return 0
 
 
-def photon_engine_args(container: str | os.PathLike | None) -> list:
-    """The PHOTON argument `install_inkling2` puts in a run config: `--photon <the container>`, or `--photon off`.
+#: The run config's own switch for a PHOTON model (owner, 2026-12-16): `"photon": "auto" | "on" | "off"`.  It is a
+#: setting of the config and **not** an engine argument - a person never writes `--photon` - and `install_inkling2`
+#: writes it for a container install.  `auto`: the model says (a `.photon` beside its own model file, or the container
+#: the config records); `on`: the container is handed over even where the record names none; `off`: the untouched path.
+#: The engine's own `--photon` flag is added by the launcher at start time, from this key and from what that engine
+#: takes (`serve/inkling_kind.py photon_args`), because a released engine that knows no `--photon` answers
+#: `unknown option: --photon` and ends with exit 2.
+PHOTON_KEY = "photon"
 
-    The container is what the engine opens and the sidecar it reads (`strata-inkling --photon FILE`,
-    `ink_main.cpp`); `--native` already names the very `base.gguf` inside it, so the sidecar's own path is a
-    property of that file and needs no argument of its own.  No container (the person's own files in a
-    `--gguf-dir`, or a download address the engine could not open): `--photon off`, the untouched path, written
-    out so that a later re-setup does not silently re-enable it."""
-    if not container or str(container).startswith(("http://", "https://")):
-        return ["--photon", "off"]
-    return ["--photon", str(container)]
+
+def photon_switch_pair(container: str | os.PathLike | None) -> list:
+    """The `[key, value]` pair `install_inkling2` writes for a PHOTON model: `[PHOTON_KEY, "auto"]`, or
+    `[PHOTON_KEY, "off"]` where no container file is there to hand over.
+
+    Kept as a list so that an install writes it the one way a config is written.  `photon_switch_value()` is the value
+    on its own, which is what the config key takes.  `--native` already names the very `base.gguf` inside the
+    container, so the sidecar's own path is a property of that file and the record of it (`photon_sidecar`, written
+    beside the key) is what the launcher reads at start time.  No container (the person's own files in a
+    `--gguf-dir`, or a download address the engine could not open): `"off"`, the untouched path, written out so that a
+    later re-setup does not silently re-enable it."""
+    return [PHOTON_KEY, photon_switch_value(container)]
+
+
+def photon_switch_value(container: str | os.PathLike | None) -> str:
+    """The value of the config's `"photon"` key for `container`: `"auto"` for a container file on the disk, `"off"`
+    for anything else.
+
+    The file has to be a `.photon` and be there: a download address is not a file an engine can open, and a container
+    that was moved or deleted leaves the model to run plain instead of writing a switch that points at nothing.
+    `--native` already names the very `base.gguf` inside the container, so the sidecar's own path is a property of
+    that file and the record of it (`photon_sidecar`, written beside the key) is what the launcher reads at start
+    time."""
+    if not container:
+        return "off"
+    path = Path(str(container))
+    if path.suffix.lower() != ".photon" or not path.is_file():
+        return "off"
+    return "auto"
+
+
+def photon_switch(cfg: dict) -> str:
+    """The PHOTON setting of a run config: `"auto"` (the default), `"on"` or `"off"`.  A wrong or missing value is
+    `"auto"` and not an error - a config written before this key has no opinion, and the model decides."""
+    v = str(cfg.get(PHOTON_KEY) or "auto").strip().lower()
+    return v if v in ("auto", "on", "off") else "auto"
+
+
+def photon_sidecar_of(cfg: dict) -> str | None:
+    """The HierGen sidecar a run config names (`photon_sidecar`), or None: a model with no sidecar has nothing to
+    apply and the launcher leaves it out of the engine's own report."""
+    p = cfg.get("photon_sidecar")
+    return str(p) if p and Path(str(p)).is_file() else None
+
+
+def photon_box_of(cfg: dict) -> str | None:
+    """The `.photon` container a run config can hand to an engine, as a file on the disk or None.
+
+    The `photon_container` key is the container of the install, which is either its own download address or a path
+    where it was read from; a path that is not there any more is not a container.  `--photon <file>` in `args` is read
+    as well, so an install of an earlier Strata keeps working until its config is rewritten."""
+    named = [cfg.get("photon_container")]
+    items = [str(a) for a in (cfg.get("args") or ())]
+    named += [a for i, a in enumerate(items) if a == "--photon" and i + 1 < len(items)]
+    for value in named:
+        t = str(value or "").strip()
+        if t and not t.startswith(("http://", "https://")) and Path(t).suffix.lower() == ".photon" and Path(t).is_file():
+            return t
+    return None
+
+
+def photon_box_beside(cfg: dict) -> str | None:
+    """A `.photon` file next to the run config's own model file: the container an install was made from, found from
+    the model instead of from a record.  A container whose members were cut out stays where it was, so this is how a
+    model that carries one is recognised with no key at all."""
+    items = [str(a) for a in (cfg.get("args") or ())]
+    native = next((items[i + 1] for i, a in enumerate(items) if a in ("--native", "--model") and i + 1 < len(items)), None)
+    if not native:
+        return None
+    found = sorted(Path(native).parent.glob("*.photon"))
+    return str(found[0]) if found else None
+
+
+def photon_wanted(cfg: dict) -> bool:
+    """Whether this run config asks for the PHOTON path at all: the `"photon"` key says `"on"`, or it says `"auto"`
+    and the model carries a sidecar or a container of its own.  `"off"` is never a PHOTON run."""
+    want = photon_switch(cfg)
+    if want == "off":
+        return False
+    if want == "on":
+        return True
+    return (photon_sidecar_of(cfg) is not None or photon_box_of(cfg) is not None
+            or photon_box_beside(cfg) is not None)
 
 
 _SOURCE_PICK: dict = {}                            # the Download source pick of this run, measured once by qwen4_pick_source (a per-run cache, like _EXT_LISTING)
@@ -14131,9 +14427,10 @@ def inkling_photon_install(a, family: str, gpu, hip, amd, cuda_tk, multi, port, 
     family being installed and then hands the ordinary installer over with `a.model = PHOTON_BUILD`: the size
     question and the pinned file table are skipped (the container says what the model is), `photon_fetch` cuts both
     members into `<models>/inkling-2-mini/` with the SHA-256 the container declares, the engine, the tokenizer and
-    the start script come from the ordinary steps, and the run config's `--native` is that `base.gguf` with
-    `--photon <the container>` beside it (`strata-inkling` takes both).  The container is named by `--photon
-    FILE_OR_URL`, by a `--model` that is itself one, or by the answer at the model question."""
+    the start script come from the ordinary steps, the run config's `--native` is that `base.gguf`, and the container
+    is recorded in the config's own `"photon"` key (owner, 2026-12-16: a person never writes `--photon`; the switch
+    is a setting of the config, and the engine gets its own flag from it at start time).  The container is named by
+    `--photon FILE_OR_URL`, by a `--model` that is itself one, or by the answer at the model question."""
     src = photon_container_url(getattr(a, "photon", None)) or photon_container_url(a.model) or getattr(a, "_photon_source", None)
     if not src:
         fail(f"{a.model or a.photon} is not a PHOTON container",
@@ -14454,10 +14751,21 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     step(4, "the Inkling-2-Mini engine")
     SHAPE_ENGINE.clear()
     SHAPE_ENGINE["shape"], SHAPE_ENGINE["title"] = inkling_family.SHAPE, fam["title"]
+    if photon:
+        # A container is the model, and only an engine of this source reads one (owner, 2026-12-16, item 2): the
+        # released package of the shape answers `unknown option: --photon` and ends with exit 2, so a PHOTON install
+        # builds `strata-inkling` from `engine/` and keeps it as a package of the shape beside the released ones.
+        # Every other model keeps the engine it had.
+        photon_package = photon_engine_package(a, inkling_family.SHAPE, gpu, hip, cuda_tk)
+        if photon_package is not None:
+            SHAPE_ENGINE["photon_package"] = str(photon_package)
+        else:
+            warn("no engine of this source could be built for a PHOTON container, so the released engine is used and "
+                 "the model runs plain (no PHOTON hierarchy): a container needs `engine/` and a C++ compiler here")
     llama, eng, meta, lib_dirs, gpu, _vision = engine_step(a, gpu, hip, amd, cuda_tk, "none")
     engine_program = None
     if meta.get("component") != "missing":
-        engine_program = Path(eng) / inkling_family.EXE
+        engine_program = Path(SHAPE_ENGINE["photon_package"]) / inkling_family.EXE if SHAPE_ENGINE.get("photon_package") else Path(eng) / inkling_family.EXE
         ok(f"engine: {engine_program}")
 
     if local_src:
@@ -14530,15 +14838,19 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     with (inkling_photon_build(_photon_entry) if _photon_entry else custom_build(inkling_fit, model, a)) as fit_build:
         placed = inkling_fit.place(fit_build, vram_gib, ram_gib, unified, ctx, bool(vision and vision_path is not None), parallel=par, dspark=(drafting_mode != "off"), **{**plan_extra, "backend": ink_backend, **inkling_plan_kv(a, ink_backend)})
     args = ["--native", str(model_file), "--max-context", str(ctx)]
-    if photon:
-        # decision (i) (docs §3.5.4): the container is handed to `strata-inkling` as `--photon`, its own base.gguf
-        # as `--native`.  The sidecar's path is a property of the container, so it needs no argument of its own.
-        # `--gguf-dir` names the person's own files and is never written to, so nothing of theirs is a container:
-        # those members are cut into the model folder and the run says so (photon_engine_args).
-        args += photon_engine_args(None if own else Path(_PHOTON["folder"]) / _PHOTON["box"])
-        if own:
-            warn("--gguf-dir with --photon: the container's members are taken out into the model folder; the engine "
-                 "runs those, and --photon off is written because the person's own folder holds no container")
+    # PHOTON is a setting of the run config and not an engine argument (owner, 2026-12-16): the person never writes
+    # `--photon`, and `install_inkling2` writes `cfg["photon"]` beside the container's keys below.  The `--photon`
+    # flag itself is added by the launcher at start time, for the engine that takes it, from that key and from the
+    # container the config records (`serve/inkling_kind.py photon_args`) - a released engine without the flag answers
+    # `unknown option: --photon` and ends with exit 2, which is how a PHOTON install used to hand over a broken
+    # start script.  `--native` stays the model: the container's own base.gguf (decision (i), docs §3.5.4).
+    # the container of this install is the file the members were cut out of: the one `photon_fetch` downloaded
+    # the switch is decided from the container the members were cut out of: the file on the disk (a `--gguf-dir`
+    # install reads the person's own copy and has none of its own), never from the download address
+    photon_switch_wanted = photon_switch_pair(_PHOTON.get("file")) if photon else []
+    if photon and own:
+        warn("--gguf-dir with a PHOTON container: the container's members are taken out into your own folder, which "
+             "Strata writes nothing to; the model runs from those files and the config's \"photon\" is written \"off\"")
     kv_asked = str(getattr(a, "kv", None) or "").strip().lower()
     if kv_asked in ("fp16", "fp8", "k8v8", "k8v4"):
         if ink_backend in ("hip", "metal", "sycl") and kv_asked in ("k8v4", "k8v8"):
@@ -14549,7 +14861,7 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
         args += ["--draft", "off"]
     if vision and vision_path is not None:
         args += ["--vision", str(vision_path)]
-        reader = inkling_picture_reader(a.vision, gpu, ink_backend, ink_gpus)        # the Qwen rule for the reader; the engine takes --vision-reader (strata-inkling --info: vision_reader=1)
+        reader = inkling_picture_reader(a.vision, gpu, ink_backend, ink_gpus)        # the Qwen rule for the reader; the engine takes --vision-reader (an engine whose --info has no vision_reader= key has it too - ink_main.cpp prints none, so serve/inkling_kind.py asks the program instead)
         if reader:
             args += ["--vision-reader", reader]
     if mgpu_flags:
@@ -14575,6 +14887,10 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
         # what the run is made of, beside the flags: the container it was read from, the members cut out of it and
         # the sidecar's path (owner: "sidecar のパスを控える").  Keys setup does not write are carried over, so a
         # later re-setup of the same container keeps them.
+        # `photon_switch_wanted` is the config's switch, computed above (a container on the disk is "auto", the
+        # person's own `--gguf-dir` folder holds no container and is "off"): a setting of the config and not an
+        # argument, so nothing of it reaches the engine's command line from here.
+        cfg[photon_switch_wanted[0]] = photon_switch_wanted[1]
         cfg["photon_container"] = str(_PHOTON.get("url") or "")
         cfg["photon_box"] = _PHOTON["box"]
         cfg["photon_base"] = str(model_file)
@@ -14613,13 +14929,26 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None, explicit_args(a))
     script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
     ok(f"start script: {script.name}")
+    # owner, 2026-12-16, item 4: the script is checked before it is handed over.  Its engine is asked the way a start
+    # asks it, with the options the launcher builds, so a run config the engine refuses (`unknown option: --photon`,
+    # exit 2 on the distributed 0.1.81) says so here instead of after the install.  A check nobody waits for (an app
+    # run, a test) is turned off with STRATA_LAUNCH_CHECK=0; every other install checks.
+    status = ({"ok": True, "engine": "", "tried": 0}
+              if os.environ.get("STRATA_LAUNCH_CHECK", "1") in ("0", "false", "no")
+              else launch_script_status(cfg_path, engines=note_engine_order(inkling_family.SHAPE)))
+    checked = status["ok"] and bool(status.get("engine"))
+    if checked:
+        ok("start script checked: " + Path(status["engine"]).name + " runs the run config")
+    else:
+        warn(status.get("line") or "the start script's engine was not checked here")
+        warn("the start script is written but its engine does not run it yet - fix that and run START-HERE.bat --setup again")
     say()
-    say("All set.")
+    say("All set." if checked else "Installed, but the start script is not checked yet.")
     say(f"  API (OpenAI):     http://127.0.0.1:{port}/v1   (any API key; model name: anything)")
     say(f"  API (Anthropic):  http://127.0.0.1:{port}/v1/messages")
     say(f"  Next time:        just run {'START-HERE.bat' if WIN else './setup.sh'} (or {script.name}) - it starts right away")
     if a.no_start:
-        return 0
+        return 0 if checked else 1
     return start(cfg_path, port)
 
 
@@ -15185,7 +15514,8 @@ def main() -> int:
     if _model_peek and qwen4_family.external_repo(_model_peek):
         say(f"  --model {_model_peek}: an external Qwen4-35B-A3B repository (the files are downloaded from it, not from Strata's pinned table)")
     elif _photon_peek or (_model_peek and photon_container_url(_model_peek)):
-        say("  --photon: a PHOTON container is the model - its own base.gguf runs, and the HierGen sidecar is read out of it")
+        say("  a PHOTON container is the model: its own base.gguf runs, the HierGen sidecar is read out of it, and the "
+            "run config records the container - nobody writes an engine argument for it")
     ap.add_argument("--context", type=int)
     ap.add_argument("--rope-scaling", choices=["none", "linear", "yarn"],
                     help="the RoPE extension for a context past the model's trained 262144: linear (position "
@@ -15318,9 +15648,10 @@ def main() -> int:
                     help="what a GGUF is and whether Strata runs it, from its headers only (no download): a file, a "
                          "folder, a URL, ms:owner/repo (ModelScope) or hf:owner/repo, and optionally a variant name")
     ap.add_argument("--photon", metavar="FILE_OR_URL", default=None,
-                    help="a PHOTON container (.photon): a file, a file:// URL or a download address, with "
-                         "--family (inkling-2-mini): the members are taken out, the model runs from the container's "
-                         "own base.gguf and the run config names the container (--photon).  On its own, without "
+                    help="a PHOTON container (.photon): a file, a file:// URL or a download address.  This is a "
+                         "setup question, not an engine argument: with --family (inkling-2-mini) the members are "
+                         "taken out, the model runs from the container's own base.gguf, and the run config records "
+                         "the container, so the start script needs nothing written by hand.  On its own, without "
                          "--family, its header is only read and what it holds is shown (nothing is downloaded)")
     ap.add_argument("--cuda", choices=["12", "13", "auto"], default=os.environ.get("STRATA_CUDA") or None,
                     help="NVIDIA: the CUDA toolkit of this model's engine. auto (default): CUDA 13, the ready-made "

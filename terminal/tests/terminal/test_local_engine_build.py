@@ -120,6 +120,39 @@ class AddBuild(UpdaterCase):
         self.assertTrue(any(c.get("local_build") for c in report["components"]))
 
 
+class VersionOfBuild(unittest.TestCase):
+    """A local program names no version of its own (`strata-inkling --version` prints only its name), so the version
+    a package is filed under is the one the build folder's BUILD.json declares - and a folder that declares none is
+    still refused, as before.  The program is a stub of `subprocess.run`: no engine of this build is on the disk in a
+    unit test, and the point here is the answer the program gave, not the program."""
+
+    @staticmethod
+    def _version(what: str, build: dict | None = None) -> str:
+        done = mock.Mock(returncode=0, stdout=what + "\n", stderr="")
+        with mock.patch.object(local_engine.subprocess, "run", return_value=done):
+            return local_engine._version_of(Path("strata-inkling.exe"), Path("."), build)
+
+    def test_the_declared_version_is_taken_when_the_program_names_none(self):
+        self.assertEqual(self._version("strata-inkling 0.1.74 (built from source)", {"version": "0.1.74"}), "0.1.74")
+
+    def test_a_local_program_that_names_no_version_falls_back_to_the_build(self):
+        self.assertEqual(self._version("strata-inkling", {"version": "0.1.74"}), "0.1.74")
+
+    def test_a_version_the_program_answers_is_the_one_that_is_used(self):
+        self.assertEqual(self._version("strata 0.1.61 (built from source)", {"version": "9.9.9"}), "0.1.61")
+
+    def test_a_folder_that_declares_nothing_is_refused(self):
+        with self.assertRaises(local_engine.AddBuildError) as cm:
+            self._version("strata-inkling", {})
+        self.assertIn("without a version number", str(cm.exception))
+
+    def test_a_folder_that_does_not_run_is_refused(self):
+        with mock.patch.object(local_engine.subprocess, "run", side_effect=OSError("not a program")):
+            with self.assertRaises(local_engine.AddBuildError) as cm:
+                local_engine._version_of(Path("strata-inkling.exe"), Path("."), {"version": "0.1.74"})
+        self.assertIn("could not be run", str(cm.exception))
+
+
 class BuildRecord(unittest.TestCase):
     def test_the_family_and_cards_from_build_json(self):
         self.assertEqual(local_engine.backend_of({"cuda": "13.0", "archs": [75, 86]}), "cuda")

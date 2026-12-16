@@ -38,14 +38,31 @@ class AddBuildError(ValueError):
         self.exit_code = exit_code
 
 
+#: The programs a build folder can hold as its entrypoint: the Strata engine, and the program of one model shape
+#: (`strata-inkling` of the Inkling-2-Mini shape, the other names of strata_control/shape_engine.py).  The first name
+#: that is on the disk wins, so a folder that holds more than one still gives the Strata engine.
+_ENTRYPOINTS = ("strata", "strata-inkling", "strata-hy4", "strata-ling32", "strata-q4-lite")
+
+
+def entrypoint_name(folder: Path, target: str | None = None) -> str | None:
+    """The name of the engine program in a build folder (`strata`, `strata-inkling`, ...), without the platform's
+    suffix; None when it holds none.  A shape's own program is looked for as well as the Strata one, because a PHOTON
+    container runs on the engine of its own shape (terminal/setup.py `install_inkling2`, owner 2026-12-16)."""
+    suffix = ".exe" if (target or host_platform()).startswith("windows") else ""
+    for name in _ENTRYPOINTS:
+        if (folder / (name + suffix)).is_file():
+            return name
+    return None
+
+
 def _entrypoint(folder: Path) -> Path:
-    for name in ("strata.exe", "strata") if os.name == "nt" else ("strata",):
-        if (folder / name).is_file():
-            return folder / name
+    name = entrypoint_name(folder)
+    if name:
+        return folder / (name + (".exe" if os.name == "nt" else ""))
     raise AddBuildError(f"{folder} has no engine program (strata{'.exe' if os.name == 'nt' else ''}): give the folder `./setup --build` wrote it to", 2)
 
 
-def _version_of(exe: Path, folder: Path) -> str:
+def _version_of(exe: Path, folder: Path, build: dict | None = None) -> str:
     from strata_control.childenv import quiet_crash_env
     env = quiet_crash_env(dict(os.environ))               # a Strata program: no debugger dialog or backtrace on a crash (childenv)
     var = "PATH" if os.name == "nt" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
@@ -69,9 +86,16 @@ def _version_of(exe: Path, folder: Path) -> str:
         raise AddBuildError(f"the engine does not run on this computer: {why}. It was not added.", 5)
     text = f"{done.stdout}\n{done.stderr}"
     m = re.search(r"\b(\d+\.\d+\.\d+(?:\.\d+)?)\b", text)
-    if not m:
-        raise AddBuildError("the engine answered `--version` without a version number, so it was not added", 5)
-    return m.group(1)
+    if m:
+        return m.group(1)
+    # A build of this source names no version of its own (`--version` of a local `strata-inkling` says only its name).
+    # The BUILD.json `./setup --build` writes beside the program is asked instead, and its version is kept as it is
+    # written there: a package of a model shape must not be given the version of another package of the same shape
+    # (terminal/setup.py `photon_engine_package`, owner 2026-12-16).
+    declared = str((build or {}).get("version") or "").strip()
+    if declared:
+        return declared
+    raise AddBuildError("the engine answered `--version` without a version number, so it was not added", 5)
 
 
 def _build_record(folder: Path) -> dict:
@@ -107,6 +131,8 @@ def archs_of(build: dict, backend: str) -> list[str]:
 
 
 def _files(folder: Path, exe: Path) -> list[Path]:
+    """What a build folder is packed with: the program, and what the folder itself holds of the libraries and the
+    helpers (`_LIB`, `_HELPERS`) and the `BUILD.json`."""
     picked = [exe]
     for path in sorted(folder.iterdir()):
         if path == exe or not path.is_file():
@@ -114,6 +140,45 @@ def _files(folder: Path, exe: Path) -> list[Path]:
         if _LIB.search(path.name) or path.name in _HELPERS or path.name == "BUILD.json":
             picked.append(path)
     return picked
+
+
+def _packed(folder: Path, exe: Path, shape: str, root: Path, family: str) -> list[Path]:
+    """`_files()` of the build folder, with the libraries of the installed packages of `shape` added: a build folder
+    holds the program and none of what it was linked against, and a package with no DLL beside it does not start
+    (owner, 2026-12-16, item 2).  A library the folder has itself stays the folder's own; one it does not have is
+    taken from the first package of that shape and backend that holds it."""
+    picked = _files(folder, exe)
+    have = {p.name for p in picked}
+    for item in _installed(root, shape):
+        if family and item.backend and item.backend != family:
+            continue
+        for path in sorted(item.root.iterdir()):
+            if path.is_file() and _LIB.search(path.name) and path.name not in have:
+                picked.append(path)
+                have.add(path.name)
+    return picked
+
+
+def _installed(root: Path, shape: str) -> list:
+    """The readable packages of `shape` in the component folder `root` (`add_build` writes them there): the folders
+    `engine/` of `root` holds that read as that shape's own engine component, oldest first, and none when it holds
+    none.  `shape_engine.installed` takes the components folder and not a shape's own folder, and `add_build` is
+    given either (it re-points `root` for a shape), so the packages are read here from what is on the disk."""
+    from strata_control import shape_engine as SE
+    if not shape or not SE.valid(shape):
+        return []
+    folder = Path(root) / "engine"
+    found: list = []
+    try:
+        entries = sorted(item for item in folder.iterdir() if item.is_dir() and not item.name.startswith("."))
+    except OSError:
+        return []
+    for entry in entries[:64]:
+        try:
+            found.append(ec.read_manifest(entry, SE.component_id(shape)))
+        except (ec.ComponentProblem, OSError, ValueError):
+            continue
+    return sorted(found, key=lambda item: (ec._version_key(item.version), item.root.name))
 
 
 def _sha256(path: Path) -> str:
@@ -124,15 +189,35 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def add_build(root: Path, folder: Path, *, backend: str | None = None, detected: str | None = None) -> dict:
+def add_build(root: Path, folder: Path, *, backend: str | None = None, detected: str | None = None,
+              component: str | None = None, shape: str | None = None) -> dict:
     """Copy the build in `folder` into the components folder `root` as a local, unsigned package; returns {"folder", "version", "backend", "archs",
     "files", "bytes"}. Nothing is switched here (the caller chooses it with the same switch as `strata components use`). AddBuildError: refused,
-    nothing written."""
+    nothing written.
+
+    `component` / `shape`: the package is of one model shape and not of the Strata engine (`component:strata-inkling`,
+    shape `inkling2`), so it is written with that component's id and `shape` member and into that shape's own folder
+    (strata_control/shape_engine.py `root`).  A PHOTON container runs on such an engine, and the released packages of
+    the other models are not touched (terminal/setup.py, owner 2026-12-16).  Without them this is the Strata engine,
+    as before.  The package is packed with the libraries of the packages already installed of that shape, because a
+    build folder holds the program and none of the DLLs it was linked against (`_packed`)."""
     folder = Path(folder).expanduser().resolve()
     if not folder.is_dir():
         raise AddBuildError(f"{folder} is not a folder", 2)
     exe = _entrypoint(folder)
     build = _build_record(folder)
+    from strata_control import shape_engine as SE
+    if component or shape:
+        shape = shape or (SE.shape_of_component(component) if component else None)
+        if shape is None or not SE.valid(shape):
+            raise AddBuildError(f"{shape or component} is not a model shape, so it has no engine package of its own", 2)
+        component = component or SE.component_id(shape)
+        if SE.component_id(shape) != component:
+            raise AddBuildError(f"{component} is not the component of the shape {shape}", 2)
+        root = SE.root(shape, Path(root))
+    else:
+        component = ec.COMPONENT_ID
+        shape = ""
     family = (backend or backend_of(build) or "").strip().lower()
     if not family:
         raise AddBuildError("the build does not say which kind of graphics card it is for (no BUILD.json): add --backend cuda, hip, sycl, metal or cpu", 2)
@@ -142,7 +227,7 @@ def add_build(root: Path, folder: Path, *, backend: str | None = None, detected:
         raise AddBuildError(f"a {family} engine cannot run on this computer ({why})", 5)
     if detected and family not in (detected, "cpu"):
         raise AddBuildError(f"this is a {family} engine, and this computer's graphics card needs a {detected} engine", 5)
-    version = _version_of(exe, folder)
+    version = _version_of(exe, folder, build)
     archs = archs_of(build, family)
     if not archs and family == "cuda":
         archs = list(ec.cuda_archs_present())            # built here, for this PC's cards (setup --build builds for them)
@@ -151,7 +236,7 @@ def add_build(root: Path, folder: Path, *, backend: str | None = None, detected:
     if not archs and family != "cpu":
         raise AddBuildError("the build does not say which cards it has code for (no archs in BUILD.json), and this PC's cards could not be read", 2)
     name = f"{version}-{target}-{family}{LOCAL_SUFFIX}"
-    engines = ec.engine_dir(Path(root))
+    engines = ec.engine_dir(root)
     final = engines / name
     if final.exists():
         raise AddBuildError(f"a local engine {version} is already added ({final}); remove it first with `strata components remove {name}`", 2)
@@ -159,20 +244,22 @@ def add_build(root: Path, folder: Path, *, backend: str | None = None, detected:
     staging = Path(tempfile.mkdtemp(prefix=".add-", dir=engines))
     try:
         entries = []
-        for src in _files(folder, exe):
+        for src in _packed(folder, exe, shape, root, family):
             dst = staging / src.name
             shutil.copy2(src, dst)
             entries.append({"path": src.name, "sha256": _sha256(dst), "bytes": dst.stat().st_size})
-        manifest = {"schema_version": 2, "id": ec.COMPONENT_ID, "name": ec.COMPONENT_ID, "version": version, "platform": target,
+        manifest = {"schema_version": 2, "id": component, "name": component, "version": version, "platform": target,
                     "backend": family, "archs": archs, "min_driver": {}, "build_id": "local:" + str(build.get("source") or "unknown"),
                     "min_runtime": None, "entrypoint": exe.name, "files": entries, "signature": None, "local": True,
                     "notes": "built on this computer (strata components add-build); not signed by Strata"}
+        if shape:
+            manifest["shape"] = shape
         (staging / ec.MANIFEST).write_text(json.dumps(manifest, indent=1) + "\n", encoding="utf-8")
-        component = ec.read_manifest(staging)
-        ec.verify(component, full=True)
+        read = ec.read_manifest(staging, component)
+        ec.verify(read, full=True)
         os.replace(staging, final)
     finally:
         if staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
     return {"folder": name, "version": version, "backend": family, "archs": manifest["archs"], "files": len(entries),
-            "bytes": sum(e["bytes"] for e in entries), "path": str(final)}
+            "bytes": sum(e["bytes"] for e in entries), "path": str(final), "component": component, "shape": shape}

@@ -92,12 +92,14 @@ class Wiring(unittest.TestCase):
         i = text.index("named = gguf_dir_choices(Path(a.gguf_dir), a.family, a.model)")
         self.assertIn("if a.gguf_dir and not (a.family and a.model):", text[i - 200:i])
         self.assertIn("if len(named) == 1:", text[i:i + 120])
-        # the family menu (Step 2): the first ask("Which model?" ...) in setup.py is the family menu's
-        self.assertLess(i, text.index('ask("Which model?"'))
-        # the size menu of the generic path (Step 2, after the family dispatch).  setup.py carries one more
-        # `Which size?` line earlier - an own-path family's (Qwen4's) install - and it sits before Step 2's
-        # generic code, so a plain text.index would compare against the wrong line (the failure of 2026-12-11).
-        # The order this test guards is: the folder's answer is read before any of the menus ask.
+        # The order this test guards is: the folder's answer is read before the menus ask.  A plain
+        # text.index('ask("Which model?"') is the wrong line to compare against - setup.py carries that
+        # sentence twice, and the earlier one is a family install's own question, not the family menu
+        # (the failure of 2026-12-11 was the `Which size?` line; the model line repeats the same trap once
+        # the PHOTON container joined the model screen).  So: the first ask after the line, and nothing
+        # before it except that same line's own guard.
+        self.assertLess(i, text.index('ask("Which model?"', i))
+        # the size menu of the generic path (Step 2, after the family dispatch), the first one after this line
         size_at = text.index('model = a.model or names[int(ask("Which size?"', i)
         self.assertLess(i, size_at)
 

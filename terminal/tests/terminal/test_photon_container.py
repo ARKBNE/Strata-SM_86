@@ -303,12 +303,14 @@ def test_the_alignment_matches_the_cpp_reader():
     assert pc.MAGIC == MAGIC
 
 
-def _install_run(tmp_path, monkeypatch, *, asked_vision="no"):
+def _install_run(tmp_path, monkeypatch, *, asked_vision="no", engine=None):
     """Drive `install_inkling2` the way `--photon FILE --family inkling-2-mini` does, with every step that needs a
     PC, an engine or the network stubbed: returns (the run's args object, {"cfg": the config it wrote}).
 
     `asked_vision` is what the run was asked for (`--vision yes|no|gpu|cpu`): the default run is a `--vision no`, and
-    `"yes"` is the route where a picture reader has to be fetched into the model folder."""
+    `"yes"` is the route where a picture reader has to be fetched into the model folder.  `engine` is the program the
+    install builds and keeps as a PHOTON package (owner, 2026-12-16, item 2); `None` (the default) is a PC with no
+    `engine/` to build from, which is the route that warns and uses the released engine."""
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
     import setup as S
@@ -318,7 +320,7 @@ def _install_run(tmp_path, monkeypatch, *, asked_vision="no"):
     box = tmp_path / "sample.photon"
     box.write_bytes(container({**published_header(), "entries": entries}, [("base.gguf", 4096), ("hierarchy.gguf", 8192)]))
     h = pc.parse_header(box.read_bytes())
-    info = {"url": str(box), "header": h, "family": "inkling-2-mini",
+    info = {"url": str(box), "source": str(box), "header": h, "family": "inkling-2-mini",
             "members": {m.name: m for m in (h.base, h.sidecar) if m is not None}}
 
     class A:
@@ -326,6 +328,7 @@ def _install_run(tmp_path, monkeypatch, *, asked_vision="no"):
         model = S.PHOTON_BUILD
         family = "inkling-2-mini"
         yes = no_start = check = inspect = False
+        build = False                                      # --build: the source tree here compiles the engine
         context = None
         vision = asked_vision
         parallel = None
@@ -343,6 +346,16 @@ def _install_run(tmp_path, monkeypatch, *, asked_vision="no"):
 
     written: dict = {}
     asked: list = []                                  # every question the run asked, in order
+    monkeypatch.setenv("STRATA_LAUNCH_CHECK", "0")    # the end-of-install check asks a real program: this test has none
+    built: list = []
+    if engine is not None:
+        def stub_photon_package(aa, shape, gpu, hip, cuda_tk, _engine=engine):
+            """`photon_engine_package` without a compiler: the package the source build would have left behind."""
+            built.append((shape, _engine))
+            return Path(_engine)
+        monkeypatch.setattr(S, "photon_engine_package", stub_photon_package)
+    else:
+        monkeypatch.setattr(S, "build_shape_engine", lambda *args, **kw: None)
 
     def answer(question, choices, default, yes, shown=None, free=None):
         """A PHOTON install asks the questions of this family and nothing of its own (owner, 2026-12-15), and a test
@@ -353,7 +366,15 @@ def _install_run(tmp_path, monkeypatch, *, asked_vision="no"):
         return default
 
     a = A()
-    monkeypatch.setattr(S, "photon_fetch", lambda aa, folder, i=None, **kw: _plain_fetch(i, Path(folder)))
+    def stub_photon_fetch(aa, folder, i=None, **kw):
+        """`photon_fetch` with the container already on the disk: the members are cut into `folder`, and - as the real
+        one does - the container's own path is recorded (`_PHOTON["file"]`), which is what the run config's `"photon"`
+        switch is decided from."""
+        out = _plain_fetch(i, Path(folder))
+        S._PHOTON["file"] = str(box)
+        return out
+
+    monkeypatch.setattr(S, "photon_fetch", stub_photon_fetch)
     monkeypatch.setattr(S, "engine_step", lambda *args, **kw: (None, tmp_path / "engine", {"component": "missing"}, [], {"index": 0}, None))
     def stub_fetch(aa, name, folder, own):
         """`inkling_fetch` with the network mocked: the file appears in the model folder, the size it has on the
@@ -419,7 +440,8 @@ def _plain_fetch(info: dict, folder: Path) -> dict:
 
 def test_a_photon_run_config_names_the_container_and_its_base(tmp_path, monkeypatch):
     """`--photon FILE --family inkling-2-mini`: the run config's `--native` is the container's own base.gguf, the
-    `--photon` beside it is the container on the disk, and the sidecar's path is recorded (decision (i), §3.5.4)."""
+    container and the sidecar are recorded beside it, and the switch is a setting of the config and not an argument
+    (owner, 2026-12-16, item 1) - decision (i), §3.5.4."""
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
     import setup as S
@@ -430,7 +452,8 @@ def test_a_photon_run_config_names_the_container_and_its_base(tmp_path, monkeypa
     assert a._asked == ["Context?"], a._asked       # the family's own question, answered with its default
     args = cfg["args"]
     assert args[0] == "--native" and args[1].endswith("base.gguf"), args
-    assert "--photon" in args and args[args.index("--photon") + 1].endswith("sample.photon"), args
+    assert "--photon" not in args, "--photon is the config's setting, never an argument a person writes"
+    assert cfg["photon"] == "auto", "a container on the disk: the engine decides from it"
     assert cfg["photon_base"].endswith("base.gguf") and cfg["photon_sidecar"].endswith("hierarchy.gguf")
     assert cfg["photon_box"] == "sample.photon"
     assert cfg["photon_hierarchy"]["chunk_size"] == 512 and cfg["photon_hierarchy"]["prefix_tokens"] == 16
@@ -461,7 +484,7 @@ def test_a_photon_install_reaches_the_end_with_and_without_a_picture_reader(tmp_
     args = cfg["args"]
 
     assert args[0] == "--native" and args[1].endswith("base.gguf"), args
-    assert "--photon" in args and args[args.index("--photon") + 1].endswith("sample.photon"), args
+    assert "--photon" not in args and cfg["photon"] == "auto", "the switch is the config's own setting (item 1)"
     assert cfg["photon_sidecar"].endswith("hierarchy.gguf")
     assert args[args.index("--draft"): args.index("--draft") + 2] == ["--draft", "off"], "no DFlash 2 file: no drafter"
 
@@ -489,13 +512,57 @@ def test_a_photon_install_reaches_the_end_with_and_without_a_picture_reader(tmp_
     assert cfg["parallel"] >= 1 and cfg["drafting"] in ("off", "auto", "dflash2")
 
 
-def test_the_photon_engine_argument_is_a_file_or_off():
+def test_the_photon_switch_of_a_run_config_is_a_file_or_off(tmp_path):
+    """Item 1: the switch a run config carries (`cfg["photon"]`) and the container it points at.
+    `photon_switch_pair` is the pair `install_inkling2` writes - the key's name and its value, never an argument
+    (owner, 2026-12-16)."""
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
     import setup as S
-    assert S.photon_engine_args("C:/models/inkling-2-mini/x.photon") == ["--photon", "C:/models/inkling-2-mini/x.photon"]
-    assert S.photon_engine_args(None) == ["--photon", "off"]
-    assert S.photon_engine_args("https://hf.co/o/r/resolve/main/x.photon") == ["--photon", "off"], "an address is not a file the engine can open"
+
+    box = tmp_path / "x.photon"
+    box.write_bytes(MAGIC)
+    assert list(S.photon_switch_pair(box)) == ["photon", "auto"]
+    assert list(S.photon_switch_pair(None)) == ["photon", "off"], "no container on the disk: the model runs plain"
+    assert list(S.photon_switch_pair(Path("https://hf.co/o/r/resolve/main/x.photon"))) == ["photon", "off"], "an address is not a file"
+    assert list(S.photon_switch_pair(tmp_path / "other.gguf")) == ["photon", "off"], "not a container"
+
+
+def test_the_launch_script_names_the_server_and_the_config(tmp_path):
+    """Item 4's script: `write_run_script` writes `launch_command`, the command an install checks, so the script and
+    the check cannot name different commands."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+
+    cfg_path = tmp_path / "strata-sample.json"
+    cfg_path.write_text(json.dumps({"exe": "strata-inkling.exe", "args": ["--native", "base.gguf"]}), encoding="utf-8")
+    cmd = S.launch_command(cfg_path, 8099, True)
+    assert cmd[1].endswith("server.py") and "--config" in cmd and str(cfg_path) in cmd and "--port" in cmd
+    assert cmd[-1] == "--open" and "--open" not in S.launch_command(cfg_path, 8099, False)
+    home = tmp_path / "home"
+    home.mkdir()
+    with mock.patch.object(S, "home", lambda: home):
+        script = S.write_run_script("Sample", cfg_path, 8099, True)
+    text = script.read_bytes().decode("utf-8") if S.WIN else script.read_text(encoding="utf-8")
+    assert "server.py" in text and str(cfg_path) in text and "--open" in text
+
+
+def test_a_build_folder_of_a_shape_names_its_program(tmp_path):
+    """Item 2's placement: `local_engine.entrypoint_name` finds the program a build folder holds (`strata-inkling`),
+    and a folder without one has none - which is what `add_build` refuses."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT / "terminal"))
+    from strata_control import local_engine
+
+    build = tmp_path / "build"
+    build.mkdir()
+    (build / ("strata-inkling" + (".exe" if local_engine.os.name == "nt" else ""))).write_bytes(b"MZ")
+    assert local_engine.entrypoint_name(build) == "strata-inkling"
+    empty = build / "empty"
+    empty.mkdir()
+    assert local_engine.entrypoint_name(empty) is None
+    assert local_engine._ENTRYPOINTS[0] == "strata", "a folder with both keeps the Strata engine"
 
 
 def test_the_photon_install_route_is_a_list_of_families():

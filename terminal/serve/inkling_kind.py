@@ -210,6 +210,96 @@ def _strip_flag(args: list[str], flag: str) -> list[str]:
     return out
 
 
+#: The run config's PHOTON switch (setup.py PHOTON_KEY): `"auto"` | `"on"` | `"off"`
+PHOTON_KEY = "photon"
+#: The engine's own option for a container (ink_main.cpp: `--photon off | on | <a .photon path>`)
+PHOTON_FLAG = "--photon"
+#: The picture reader's option (ink_main.cpp: `--vision-reader auto|gpu|cpu`; `--help` lists it on every engine of this
+#: family, the released 0.1.81 included).
+READER_FLAG = "--vision-reader"
+#: An option's name as bytes of the program, the way `slot_cache_args` looks for `--slot-cache-mib`: an engine that
+#: refuses an option it does not know answers `unknown option: <flag>` and ends with exit 2, and the program can be
+#: read without starting it (a released engine that knows no `--photon` does exactly that - 0.1.81 does).
+PHOTON_FLAG_BYTES = b"--photon"
+READER_FLAG_BYTES = b"--vision-reader"
+
+
+def program_takes(exe, flag_bytes: bytes) -> bool:
+    """Does the engine program `exe` know the option `flag_bytes` names?  Read out of the program's own bytes, the way
+    `slot_cache_args` asks for `--slot-cache-mib`: no process is started and an engine that is already running is not
+    touched.  `--help` would say the same, but running the program needs its libraries and can pop a crash dialog."""
+    try:
+        with open(str(exe), "rb") as f:
+            return flag_bytes in f.read()
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def takes_reader(exe) -> bool:
+    """Does the engine program `exe` take `--vision-reader`?  Its `--info` line answers nothing about it (ink_main.cpp
+    `cmd_info` prints no `vision_reader=` key; only the serve INFO line does, and that needs a model and a card), so
+    the program's own bytes are the answer."""
+    return program_takes(exe, READER_FLAG_BYTES)
+
+
+def photon_switch(cfg: dict) -> str:
+    """The PHOTON setting of a run config: `"auto"` (the default), `"on"` or `"off"`; a wrong or missing value is
+    `"auto"` - a config written before the key has no opinion, and the model decides."""
+    v = str(cfg.get(PHOTON_KEY) or "auto").strip().lower()
+    return v if v in ("auto", "on", "off") else "auto"
+
+
+def photon_box_of(cfg: dict) -> str | None:
+    """The `.photon` container this run config can hand to an engine, as a file on the disk or None: the
+    `photon_container` key (a download address is not a file an engine can open), a `--photon <file>` an install of
+    an earlier Strata left in `args`, or a container beside the config's own model file.
+
+    A container whose members were cut out stays where it was, so the last of the three is how a model that carries
+    one is recognised when no key was written."""
+    items = [str(a) for a in (cfg.get("args") or ())]
+    named = [cfg.get("photon_container")]
+    named += [a for i, a in enumerate(items) if a == PHOTON_FLAG and i + 1 < len(items)]
+    for value in named:
+        t = str(value or "").strip()
+        if t and not t.startswith(("http://", "https://")) and Path(t).suffix.lower() == ".photon" and Path(t).is_file():
+            return t
+    native = model_of(cfg)
+    if native:
+        found = sorted(Path(native).parent.glob("*.photon"))
+        if found:
+            return str(found[0])
+    return None
+
+
+def photon_takes_flag(exe) -> bool:
+    """Does the engine program `exe` know `--photon`?  Read out of the program's own bytes (`program_takes`)."""
+    return program_takes(exe, PHOTON_FLAG_BYTES)
+
+
+def photon_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
+    """The engine's `--photon` for this run config, and only for an engine that takes it (owner, 2026-12-16).
+
+    `"photon": "off"` is the untouched path and nothing is added.  `"on"` hands the container over even where the
+    record names none; `"auto"` (the default, and what every config written before the key has) hands it over when a
+    container is there.  An engine without the flag - the released 0.1.81 - gets none and runs the model it has, with
+    one plain line where the engine used to answer `unknown option: --photon` and exit 2."""
+    want = photon_switch(cfg)
+    if want == "off":
+        return []
+    box = photon_box_of(cfg)
+    if not photon_takes_flag(exe):
+        if announce and (want == "on" or box is not None):
+            print("[strata] Inkling-2-Mini: this engine cannot read a PHOTON container, so the model runs plain "
+                  "(update Strata for the engine that can)", flush=True)
+        return []
+    if box is None:
+        if announce:
+            print('[strata] Inkling-2-Mini: "photon" is on but no .photon container is on the disk, so the model '
+                  "runs plain", flush=True)
+        return []
+    return [PHOTON_FLAG, box]
+
+
 def fit_dspark(args: list, info: dict | None, announce: bool = True) -> tuple[list, dict | None]:
     """The drafter file this engine can read. An engine that does not list dspark_f32_widen=1 in its --info line cannot use the original
     mtp.safetensors (it drafts nothing the target accepts): the Unsloth Q8_0 file beside it is passed instead, and with none the run starts without a
@@ -238,12 +328,19 @@ def fit_dspark(args: list, info: dict | None, announce: bool = True) -> tuple[li
 
 def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> list[str]:
     """Build start args for `strata-inkling`, preserving `--parallel 1..64`, `--max-context`, `--vision`,
-    Main-first `--gpus` + `--layer-split`, and `--draft dflash2|off`."""
+    Main-first `--gpus` + `--layer-split`, and `--draft dflash2|off`.  `--photon` is added here and nowhere else: it
+    is the run config's `"photon"` setting turned into the engine's own option, for the engine that takes it."""
     from strata_control import inkling_family, user_args
     args = list(cfg["args"])
     mine = user_args.capture(cfg)
     if mine:
         args = user_args.merge(args, mine)
+    # PHOTON (owner, 2026-12-16): a container is a property of the model and of the engine, never of a command line.
+    # An older Strata wrote `--photon <file>` into "args" (and `capture` reads a hand-added flag back as the person's
+    # own), so the flag is taken out of the generated list here and rebuilt by `photon_args` from the config's own
+    # keys - a released engine without the option would otherwise answer `unknown option: --photon` and exit 2.
+    args = _strip_flag(args, PHOTON_FLAG)
+    args += photon_args({**cfg, "args": args}, exe, announce=announce)
     # #6497: honor a configured CPU thread limit (`--pool-workers N`) on Inkling by translating it to `--threads N`.
     if "--pool-workers" in args:
         pw_val = None
@@ -322,7 +419,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         del args[at:at + 2]
         if announce:
             print(f"[strata] {NO_IMAGES_NOTE}", flush=True)
-    args = fit_vision_reader(args, cfg, info, announce)
+    args = fit_vision_reader(args, cfg, info, announce, exe)
     args = slot_cache_args(args, cfg, exe, announce)
     args = conversation_cache_args(args, cfg, exe, announce)
     return args
@@ -424,14 +521,23 @@ def detected_reader(cfg: dict) -> tuple[str | None, float]:
     return VR.inkling_reader(None, gib), gib
 
 
-def fit_vision_reader(args: list, cfg: dict, info: dict | None, announce: bool = True) -> list:
-    """`--vision-reader` for the engine that knows it (`--info` says vision_reader=1), dropped for one that does not (it refuses an option it does not know).
+def fit_vision_reader(args: list, cfg: dict, info: dict | None, announce: bool = True, exe: str | None = None) -> list:
+    """`--vision-reader` for the engine that knows it, dropped for one that does not (it refuses an option it does not know).
+
+    Which engine knows it is asked of the program (owner, 2026-12-16).  The old test was `--info`'s `vision_reader=1`,
+    and `cmd_info` prints no such key on either build (ink_main.cpp; only the serve INFO line carries it, and that
+    needs a model and a card), so the test was never true and every engine - the released 0.1.81 included - got the
+    flag dropped with "this engine does not take --vision-reader".  `takes_reader(exe)` reads the program's bytes
+    instead, the way `slot_cache_args` asks for `--slot-cache-mib`; with no program to read (a test, an engine not on
+    the disk) an `--info` key that does say it is still believed, so a newer engine that answers there keeps working.
+
     A run config with `--vision` and no reader flag (written before the rule, or by the app's Pictures step) gets the reader this machine's rule gives, when the
     card can be read, so the server (picture size cap and silence allowance) and the engine agree; the person's own flag, in args or user_args, always stays."""
     from strata_control import vision_reader as VR
     if "--vision" not in args:
         return VR.set_reader_arg(args, None)
-    knows = (info or {}).get("vision_reader") == "1"
+    says = str((info or {}).get("vision_reader") or "").strip().lower()
+    knows = says in ("gpu", "cpu", "off", "1") or (exe is not None and takes_reader(exe))
     have = VR.reader_arg(args)
     if have is not None and not knows:
         if announce:
