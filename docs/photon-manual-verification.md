@@ -32,7 +32,9 @@ confirmed so far, so every item below is written against it and against no other
 | the shared hierarchy agrees with the reference | `photon_hiergen_test` in the CPU configure `build/photon-hier/scratch/cfg-photon`, cases `ref-q4`, `ref-ink`, `ref-real-ink` | `0 failed, 0 skipped` (commit `868dc1bcf`) |
 | the same, in a CUDA configure, after the CUDA call site | `cmake --build …/cfg-cuda --target photon_sidecar_test photon_hiergen_test ink_photon_adapter_test ink_photon_refusals_test` and `ctest -C Release -R photon` / `-R ink_photon`, 2026-12-15 | **5 / 5 tests passed, 0 failed** (`photon_sidecar_test`, `photon_hiergen_test`, `photon_hiergen_ref_fixtures`, `ink_photon_adapter_test`, `ink_photon_refusals_test`); the parity test itself: `photon_hiergen_test: 0 failed, 0 skipped` |
 | the CUDA backend compiles | `cmake --build …/cfg-cuda --target strata-inkling strata_inkling_cuda strata_inkling_cuda_sm120 strata_photon`, CUDA 13.3, `STRATA_INK_CUDA_ARCHS=86`, Release | exit 0, `ink_cuda_backend.cu.obj` compiled, 0 `error C` (commit `62d9bb8bb`) |
-| the engine runs and still lists the flag | `strata-inkling --version`, `--help` from `…/cfg-cuda/src/inkling2/` | `strata-inkling 0.1.74`; `--photon off\|on\|FILE` still printed |
+| the CUDA backend compiles again, after 作業 4's read-back | the same target, `cmake --build build\photon-hier\scratch\cfg-cuda --target strata-inkling --config Release`, inside `vcvars64.bat`, 2026-12-16 | exit 0, 0 `error C`, `strata-inkling.exe` 11 928 064 bytes at 13:53 (`build/photon-hier/scratch/build-5a.log`). The tree's own Ninja build has **no** MSVC include path of its own: a build run outside `vcvars64.bat` answers `fatal error C1083: 'algorithm'` for all three test targets (`…/build-5b.log`), which is the same rule 1.2 records |
+| the CUDA tests pass after it | `ink_photon_adapter_test`, `ink_batch_budget_test`, `ink_photon_refusals_test`, `…/cfg-cuda/src/inkling2/ink_photon_sidecar_handover_test`, 2026-12-16 | **4 / 4, exit 0 each**: `all checks passed (0 failed)` x 3 and `ink_batch_budget_test OK` (`test-5a..5d.log`) |
+| the engine runs and still lists the flag | `strata-inkling --version`, `--help` from `…/cfg-cuda/src/inkling2/` | `strata-inkling 0.1.74` (re-measured 2026-12-16 on the build that carries 作業 4, exit 0); `--photon off\|on\|FILE` still printed |
 | the card | `nvidia-smi`, 2026-12-15 | **RTX 3090, 24576 MiB total, 24021 MiB used, driver 621.24** — about 555 MiB free, so nothing GPU-heavy was run on it |
 | the server on 11072 | `netstat -ano \| findstr :11072`, then the process table | the listener is **PID 19764**, `python.exe`, `terminal/serve/server.py --engine strata --config D:\AI\Strata-SM_86\terminal\strata-qwen4-35b-a3b-quasar-qat-qwen4-35b-a3b-gguf.json --port 11072 --open`, its parent **PID 15832**. **The PID moves: read it again before every stop** |
 
@@ -137,6 +139,25 @@ strata-inkling: PHOTON: this engine's hidden size (kInkHidden / InkCfg::hidden, 
   sidecar: width 32 rank 16 chunk 64 prefix 4, trained weights
   settings: --cpu (yes)
 ```
+
+**Re-measured 2026-12-16, on the build that carries 作業 3's K/V and short-conv drop and 作業 4's read-back.** Both
+builds, the same command, through PowerShell (`*>` for the combined stream: `cmd`'s `%errorlevel%` is not expanded by
+the shell this page's commands run in, and a `&`-chained command reports the exit code of the last command, not the
+one asked for): `EXIT_CPU=2`, `EXIT_CUDA=2`, and the two logs agree line for line on the figures
+(`build/photon-hier/scratch/ink-photon-selfcheck-16.log`, `…-16cuda.log`):
+
+```
+strata-inkling: PHOTON: this engine's hidden size (kInkHidden / InkCfg::hidden, 2304) against the sidecar's `width` (32): …
+  hierarchy: chunk 64 prefix 4 tail 16 steps 8 source aa
+  sidecar: width 32 rank 16 chunk 64 prefix 4, trained weights
+  base: the container's own model, sha256 aa (the sidecar names aa)
+  settings: --cpu (yes)   /   settings: --cpu (no)      <- the two builds' only difference
+  settings: the engine's hidden size 2304 against the sidecar's `width` 32
+```
+
+The refusal is reached BEFORE any model file is opened, so this figure is a count of the start-up report and not a
+decode: it says the two builds print the same two numbers for the same container, which is what condition A and D ask
+for before a card is involved.
 
 and, beside it, the `settings:` lines this build prints and the CUDA build's do not (Step 3's report block,
 `ink_photon_run_report`).
@@ -423,12 +444,36 @@ is **not run yet** and is what this item is for.
 | **condition C against the card** | 2.3, on a card output | the test's last line |
 | **where the context enters (question 9)** | the same capture, with 16 rows of `width` floats sitting where a token lookup would have put them (`d_cur`, `ink_runner.cuh` 6435-6438) instead of a copy to host memory. That is the one measurement that separates the three options on cost, and it is the same start as the row above - [`docs/photon-context-hook.md`](photon-context-hook.md) §5 experiment 1 | whether the capture is taken and reused, and the two tok/s |
 
+**What the reading of the code adds, and it is NOT a measurement.**  The four items above are run-time facts and stay
+unmeasured.  Three figures below are counted from the source on 2026-12-16 and are labelled as counts, because a
+reader who has the tree open can check them and a reader who has a card can check them better:
+
+- **The D2H copy's size, per call.**  `photon_run_rows()` (`ink_cuda_backend.cu` 3020-3038) copies
+  `M × kInkHidden × sizeof(float)` = `M × 2304 × 4` bytes and then synchronises the stream.  At the sidecar's own
+  `chunk` of 512 that is **9 437 184 bytes** (9.0 MiB) per pooled chunk, and per step it is `M` rows — a decode step is
+  `M = 1`, **18 432 bytes**.  Both are a count of the launch at `ink_runner.cuh` 6435-6438 and the size of the buffer
+  it writes (`al(d_cur, MB * kInkHidden)`, 3758), not a timing.
+- **Whether the host round trip is inside the captured graph.**  `photon_run_rows()` is called from
+  `run_single_slot_seq`'s loop (`ink_cuda_backend.cu` 1896), which is **outside** `runner_->forward_seq()`; the
+  capture is taken inside `forward_seq()` at `ink_runner.cuh` 7390-7429 and the call at 1896 runs after it returns.
+  So the copy is not inside the capture on the graph path.  What the first measurement above has to establish is the
+  other half: whether the capture is still TAKEN, and whether the graph survives a host copy that runs between two
+  launches of it.
+- **Where the rows would enter on the card.**  The 2.4 row "where the context enters (question 9)" is answered by
+  `d_cur`, the buffer `k_ink_embed_norm` writes at `ink_runner.cuh` 6435-6438 and `6579-6582`, and the copy at
+  `ink_cuda_backend.cu` 3028-3030 is the same rows taken off the card.  The card's own three prefill modes -
+  `forward_seq_allvram_macro` (8704 tokens), `forward_seq_layer_major` and the chunked `eff_chunk_run_` path - all
+  call `photon_run_rows()` once per `run_single_slot_seq` chunk, at the same place (1896), so the flag's cost is per
+  chunk and not per mode.  **That is a count of call sites**, and whether the macro path's own `d_cur` holds the same
+  rows at the moment of the copy (`ink_runner.cuh` 6775-6777 writes them through `pack_cur`) is **unconfirmed static
+  analysis** and belongs to the same run.
+
 **Criterion.** Nothing is a pass or a fail today — these are the first measurements. What they have to carry is a
 number with what it was measured on, which is the rule of `AGENTS.md`: a claim without a measurement is not a claim.
 
 **Paste / undo / roll back.** As 2.3. The files are `engine/src/inkling2/cuda/ink_cuda_backend.cu` and
-`engine/src/inkling2/cuda/CMakeLists.txt` (commit `62d9bb8bb`); `git checkout -- <either>` restores the pre-Step-4
-build, and `--photon off` is unchanged either way.
+`engine/src/inkling2/cuda/CMakeLists.txt` (commit `62d9bb8bb`, rebuilt for 作業 4 as `15c08bd28`); `git checkout --
+<either>` restores the pre-Step-4 build, and `--photon off` is unchanged either way.
 
 ### 2.5 Condition D — does it fit in 24 GB
 
@@ -556,10 +601,10 @@ stops of section 2 are the owner's, one at a time, with the PID read again each 
 
 | condition | what measures it | today |
 |---|---|---|
-| A | the install step + the start-up line of the log | route in place; **never downloaded on this PC** |
+| A | the install step + the start-up line of the log | route in place; **never downloaded on this PC**. The start-up report itself is measured on both builds and agrees line for line (1.2, 2026-12-16, `EXIT_CPU=2` / `EXIT_CUDA=2`) |
 | B | the two greedy token lists | not run |
 | C | the parity test, CPU **and** CUDA | CPU **done** (`0 failed, 0 skipped`, and 5 / 5 tests in a CUDA configure on 2026-12-15); CUDA output **not run** |
-| D | the planner's numbers and the refusal list | the refusal rule is in and tested; the 24 GB fit is **not priced** |
+| D | the planner's numbers and the refusal list | the refusal rule is in and tested (`ink_photon_refusals_test`, exit 0 on 2026-12-16 after 作業 4); the 24 GB fit is **not priced** |
 | E | the measured run | nothing measured |
 
 ---
@@ -596,7 +641,30 @@ Not guessed; each one is an open point the code does not answer.
 7. **When does `photon_hierarchy_applied()` flip?** The owner's rule is the commit where the hierarchy actually
    affects decoding and conditions B and C pass on the CPU **and** on the card. Until then every adapter call answers
    `applied = false` and every run prints the **not applied** line — which is the state of all four commits
-   (`868dc1bcf`, `c7315c4c8`, `a4ac939a6`, `62d9bb8bb`).
+   (`868dc1bcf`, `c7315c4c8`, `a4ac939a6`, `62d9bb8bb`) and of the two after them (`15c08bd28`, the K/V and
+   short-conv drop with the read-back; `c70096b13`, this page's own §2.4 and 1.2 figures).
+   **作業 7, why the switch is still `false` - the four facts, each of them a check this page can repeat:**
+   - **The switch is one line and it is read in one place.**  `photon_sidecar.hpp` 64,
+     `inline bool photon_hierarchy_applied() { return false; }`, reached through `ink_photon_hierarchy_switch()`
+     (`ink_photon_adapter.h` 68) and from `ink_photon_hierarchy_ready()` (96), whose refusal is the sentence a run
+     prints: *"the hierarchy is not switched on yet (photon_hierarchy_applied() is false), so the run keeps the plain
+     path"*.  `photon_sidecar.cpp` 206 is the only other reader, in `photon_start_line()`.
+   - **The CPU side is written and tested, and the test does not go through the switch.**  `InkPhotonRun::pool()`
+     refuses on the GEOMETRY only (`ink_photon_adapter.h` 215-217, `ready()` -> `ink_photon_geometry_ready()`), so
+     `ink_photon_adapter_test` can pool, rebuild and roll a chunk with the switch off - which is the reason the
+     per-chunk latents of 作業 2 were exercised at all while the switch was off.  What the switch would move is the
+     INJECTION (`ink_photon_adapter.h` 362-377, called at `ink_cpu_backend.cpp` 612) and the drop of the same event
+     (555-591).  Both sit behind `photon_sidecar_given_`, so `--photon off` reaches neither, which is condition B's
+     rule satisfied by construction and not by a branch.
+   - **Condition C's CPU half passes on the arithmetic and NOT on a decode.**  `photon_hiergen_test` `0 failed,
+     0 skipped` and the CUDA configure's 5 / 5 (section 0, 2026-12-15) compare the hierarchy against the reference
+     over the same rows; neither drives `run_serve_loop()`, and 作業 4's read-back has the same gap.  A decode figure
+     - the two greedy token lists of condition B - has never been produced with a container on this PC, because the
+     container that would produce it is 16.4 GiB and has never been downloaded here (question 1).
+   - **The card half has never run.**  Condition C on the card, 2.3 and 2.4, and the `--bench` numbers of 2.6 are all
+     open, so the second half of the owner's rule - B and C on the CPU **and** on the card - is open on both sides.
+   Flipping the line today would turn the injection on for every run that has a sidecar, with no B and no C measured
+   on either backend, which is why the flip is the last step of the plan and not a step of it.
 8. **What is the free-card window?** Sections 2.1-2.6 each need the card and 2.1 needs 16.4 GiB of disk. The order
    the owner asked for is the three stages; whether one borrow of the card covers 2.1 → 2.3 → 2.6, or each gets its
    own, decides how the acceptance script's own stops are written. **The counts on that decision are known and its

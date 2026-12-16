@@ -899,7 +899,29 @@ Verified 2026-12-16 after these edits, in `build/photon-hier/scratch/cfg-cpu-ink
 `ink_photon_sidecar_handover_test` **0 failed**, and `strata-inkling` builds.  The four tests cover the adapter, the
 short-conv roll-back and the budget arithmetic; none of them drives `run_serve_loop()`, so the read-back itself is
 **unconfirmed by a run** - it is compiled, on the path, and its shape is checked by reading, which is what the
-paragraphs above record.
+paragraphs above record.  The same four in a CUDA configure (`build/photon-hier/scratch/cfg-cuda`, `strata-inkling`
+**exit 0**, 0 `error C`, 11 928 064 bytes) with `ink_photon_refusals_test` added: **4 / 4 exit 0** -
+`docs/photon-manual-verification.md` section 0 carries both, and its 1.2 re-measures the width refusal on both builds
+(`EXIT_CPU=2`, `EXIT_CUDA=2`) after these edits.
+
+**7. The two figures a rollover leaves, on the card as well - counted, and not measured.**  The card half of 作業 4 and
+作業 5 is a count of call sites and of bytes, taken on 2026-12-16 from the tree, and every line of it is marked as a
+count in `docs/photon-manual-verification.md` §2.4:
+
+- `photon_run_rows()` (`ink_cuda_backend.cu` 3020-3038) copies `M × 2304 × 4` bytes and synchronises the stream:
+  **18 432 bytes** on a decode step (`M = 1`) and **9 437 184 bytes** at the sidecar's own `chunk` of 512.
+- The call is at `ink_cuda_backend.cu` 1896, in `run_single_slot_seq`'s chunk loop, which is **outside**
+  `runner_->forward_seq()`; the graph capture is inside it (`ink_runner.cuh` 7390-7429).  The host round trip is
+  therefore not inside the capture on the graph path - whether the capture is still taken, and whether a graph
+  survives a copy between two of its launches, is 2.4's second row and is **not run**.
+- All three card prefill modes reach `photon_run_rows()` once per chunk at the same line (1896), so the flag's cost is
+  per chunk and not per mode.  Whether the macro path's `d_cur` holds the same rows at that moment is **unconfirmed
+  static analysis** and belongs to the same run.
+
+The K/V half has no card counterpart yet: the CPU drop is `SlotKvPages::discard_after()` and the card's own capacity
+rule is `ensure_global_kv_cap()` (`ink_runner.cuh` 4304-4339), which grows the global K/V to a power-of-two capacity
+and never shrinks it.  Nothing on the card drops a chunk's K/V today, and 作業 7's flip is the point at which that has
+to be settled - `docs/photon-investigation.md` §3.6 items 3, 5 and 6 carry the three prefill modes' question.
 
 ## 7. Who decides what, and what each decision was measured on
 
