@@ -398,6 +398,24 @@ public:
         return true;
     }
 
+    // The short-conv half of a chunk rollover (docs/photon-context-hook.md §6.4 items 4-5): put a slot's history back
+    // to the position `cut - 1`, which is the state the surviving prefix left behind.  The entry is the one
+    // `snapshot_slot()` / `recording_snaps` already keep - `sconv_snaps[cut - snap_seq_len]`, the same read
+    // `rollback_slot()` makes at `keep_len - snap_seq_len` (413-430) - so a slot that never took a snapshot has an
+    // empty ring and the state is LEFT ALONE rather than reset, because a zeroed history is a different reading and
+    // the measurement puts it 5x further from the reference than leaving it (`ink_shortconv_rollover_test`).
+    //
+    // `snap_seq_len` is the position the ring's index 0 belongs to and `recording_snaps` writes index `st` from
+    // `st = pos - snap_seq_len + 1`, so the entry whose state is as of position `p - 1` is `p - snap_seq_len`.  The
+    // index has to be inside the ring: a `cut` further than nine steps behind `snap_seq_len` is a case the
+    // speculative ring was never sized for, and reading past it would read a state that was never written.
+    void restore_shortconv_at_cut(CpuSlot& sl, int cut) {
+        if (sl.sconv_snaps.empty() || sl.snap_seq_len < 0) return;
+        const int idx = cut - sl.snap_seq_len;
+        if (idx < 0 || idx >= static_cast<int>(sl.sconv_snaps.size())) return;
+        sl.sconv = sl.sconv_snaps[static_cast<size_t>(idx)];
+    }
+
     void snapshot_slot(int slot) override {
         if (slot < 0 || slot >= static_cast<int>(slots_.size()) || !slots_[slot].allocated) return;
         auto& sl = slots_[slot];
@@ -551,9 +569,25 @@ public:
                     // The one figure with no counterpart in the reference is the short-conv state
                     // (`SlotShortConvState`, `ink_batch.h` 757-776): a 3-lag history addressed by run order and not by
                     // position, so the third lag of the chunk that ended is mixed into the next token's K/V by
-                    // `shortconv4_step_f32` (703).  §6.4 item 4 is the reading and leaves it as an owner question, so
-                    // the state is left as it stands and the counter says how often the case was reached.
+                    // `shortconv4_step_f32` (703).  §6.4 item 4 is the reading and item 5's measurement is the answer:
+                    // restoring the state as of `cut - 1` puts a continuation at `0.000e+00` of relative distance from
+                    // the state a re-processed prefix leaves, on all four call sites, against `1e-2` for leaving it and
+                    // `5e-2` for resetting it (`ink_shortconv_rollover_test`).  So the state is rolled back to the
+                    // position the K/V restarts at, and `photon_sconv_snap_` is the copy the drop reads.
+                    //
+                    // The copy is the state `snapshot_slot()` already keeps for the speculative path - one per step,
+                    // into `sconv_snaps`, with `snap_seq_len` naming the position it belongs to (401-411) - so the
+                    // rollback does not invent a second ring: it reads the ring this slot already has at the entry
+                    // whose `snap_seq_len` is the position the K/V restarts at, and `rollback_slot()` (413-430) is
+                    // the same read at the position the serve loop asks for.  `recording_snaps` is what fills those
+                    // entries inside the four short-conv steps (737-743, 750-756, 850-856, 1100-1106), so a slot
+                    // that never took a snapshot has an empty ring and the drop leaves the state alone rather than
+                    // reading a zeroed one.  The read is once per chunk and not once per step, and it costs the copy
+                    // of one state - `1916928 B`, the figure `estimate_slot_bytes()` already prices
+                    // (`ink_batch.h` 177-190).
                     (void)sl.kv.discard_after(cut);
+                    restore_shortconv_at_cut(sl, cut);
+                    ++photon_sconv_rolled_back_;
                 }
             }
 
@@ -1463,9 +1497,11 @@ private:
     // Both names are qualified with the anonymous namespace this class lives in: a `friend` declaration inside the
     // class *introduces* the name it names, so an unqualified one here would have declared a second, unrelated
     // function in `ink2` and left the real pair - the one `ink_backend.h` declares - outside the class (measured:
-    // `C2248 … private` on all five members below).
+    // `C2248 … private` on all five members below).  The third is 作業 4's, and the same rule reaches it: without the
+    // `ink2::` the build answers `C2248 '…CpuBackend::slots_': private` on the two lines that read `slots_`.
     friend bool ink2::ink_cpu_backend_set_photon_sidecar(InkBackend*, const strata::photon::SidecarTensors&);
     friend bool ink2::ink_cpu_backend_photon_report(const InkBackend*, uint64_t&, bool&, std::string&);
+    friend bool ink2::ink_photon_slot_seq_len(const InkBackend*, int, int&);
 
     const InkModelFile* model_ = nullptr;
     BackendOpts opts_;
@@ -1484,6 +1520,10 @@ private:
     bool photon_applied_ = false;   // whether the last call ran the hierarchy
     uint64_t photon_steps_ = 0;     // how many forwards asked it
     uint64_t photon_rollovers_ = 0; // how many chunk rollovers dropped a slot's K/V (`forward_batch`, 525-548)
+    // The short-conv half of the same event (docs/photon-context-hook.md §6.4 items 4-5).  A drop restores the state
+    // as of `cut - 1` out of the slot's own snapshot ring, and this counts how many of them happened, so a run can
+    // say whether a conversation reached the case at all.
+    uint64_t photon_sconv_rolled_back_ = 0;
 
     std::unordered_map<std::string, std::vector<float>> trunk_f32_;
     std::unordered_map<std::string, PackedTensor> packed_trunk_;
@@ -1614,6 +1654,23 @@ bool ink_cpu_backend_photon_report(const InkBackend* b, uint64_t& steps, bool& a
     steps = cpu.photon_steps_;
     applied = cpu.photon_applied_;
     why = cpu.photon_last_why_;
+    return true;
+}
+
+// 作業 4's question: where does this slot's sequence end.  `SlotKvPages::seq_len` is the figure the drop moved
+// (`discard_after()` returns it and sets it to the same figure, `ink_batch.h` 619-682) and it is the position the
+// next token is written at - `store_swa`'s `pos % swa_win` and `store_global`'s `pos / kKvPageTokens` are both
+// indexed by it - so it is also the position the serve loop has to read next.  A backend that never dropped anything
+// answers `false` and the caller keeps `ActiveReq::cur_pos` as it stands (`ink_serve.h` 478, 1484).
+bool ink_photon_slot_seq_len(const InkBackend* b, int slot, int& seq_len) {
+    seq_len = 0;
+    if (b == nullptr) return false;
+    if (std::strcmp(b->backend_name(), "cpu") != 0) return false;
+    const CpuBackend& cpu = static_cast<const CpuBackend&>(*b);
+    if (slot < 0 || slot >= static_cast<int>(cpu.slots_.size())) return false;
+    const CpuSlot& sl = cpu.slots_[static_cast<size_t>(slot)];
+    if (!sl.allocated) return false;
+    seq_len = sl.kv.seq_len;
     return true;
 }
 

@@ -492,6 +492,15 @@ struct ActiveReq {
     int reused_tokens = 0;                    // prefix tokens reused for this request
     std::vector<int32_t> shared_prefix;
     int pin = 0;
+    // 作業 4 (docs/photon-context-hook.md §6.4 item 3): the position the LAST step ran at, read from the backend and not
+    // from `cur_pos`.  A PHOTON chunk rollover moves the sequence back - the K/V, the short-conv history and the
+    // hierarchy's counters all restart with the surviving prefix - and `forward_batch()` cannot move `cur_pos`, because
+    // the batch is BUILT from it.  This is the figure that says whether it moved: the loop reads the slot's own
+    // sequence length after every step (`ink_photon_slot_seq_len()`) and takes `cur_pos` from it when the two disagree.
+    // -1 is "no reading yet", which is the state of `--photon off` and of every run without a container: a backend
+    // without a PHOTON path answers `false` and this stays -1, so the shipped path reads its own counter and nothing
+    // else (`prepare_req` resets it to -1 with the rest of the request's state).
+    int last_pos = -1;
     bool shared_pending = false;
     bool ckpt_pending = false;                // true while prefilling up to ckpt_at to save the prompt checkpoint
     int ckpt_at = 0;                          // where that checkpoint is taken: prompt_len - 1, or one token before the trailing level turn (--tail-role-token)
@@ -1033,6 +1042,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         rq.ckpt_pending = (ckpt_ok && !pg.no_ckpt && rq.prompt_len >= 16 && reuse < rq.ckpt_at);
         rq.prefill_pos = reuse;
         rq.cur_pos = reuse;
+        rq.last_pos = -1;                     // 作業 4: no reading of the slot's sequence length yet, so the loop reads its own counter
         backend.hint_prompt_len(rq.slot, rq.prompt_len);
         rq.hist = rq.prompt_ids;
         rq.next_tok = -1;
@@ -1153,6 +1163,11 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
 
     const bool admit_prof = std::getenv("STRATA_INK_ADMIT_PROF") != nullptr;
     long admit_step = 0;
+    // 作業 4: how many times a chunk rollover moved a request's position back.  Zero on every run without a container -
+    // `last_pos` stays -1 and the counter is the only source - and one per rollover on a PHOTON run that crossed a chunk
+    // boundary, which is the figure that says whether the drop reached the loop at all.
+    long photon_repositions_ = 0;
+    long photon_repositions_noted_ = 0;
     double admit_t_end_prev = now_s();
     double admit_ckpt_ms = 0.0;
     while (true) {
@@ -1606,13 +1621,36 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         }
         const double step_ms = (now_s() - t_step0) * 1000.0;
 
+        // 作業 4 (docs/photon-context-hook.md §6.4 item 3): where each step's slot now stands, read back from the
+        // backend rather than assumed.  A PHOTON chunk rollover moves the sequence BACK inside `forward_batch()` - the
+        // K/V, the short-conv history and the hierarchy's own counters all restart with the surviving prefix - and
+        // `forward_batch()` cannot move `ActiveReq::cur_pos` because the batch is BUILT from it, so this is the one
+        // place the two can meet.  Every request is asked, not only the ones that produced logits: the prefill loop and
+        // the sampling loop below both read the figure, and `n_want` covers the logit rows alone.
+        //
+        // `ink_photon_slot_seq_len()` answers `false` for a backend without a PHOTON path, for a slot nobody owns and
+        // for a slot that is not allocated, and `last_pos` then keeps -1 - so `--photon off` reads its own counter
+        // exactly as it did before this block, which is what condition A-E's byte identity asks for.
+        for (int s = 0; s < P; ++s) {
+            if (!reqs[s].active) continue;
+            int seq_len = 0;
+            if (ink_photon_slot_seq_len(&backend, s, seq_len)) reqs[s].last_pos = seq_len;
+        }
+
         // Update prefill progress & emit PP lines (+ save prompt-end checkpoint at prompt_len - 1 for #6627!)
         for (int s = 0; s < P; ++s) {
             if (prefill_fed[s] > 0) {
                 auto& rq = reqs[s];
                 for (int k = 0; k < prefill_fed[s]; ++k) rq.cached_prefix.push_back(rq.prompt_ids[rq.prefill_pos + k]);
                 rq.prefill_pos += prefill_fed[s];
-                rq.cur_pos = rq.prefill_pos;
+                // The position restarts with the surviving prefix and not with the length the prompt would have reached
+                // (作業 4 above): `Session::discard_after()` sets `position = first_rejected`
+                // (`convert_unlock.cpp` 788-794) and `SlotKvPages::seq_len` now holds that same figure, so a request
+                // whose prompt crossed a chunk boundary continues where the sequence was cut to.
+                const int fed_to = rq.prefill_pos;
+                rq.cur_pos = (rq.last_pos >= 0) ? rq.last_pos : fed_to;
+                if (rq.last_pos >= 0 && rq.last_pos < fed_to) ++photon_repositions_;
+                rq.last_pos = -1;
                 rq.prompt_ms += step_ms;
                 if (rq.shared_pending && rq.prefill_pos == rq.pin) {
                     rq.shared_pending = false;
@@ -1666,8 +1704,19 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             const bool just_finished_prefill = (prefill_fed[s] > 0);
             if (!just_finished_prefill) {
                 rq.cached_prefix.push_back(rq.next_tok);
+                // 作業 4: where the sequence is now, read from the slot and not from the counter.  The two agree on every
+                // step but one - the step that pooled a whole chunk and dropped the one before it - and on that step the
+                // counter would leave the next token at the position the dropped chunk reached, which is the reference's
+                // counter being wrong by `chunk` on every rollover (§6.4 item 3).  `last_pos` is the position the slot's
+                // own sequence ended at (`SlotKvPages::seq_len`, after the step above) and it is -1 for every run without
+                // a container, so `++rq.cur_pos` is the shipped path and not a branch of it.
                 ++rq.cur_pos;
+                if (rq.last_pos >= 0) {
+                    if (rq.last_pos < rq.cur_pos) ++photon_repositions_;
+                    rq.cur_pos = rq.last_pos;
+                }
             }
+            rq.last_pos = -1;
             if (rq.max_new == 0) {
                 finish_req(rq, "length");
                 continue;
@@ -1723,6 +1772,14 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     else if (hit_loop) finish_req(rq, "stop");
                 }
             }
+        }
+        if (photon_repositions_ > 0 && photon_repositions_ != photon_repositions_noted_) {
+            // Once per run, and only when a drop reached the loop: the figure a PHOTON run's log can be read against
+            // (`docs/photon-context-hook.md` §6.4 item 3).  A run without a container never reaches it, so the line is
+            // not a line of the shipped path.
+            photon_repositions_noted_ = photon_repositions_;
+            std::fprintf(stderr, "[ink-serve] %ld chunk rollover(s) moved a request's position back onto the surviving prefix\n",
+                         photon_repositions_);
         }
         if (admit_prof) {
             int n_pf_now = 0, n_pf_fed = 0, tok_fed = 0;

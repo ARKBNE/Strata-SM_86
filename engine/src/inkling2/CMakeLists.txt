@@ -327,6 +327,17 @@ if(STRATA_BUILD_TESTS AND EXISTS "${_ink_engine_root}/tests/core/ink_photon_side
   target_link_libraries(ink_photon_sidecar_handover_test PRIVATE strata_inkling_core)
   add_test(NAME ink_photon_sidecar_handover_test COMMAND ink_photon_sidecar_handover_test)
 endif()
+# §6.4 item 4: the three readings of `SlotShortConvState` at a chunk rollover, measured against the state a
+# re-processed prefix leaves (`docs/photon-context-hook.md`).  It links the core for `shortconv4_step_f32` and takes
+# `SlotShortConvState` / `estimate_slot_bytes()` from `ink_batch.h`, so the step measured is the step the backend runs
+# - no GPU, no model, no container.
+if(STRATA_BUILD_TESTS AND EXISTS "${_ink_engine_root}/tests/core/ink_shortconv_rollover_test.cpp")
+  add_executable(ink_shortconv_rollover_test
+    ${_ink_engine_root}/tests/core/ink_shortconv_rollover_test.cpp
+  )
+  target_link_libraries(ink_shortconv_rollover_test PRIVATE strata_inkling_core)
+  add_test(NAME ink_shortconv_rollover_test COMMAND ink_shortconv_rollover_test)
+endif()
 # The run-time ISA tiers of the S_K / SF4 / MX8 codecs (base / avx2 / avx512) against each other: S_K bit-identical (no GPU); x86 only
 if(_ink_cpu_x86 AND NOT TARGET sk_tier_test AND EXISTS "${_ink_engine_root}/tests/quant/sk_tier_test.cpp")
   add_executable(sk_tier_test ${_ink_engine_root}/tests/quant/sk_tier_test.cpp)

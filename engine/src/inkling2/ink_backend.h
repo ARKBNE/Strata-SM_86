@@ -348,6 +348,21 @@ extern bool ink_cuda_backend_photon_report(const InkBackend* b, uint64_t& steps,
 extern bool ink_cpu_backend_set_photon_sidecar(InkBackend* b, const strata::photon::SidecarTensors& sc);
 extern bool ink_cpu_backend_photon_report(const InkBackend* b, uint64_t& steps, bool& applied, std::string& why);
 
+// ---- 作業 4: the position the serve loop reads next, after a chunk rollover -------------------------------
+//
+// `forward_batch()` moves three figures together at a rollover - `SlotKvPages::seq_len` through `discard_after()`, the
+// short-conv history through `restore_shortconv_at_cut()` and the hierarchy's own counters - and the one figure it
+// CANNOT move is `ActiveReq::cur_pos` (`ink_serve.h` 478): the batch is built from it (`batch.push(s, rq.cur_pos, …)`,
+// 1484) and the loop raises it after every step (1248, 1253, 1375, 1669), so a drop inside the backend leaves the
+// next decode step at the position the dropped chunk reached.  That is the reference's counter being wrong by `chunk`
+// on every rollover (`docs/photon-context-hook.md` §6.4 item 3).
+//
+// The shape is the same as the two above - a free function over `InkBackend`, recognised by `backend_name()`, so the
+// ABI of this header does not move - and the question is the interface's own: **where does this slot's sequence now
+// end.**  A backend without a PHOTON path answers `false` untouched, which is the whole of what keeps `--photon off`
+// and every run without a container on the shipped path: the caller reads `cur_pos` and moves it as it always has.
+extern bool ink_photon_slot_seq_len(const InkBackend* b, int slot, int& seq_len);
+
 /// Which of the two backends of this tree is `b`, by `backend_name()` - the interface's own question, so no RTTI.
 ///
 /// `ink_photon_backend_name()` answers the name a PHOTON run's sidecar can be handed to (`"cpu"`, and the three
