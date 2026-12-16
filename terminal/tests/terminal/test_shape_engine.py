@@ -522,6 +522,23 @@ class Update(Base):
             with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")):
                 self.assertIsNotNone(self.ensure(), v)
 
+    def local_build(self, version: str) -> str:
+        """A local package of this shape beside the released ones, as `strata components add-build` writes it
+        (strata_control/local_engine.py `add_build`): a package of the same version and platform, unsigned, with
+        `"local": true`, in the folder `local_engine` names it.  Returns the folder's name."""
+        src = build(self.root / f"local-{version}", version, None, shape=SHAPE)
+        name = f"{version}-{host_platform()}-cuda-local"            # local_engine.LOCAL_SUFFIX, the folder `add_build` files it in
+        target = shape_engine.root(SHAPE, self.comp) / "engine" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(src, target)
+        manifest = json.loads((target / ec.MANIFEST).read_text(encoding="utf-8-sig"))
+        manifest["signature"] = None
+        manifest["local"] = True
+        (target / ec.MANIFEST).write_text(json.dumps(manifest, indent=1) + "\n", encoding="utf-8")
+        read = ec.read_manifest(target, COMP)
+        self.assertTrue(read.local, "the package reads as a local one")
+        return name
+
     def test_a_newer_package_goes_next_to_the_old_and_the_oldest_beyond_two_goes(self):
         self.publish("0.1.59")
         with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")):
@@ -537,6 +554,37 @@ class Update(Base):
         with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")), mock.patch("strata_control.folder_use.in_use", return_value=False):
             self.ensure()
         self.assertEqual(self.folders(), ["0.1.60", "0.1.61"])
+        self.assertEqual(self.strata_before, tree(self.comp / "engine"))
+
+    def test_a_local_package_is_never_pruned_and_only_the_released_ones_are_counted(self):
+        # owner, 2026-12-16, item 5: a PHOTON run config names the local package's folder (terminal/setup.py `engine_exe`),
+        # and a local package is the only one of its source - the feed has nothing like it.
+        # Three released packages of one shape beside the local one, which carries the version a local build of this
+        # source carries (`SHAPE_BUILD_VERSION`, 0.1.74): older than two of them and newer than one, so a cut by
+        # version alone takes it either way and only the `"local"` member tells the two apart.
+        local = self.local_build("0.1.74")
+        place = shape_engine.root(SHAPE, self.comp)
+        for version in ("0.1.70", "0.1.79", "0.1.80"):
+            target = ec.engine_dir(place) / f"{version}-{host_platform()}-cuda13"
+            shutil.copytree(build(self.root / f"rel-{version}", version, self.key, shape=SHAPE), target)
+        self.assertEqual(sorted(p.name for p in ec.engine_dir(place).iterdir() if p.is_dir()),
+                         ["0.1.70-" + host_platform() + "-cuda13", "0.1.74-" + host_platform() + "-cuda-local",
+                          "0.1.79-" + host_platform() + "-cuda13", "0.1.80-" + host_platform() + "-cuda13"])
+        self.assertEqual([item.root.name for item in shape_engine.installed(SHAPE, self.comp) if item.local], [local],
+                         "exactly one of the four is the local one")
+        self.assertEqual(shape_engine.KEEP_VERSIONS, 2, "the count the released packages are cut by")
+        with mock.patch.object(shape_engine, "_test_start", return_value=(True, "x")), \
+                mock.patch("strata_control.folder_use.in_use", return_value=False):
+            removed = shape_engine._prune(place, SHAPE, "0.1.80-" + host_platform() + "-cuda13")
+        self.assertEqual(removed, ["0.1.70-" + host_platform() + "-cuda13"],
+                         "the released packages are counted as before: the two newest stay, the third one goes")
+        self.assertEqual([p.name for p in sorted(ec.engine_dir(place).iterdir())],
+                         ["0.1.74-" + host_platform() + "-cuda-local", "0.1.79-" + host_platform() + "-cuda13",
+                          "0.1.80-" + host_platform() + "-cuda13"],
+                         "the local engine of this source stays, and is older than the one that was cut")
+        self.assertTrue((ec.engine_dir(place) / local / ec.MANIFEST).is_file(), "and its folder is still readable")
+        self.assertEqual(shape_engine.find(SHAPE, self.comp).root.name, "0.1.80-" + host_platform() + "-cuda13",
+                         "the released one is still the engine a start picks, as `resolve` has always made it")
         self.assertEqual(self.strata_before, tree(self.comp / "engine"))
 
     def test_an_older_package_in_the_feed_changes_nothing(self):

@@ -350,12 +350,19 @@ def choose(feed, shape: str, hardware: dict, title: str | None = None):
 
 
 def _prune(shape_root: Path, shape: str, keep_name: str) -> list[str]:
-    """Keep the newest `KEEP_VERSIONS` packages of the shape; remove the older ones unless a running engine uses them."""
+    """Keep the newest `KEEP_VERSIONS` packages of the shape; remove the older ones unless a running engine uses them.
+
+    A local package (`"local": true`, built on this computer by `strata components add-build`) is never removed: it is
+    the only one of its source, the feed has nothing like it, and a run config points straight at its folder -
+    terminal/setup.py `engine_exe` writes that path for a PHOTON install (owner, 2026-12-16, item 5).  A released
+    package can be fetched again and another source's build is not this one's, so only the released ones are counted
+    against `KEEP_VERSIONS`; the tidy-up of those stays as it was."""
     from strata_control import folder_use, longpath
     found, _ = ec.scan(shape_root, component_id(shape))
     ordered = sorted(found, key=lambda item: (ec._version_key(item.version), item.root.name), reverse=True)
+    removable = [item for item in ordered if not item.local]
     removed = []
-    for item in ordered[KEEP_VERSIONS:]:
+    for item in removable[KEEP_VERSIONS:]:
         if item.root.name == keep_name or folder_use.in_use(item.root):
             continue
         shutil.rmtree(longpath.long_path(item.root), ignore_errors=True)
