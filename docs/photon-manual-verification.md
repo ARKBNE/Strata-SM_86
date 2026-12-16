@@ -10,14 +10,25 @@ undo it and how to roll back when it fails.
 no stop; all four together are `tools\photon-acceptance.bat`, one command. Section 2 is seven items (2.0-2.6), each of
 them a stop of 11072: 2.0 is the stop itself, 2.1-2.6 are what the card is bought for. Section 2's item table is at
 the head of that section with the disk figure and, where a minutes column used to be, **the number of model loads and
-of runs each item is made of** - counts, because nothing in section 2 has been timed on this PC and a count is the only
-figure that survives that. The questions this page cannot answer are under "Questions for owner" at the end.
+of runs each item is made of** - counts, because the durations below are two and the rest are not. The questions this
+page cannot answer are under "Questions for owner" at the end.
 
-Nothing in section 2 has been run yet. Every figure on this page is either **measured on this PC on 2026-12-15** and
-written with what it was measured on (section 0 and the "measured" lines of section 1), or **counted from the items
-themselves** - the number of model loads and of runs, which section 2's table and 2.6 carry - or left open under
-"Questions for owner" at the end. A count is the one kind of figure that survives not having run anything; a
-duration is not.
+**The items that have a measurement on this PC.** Two runs of 2026-12-16, on two different PCs, and one run this page
+did itself. The owner's, on his card with 11072 stopped: 2.1's install and the start of the served model, and 2.2's
+two greedy runs - the same 32 tokens out of `--photon off` and of `--photon <container>`, which is condition B. This
+page's own, on the editing PC with the card at 802 MiB free: 2.3 in the CUDA configure (`0 failed, 0 skipped`, from a
+folder the generator wrote), and 2.2's second half over the CPU build (`--bench`, exit 0 both ways). The load times
+70.20 s and 13.79 s and the `2.29 MiB` start-up line are the owner's; the `[bench]` figures are the CPU build's.
+
+Everything else of section 2 is **counts and not durations**: 2.5 has a rule and a start-up line but no 24 GB fit, and
+2.6 has eight cells, a command and no figure inside one. A served model and a `--bench` run are not the same program
+path, and an 8-token prefill is smaller than one chunk, so no figure of this page is a speed claim.
+
+Every other figure on this page is either **measured on this PC on 2026-12-15** and written with what it was measured
+on (section 0 and the "measured" lines of section 1), or **counted from the items themselves** - the number of model
+loads and of runs, which section 2's table and 2.6 carry - or left open under "Questions for owner" at the end. A
+count is the one kind of figure that survives not having run anything; a duration is not, which is why the measurements
+above are written with what they were run on and nothing is timed anywhere else.
 
 The verification model is **Inkling-2-Mini** — the Kiyo1130 container, `architecture: inkling2_loop`, with a trained
 HierGen sidecar ([`docs/photon-investigation.md`](photon-investigation.md) §2.6). It is the only PHOTON model
@@ -35,7 +46,11 @@ confirmed so far, so every item below is written against it and against no other
 | the CUDA backend compiles again, after 作業 4's read-back | the same target, `cmake --build build\photon-hier\scratch\cfg-cuda --target strata-inkling --config Release`, inside `vcvars64.bat`, 2026-12-16 | exit 0, 0 `error C`, `strata-inkling.exe` 11 928 064 bytes at 13:53 (`build/photon-hier/scratch/build-5a.log`). The tree's own Ninja build has **no** MSVC include path of its own: a build run outside `vcvars64.bat` answers `fatal error C1083: 'algorithm'` for all three test targets (`…/build-5b.log`), which is the same rule 1.2 records |
 | the CUDA tests pass after it | `ink_photon_adapter_test`, `ink_batch_budget_test`, `ink_photon_refusals_test`, `…/cfg-cuda/src/inkling2/ink_photon_sidecar_handover_test`, 2026-12-16 | **4 / 4, exit 0 each**: `all checks passed (0 failed)` x 3 and `ink_batch_budget_test OK` (`test-5a..5d.log`) |
 | the engine runs and still lists the flag | `strata-inkling --version`, `--help` from `…/cfg-cuda/src/inkling2/` | `strata-inkling 0.1.74` (re-measured 2026-12-16 on the build that carries 作業 4, exit 0); `--photon off\|on\|FILE` still printed |
+| the container's own model file loads | `strata-inkling --info <base.gguf>` on the extracted member, CUDA build, 2026-12-16 | exit 0, one line: `arch=inkling2_loop format=gguf build=GGUF-NVFP4 layers=24 visits=48 hidden=2304 vocab=200058 experts=128 eos=200006 drafter=none images=1 image_pad=200054 parallel=64` — **the 16.4 GiB `base.gguf` of the Kiyo1130 container loads** (question 1) |
+| the served model, the owner's run | **the owner's card**, his build: `strata-inkling.exe --native <base.gguf> [--photon <container>] --draft off --gpu 0`, the engine's own default test prompt, 2026-12-16, 11072 stopped | `--photon off`: **32 tokens**, load trunk **0.50 s** / experts **70.20 s** (first), free after the load 6098 MiB, runner+KV 1685 MiB, final free 4413 MiB. With the container: the **same 32 tokens** (condition B), load experts **13.79 s** (second), runner+KV 1657 MiB, final free 4441 MiB, and `PHOTON: 2.29 MiB held back for the hierarchy` |
 | the card | `nvidia-smi`, 2026-12-15 | **RTX 3090, 24576 MiB total, 24021 MiB used, driver 621.24** — about 555 MiB free, so nothing GPU-heavy was run on it |
+| the card, during this page's own run | `nvidia-smi --query-gpu=…`, 2026-12-16 | 24576 MiB total, **23774 MiB used, driver 621.24** — 802 MiB free, so 2.2-2.6's GPU figures stay the owner's and only the CPU build was run here |
+| the reference test, in the CUDA configure, from a folder the generator wrote | `photon_hiergen_test --out <folder> --topk 8` after `photon_hiergen_ref.py` wrote the three cases, 2026-12-16 | **`photon_hiergen_test: 0 failed, 0 skipped`**, every intermediate of all three cases compared by name (`…/scratch/hiergen-test-cuda.log`) |
 | the server on 11072 | `netstat -ano \| findstr :11072`, then the process table | the listener is **PID 19764**, `python.exe`, `terminal/serve/server.py --engine strata --config D:\AI\Strata-SM_86\terminal\strata-qwen4-35b-a3b-quasar-qat-qwen4-35b-a3b-gguf.json --port 11072 --open`, its parent **PID 15832**. **The PID moves: read it again before every stop** |
 
 Two build trees of `strata-inkling` exist in the editing folder:
@@ -214,11 +229,13 @@ contention figure, not a speed figure (the same lesson is recorded in `.ai_note.
 A/B).
 
 Every item below needs 2.0 - the PID read, the server stopped by it, and the server started again afterwards. The
-table is the list for one sitting. **The last column counts work; it does not tell the time.** Nothing in section 2
-has been run on this PC, so what a column can honestly say is how many model loads an item needs and how many runs go
-inside them. It replaces a column of minutes ("10 min", "20 - 40 min", "hours, unbounded") that was never measured
-anywhere: those were guesses written in the shape of measurements, and the counts below are what the same lines say
-without a run.
+table is the list for one sitting. **The last column counts work; it does not tell the time.** Four of section 2's
+items have now been run - 2.1, 2.2 and 2.3 on the owner's card and on this PC's builds, and 2.2's CPU half - and one
+figure of the work inside them is measured: a load of the 16.4 GiB file costs **70.20 s** cold and **13.79 s** warm
+(2.1). A column of minutes would still be a column of guesses for the runs, so the counts stay: what a column can
+honestly say is how many model loads an item needs and how many runs go inside them. That replaces a column of minutes
+("10 min", "20 - 40 min", "hours, unbounded") that was never measured anywhere: those were guesses written in the
+shape of measurements.
 
 | item | what it is for | stop 11072? | what it is made of |
 |---|---|---|---|
@@ -302,6 +319,20 @@ one-click entry point is `D:\Desktop\Start-Strata-Q8.bat`.
 
 **For.** The whole task: download → configuration → a server that answers. The 16.4 GiB container has never been
 downloaded on this PC.
+
+**Measured 2026-12-16, the owner's run (his card, 11072 stopped, `strata-inkling.exe --native <base.gguf>
+[--photon <container>] --draft off --gpu 0`, the engine's own default test prompt).** The second half of this item:
+
+| what | what it showed |
+|---|---|
+| the install, then the start with `--photon off` | the 16.4 GiB `base.gguf` (**GGUF-NVFP4**) loaded and **32 token ids** came out. Load: trunk **0.50 s**, experts **70.20 s** (the first load), free after the load **6098 MiB**, runner + KV **1685 MiB**, final free **4413 MiB** |
+| the same command with `--photon <container>` | **the same 32 tokens** - condition B, see 2.2 - and the start-up report `sidecar loaded; hierarchy NOT applied yet …`, the width comparison against 2304 and `PHOTON: 2.29 MiB held back for the hierarchy`. Load: experts **13.79 s** (the second), runner + KV **1657 MiB**, final free **4441 MiB** |
+
+Both with `strata-inkling.exe --native <base.gguf> [--photon <container>] --draft off --gpu 0` and the engine's own
+default test prompt. So: **the container's model file loads in `strata-inkling`, and the container is accepted beside
+it.** The two load times are the two halves of one measurement - 70.20 s is the first load of the file on this disk
+and 13.79 s the second - and neither is a figure of the PHOTON work; it is what a load costs on this PC, measured
+once. `2.29 MiB` is the planner's per-slot price (2.5's table), which the run holds back before it starts.
 
 **How long it takes, and what it writes.** The numbers below are the container's own member sizes
 (`build/photon-hier/container-header.json`, the header read by range requests, `docs/photon-investigation.md` §2.5):
@@ -387,62 +418,227 @@ hierarchy and the DFlash 2 drafter interact. A refusal already covers the drafte
 **For.** The rule the whole work rests on: with `--photon off`, or with no flag at all, the greedy decode is the same
 token list as before.
 
-**Check first.** A card to itself (2.0) and a model file of the Inkling route.
+**What the two runs are.** `strata-inkling` decodes straight from the command line: `--native` opens the model and
+the program prints the generated ids on **one line, comma separated, with a final newline**
+(`ink_main.cpp` 1670-1683). Sampling is greedy unless told otherwise - `--temp` defaults to `0.0f`
+(1090) and `SampleOpts::greedy()` is `temperature <= 0.0f` (`ink_serve.h` 70) - so **no flag has to be given** for
+condition B. The prompt is `--prompt-ids`, a list of ids or `@file` (1260-1266); with none, the program uses its own
+ten-id test prompt (1643-1645), which is what the owner's run used. `--gen N` is how many tokens, and its default is
+32 (1089) - the same default the owner's 32 tokens are. `--bench` is a **different** code path (`cmd_bench`, 136)
+and prints tok/s instead of tokens; it belongs to 2.4.
+
+**Check first.** A card to itself (2.0), the container downloaded (2.1), and the model file next to it.
+
+**The command.** The same prompt, the same count, run twice - once with the flag off and once with the container -
+each in its own file:
 
 ```bat
-build\photon-hier\scratch\cfg-cuda\src\inkling2\strata-inkling.exe --native <base.gguf> --photon off --draft off --gpu 0
-build\photon-hier\scratch\cfg-cuda\src\inkling2\strata-inkling.exe --native <base.gguf> --draft off --gpu 0
+cd /d C:\Users\owner\Documents\GitHub\Strata-SM_86
+set BASE=D:\AI\photon-test-data\models\inkling-2-mini\base.gguf
+set BOX=D:\AI\photon-test-data\models\inkling-2-mini\Inkling2-mini-unlock-PHOTON.photon
+set ENG=build\photon-hier\scratch\cfg-cuda\src\inkling2\strata-inkling.exe
+
+%ENG% --native %BASE% --photon off    --draft off --gpu 0 > ph-off.log 2>&1
+%ENG% --native %BASE% --photon %BOX%  --draft off --gpu 0 > ph-on.log  2>&1
+
+fc ph-off.log ph-on.log
+echo %ERRORLEVEL%
+```
+
+Two things about this command that the code fixes and that are easy to get wrong. `--draft off` is **needed**, not
+polite: with a container and the drafter on, `--bench` answers `strata-inkling: PHOTON 1: --draft / --dspark on …`
+and ends (`ink_photon_refusals.h`, 1.3's first refusal) - measured on this PC 2026-12-16 with the CPU build, the
+`--bench` route of 2.4. And `--photon off` is the default (`ink_main.cpp` 1286-1291), so the first line and the same
+run with **no flag at all** have to give the same file; that third run is the one that proves the untouched path, and
+it is worth one more minute.
+
+`fc` answers `FC: no differences encountered` and exit `0` when the two files are the same. The two logs do carry one
+difference that is not the model: the container run prints the `photon …` report and the `settings:` lines before the
+tokens, so a `fc` over the whole file compares those too. Compare the token line, or run each into its own file and
+read the last line:
+
+```bat
+for %F in (ph-off.log ph-on.log) do @echo %F: & type %F
 ```
 
 **Expected, and the criterion.** The two token lists are **identical**, and both equal the list a build of before
-this work prints for the same prompt. `INK_LOGITS_HASH=1` prints an FNV-1a of every step's raw logits bytes on
-stderr (`ink_main.cpp` 1613-1622), which makes the comparison bitwise instead of by eye.
+this work prints for the same prompt.
 
-**Paste.** Both lists, and both hash runs.
+**Measured 2026-12-16, the owner's run (his card, 11072 stopped, `strata-inkling.exe --native <base.gguf>
+[--photon <container>] --draft off --gpu 0`, the engine's own default test prompt, `--gen` left at its default of 32).**
+The same 32 tokens out of both runs - **condition B met** - and the start-up log of the second carries the container
+report, the width comparison against 2304, `hierarchy NOT applied yet` and `PHOTON: 2.29 MiB held back for the
+hierarchy`. What is **not** in it is the per-step hash and the command line as run, so the bitwise half of the
+criterion is still open; the token lists are the owner's figure.
+
+`INK_LOGITS_HASH=1` is the way to make the comparison bitwise: it prints `[logits-hash] step N <16 hex>` on stderr
+for every step, FNV-1a over the raw logits bytes (`ink_main.cpp` 1660-1669), so two runs either agree on every line
+or differ on one. It is an environment variable and not a flag, so it belongs in the same `cmd` window as the runs -
+`set INK_LOGITS_HASH=1` before them - and the two logs then differ in that block alone.
+
+**The second half of condition C: the same run on the CPU, which needs no card.** `strata-inkling` takes `--cpu`
+(`ink_main.cpp` 1254-1255) and the decode prints the same token line on either backend, so a CUDA run and a CPU run
+of the same prompt can be compared where the card is not free. This page's own run, 2026-12-16, on this PC with 11072
+up (23774 of 24576 MiB used), on the CPU build only:
+
+```bat
+build\photon-hier\scratch\cfg-cpu-ink\src\inkling2\strata-inkling.exe ^
+  --bench --native %BASE% --prompt-len 8 --gen 2 --cpu --threads 4 --draft off
+build\photon-hier\scratch\cfg-cpu-ink\src\inkling2\strata-inkling.exe ^
+  --bench --native %BASE% --prompt-len 8 --gen 2 --cpu --threads 4 --draft off --photon %BOX%
+```
+
+Both exit 0 and both print one line of the same shape, the second with the container report above the bench line:
+
+```
+[bench] backend=cpu format=gguf parallel=1 gpus=1 kv=fp16 prompt=8 gen=2 | prefill=1.9 ppts (4.28s) | decode=2.1 tps agg (2.1 tps/slot, 0.95s)
+```
+
+Three cautions, all of them findings of this run and not of the code. `--bench` is a **different code path** from the
+decode of 2.2 (`cmd_bench`, 136-235), it takes `--prompt-len` and not `--prompt-ids`, and its prompt is synthetic
+(`100 + ((s * 31 + p + k) % 1000)`, 223) or read from `STRATA_INK_BENCH_CORPUS` (173-207) - so what the two runs
+above compare is the two backends over the same synthetic prompt, and nothing about a decode. The two `prefill`
+figures are `1.4` and `1.9 ppts` and the two `decode` figures `1.9` and `2.1 tps`, on an 8-token prompt that is
+smaller than the chunk; they are the CPU build's own numbers and carry no speed claim. And a PHOTON run **refuses the
+drafter**: `--bench … --photon <container>` without `--draft off` answers `strata-inkling: PHOTON 1: --draft /
+--dspark on …` and stops (1.3's first refusal, `ink_photon_refusals.h`), which is why both lines above carry it -
+measured 2026-12-16, log `build/photon-hier/scratch/bench-cpu-3.log` against `bench-cpu-4.log`.
+
+**The comparison itself, on the card.** The same two `--bench` runs on the CUDA build, the same `--prompt-len` and
+`--gen`, once with the container and once without, and the two `[bench]` lines pasted side by side. That is 2.4's
+first row and it is **not run yet**: this page's card had 802 MiB free while 11072 was up.
+
+**Paste.** Both token lists, the `--bench` lines above, and - when the card runs - 2.4's two lines.
 
 **Undo / roll back.** The engine's flag parsing is `ink_main.cpp`; the call site of the CPU adapter is
 `ink_cpu_backend.cpp` 441-462 and the CUDA one is `cuda/ink_cuda_backend.cu` `photon_run_rows`. Both are Step 2 and
 Step 4 (`c7315c4c8`, `62d9bb8bb`); rolling back either file leaves `--photon off` byte-identical by construction,
 because `photon_sidecar_given_` stays false.
 
-### 2.3 Condition C on the card — the hierarchy against a CUDA output
+### 2.3 Condition C on the card — the parity test, in the CUDA configure
 
 **For.** The owner's item 2 of the four-point message: condition C is not CPU-only. The same cases, the same inputs,
-the same tolerances (rel_l2 ≤ 1e-5, max_abs ≤ 1e-4) against the card's output.
+the same tolerances (rel_l2 ≤ 1e-5, max_abs ≤ 1e-4), run from the configure the card work is built in.
 
-**Check first.** A card to itself, and `tools/photon-acceptance.bat`'s own case list:
-`python engine\tests\photon\photon_hiergen_ref.py gen --list` prints `name<TAB>argument…`, which is the table the C++
-test reads, so the two sides cannot drift over which shapes are compared.
+**What this item measures, and what it does not.** Both builds run `engine/src/photon/photon_hiergen.cpp` out of one
+source tree, so the parity test compares the same arithmetic in both and the figure is the same code; what differs
+between the two configure trees is the compiler, the target and the link. Running it in the CUDA configure is still
+worth the minute, because that is the configure the card work is built in and a target that does not carry the
+hierarchy shows up there and nowhere else. **It is not a decode** - no model file is opened - so what it says is about
+the arithmetic and not about the model on the card.
 
-**The command.**
+**Check first.** A card to itself is **not** needed for this item (it loads no model); the CUDA build tree and the
+reference's case list are. `python engine\tests\photon\photon_hiergen_ref.py gen --list` prints `name<TAB>argument…`,
+which is the table the C++ test reads, so the two sides cannot drift over which shapes are compared.
+
+**The command.** Four lines, in this order: the environment, the build, the cases, the test. `--out` says where the
+cases live; the test compares what is in that folder and skips when there is nothing in it (the last paragraph of this
+item), so the third line - the generator - is what makes the fourth one a comparison rather than three skips.
 
 ```bat
-cd /d D:\AI\Strata-SM_86
-build\photon-hier\scratch\cfg-cuda\photon_hiergen_test.exe --out build\photon-hier\scratch\cfg-cuda\photon_test --topk 8
+cd /d C:\Users\owner\Documents\GitHub\Strata-SM_86
+call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
+cmake --build build\photon-hier\scratch\cfg-cuda --target photon_hiergen_test --config Release
+python -c "import sys;sys.path.insert(0,'engine/tests/photon');import photon_hiergen_ref as m;from pathlib import Path;[print(n, m.write_case(m.parser(), list(a), Path('build/photon-hier/scratch/cases')/n, 12345, 8, 4)) for n, a in m.CASES]"
+build\photon-hier\scratch\cfg-cuda\photon_hiergen_test.exe --out build\photon-hier\scratch\cases --topk 8
 ```
 
+(The second line is not decoration: both build trees are Ninja and neither carries an MSVC include path of its own, so
+a build outside `vcvars64.bat` answers `fatal error C1083` for all three test targets - section 0, item 1.2.)
+
+**Measured 2026-12-16 in the CUDA configure (`cfg-cuda`, CUDA 13.3, arch 86), the same command:**
+**`photon_hiergen_test: 0 failed, 0 skipped`**, every intermediate of all three cases compared by name - the last
+line of `build/photon-hier/scratch/hiergen-test-cuda.log` is
+
+```
+  ok   …\ref-real-ink ctx - rel_l2 0.000000, max_abs 0.000000
+  ref-real-ink: 5 chunks, ctx rms -0.158796, lat rms 0.074751
+photon_hiergen_test: 0 failed, 0 skipped
+```
+
+**The one thing the run found that the page did not say.** The test writes the cases itself into the folder `--out`
+names, through `engine/tests/photon/photon_hiergen_ref.py` - and **that generator takes its options as a second
+`gen`**. `write_case()` prepends the word again to the arguments it is handed (`photon_hiergen_ref.py`,
+`write_case()`'s `p.parse_args(["gen"] + list(argv) + …)`), so the first parse - the one `main()` has already done -
+sees `gen gen` and the run ends with `error: unrecognized arguments: gen`, exit 2. Both ends work and the middle does
+not: `… --list` is fine (it prints the case table and returns before `write_case`), `… selftest` is fine, and calling
+`write_case()` from Python with the case's arguments - **without** the leading `gen` - writes all three
+(`wrote …: 2304 x 64, chunk 512, prefix 16, tail 128, seed 12345, 2048 tokens, 4 groups`). So the third line of the
+command block above is that Python call and not `photon_hiergen_ref.py gen --out …`, and it is the line that was run.
+One more line is worth running first, because it is the table the C++ test reads and it works unchanged:
+
+```bat
+python engine\tests\photon\photon_hiergen_ref.py gen --list
+```
+
+A reader who runs the test into an **empty** folder sees three `skip …` lines and `0 failed` - the stated skip of
+`engine/tests/photon/photon_hiergen_test.cpp` 717-745 - and not a failure; the comparison is the run over a folder the
+generator wrote, which is what the block above does. The `gen gen` doubling is a defect of the generator and is
+**not fixed by this page** - it is written here as the reason the command has a Python line in it, and fixing it (one
+line, in `write_case()`) is the next small change this tree wants.
+
 **Expected, and the criterion.** `photon_hiergen_test: 0 failed, 0 skipped`, every intermediate compared by name.
-The CPU half of that is measured (0. above); the CUDA half — the same cases run through `strata-inkling` with a card —
-is **not run yet** and is what this item is for.
+The CPU half of that is measured (section 0) and the CUDA half is now measured too; what is still not run is a
+**decode** with the container on the card, which is 2.2's and 2.4's business.
 
 **Paste.** The test's own last line and the case table it read.
 
 **Undo / roll back.** `engine/tests/photon/photon_hiergen_test.cpp`, `engine/src/photon/photon_hiergen.cpp`
 (`868dc1bcf`) and the adapter (`c7315c4c8`).
 
-### 2.4 Step 4's three run-time items (the CUDA call site, unmeasured)
+### 2.4 Step 4's three run-time items (`--bench`, on the card)
 
 **For.** The three facts that Step 4's code says are needed to know what it costs. They are written into
 `photon_run_rows()`'s own comment and are measured nowhere until now.
+
+**The command.** `--bench` is the program's timing route (`cmd_bench`, `engine/src/inkling2/ink_main.cpp` 136) and
+its own options are `--prompt-len N` and `--gen N` (`--help`, 1283): a synthetic prompt of `N` tokens, `M` generated
+tokens, one line of `prefill=` / `decode=` at the end. `--parallel` is the slot count and defaults to 1. The two runs
+below are the same command with and without the container, on the same build, on the same card, with the free MiB
+read before each:
+
+```bat
+cd /d C:\Users\owner\Documents\GitHub\Strata-SM_86
+set BASE=D:\AI\photon-test-data\models\inkling-2-mini\base.gguf
+set BOX=D:\AI\photon-test-data\models\inkling-2-mini\Inkling2-mini-unlock-PHOTON.photon
+set ENG=build\photon-hier\scratch\cfg-cuda\src\inkling2\strata-inkling.exe
+
+nvidia-smi --query-gpu=memory.used,memory.free,driver_version --format=csv
+%ENG% --bench --native %BASE% --photon off --draft off --gpu 0 --parallel 1 --prompt-len 2048 --gen 64
+nvidia-smi --query-gpu=memory.used,memory.free,driver_version --format=csv
+%ENG% --bench --native %BASE% --photon %BOX% --draft off --gpu 0 --parallel 1 --prompt-len 2048 --gen 64
+```
+
+`--draft off` is not optional: a PHOTON run with the drafter on answers the first numbered refusal and stops
+(1.3; measured on this PC 2026-12-16, `build/photon-hier/scratch/bench-cpu-3.log`). `--prompt-len 2048` and
+`--gen 64` are this page's figures and not a rule: `cmd_bench` raises `max_ctx` to `prompt_len + gen_len + 16` when
+the two do not fit and prints `[bench] clamping …` when it has to (145-163), and a clamped run is not the run it was
+started for. Run them in one `cmd` window so the `nvidia-smi` lines land between the two.
 
 **Check first.** A card to itself, and a build of `cfg-cuda` (section 0).
 
 | item | how to measure it | what to paste |
 |---|---|---|
-| **the D2H copy** | the copy in `photon_run_rows` is `M × kInkHidden` floats (`M × 2304 × 4` bytes) on the forward's own stream, followed by `cudaStreamSynchronize`. Time `--bench --prompt-len N --gen M` with `--photon <container>` and without it, on the same card and the same build, and quote both tok/s and the free MiB before each run | the two tok/s lines, `nvidia-smi` before each |
-| **the CUDA Graph's scope** | `forward_seq()` captures a graph only under `use_cuda_graph && !swa_in_host && !ls_active && !has_img_step && no passes override && M == 1 && slot0 == 0 && !hybrid.needs_eager() && !elastic_kv.needs_eager_for_pos` (`ink_runner.cuh` 7390). Whether a capture survives a host round trip inside a step is a run-time fact: run a `--bench` at `M = 1`, `slot0 = 0` with the flag on and read whether the capture is taken | the flag's own start-up line, the two tok/s |
-| **condition C against the card** | 2.3, on a card output | the test's last line |
-| **where the context enters (question 9)** | the same capture, with 16 rows of `width` floats sitting where a token lookup would have put them (`d_cur`, `ink_runner.cuh` 6435-6438) instead of a copy to host memory. That is the one measurement that separates the three options on cost, and it is the same start as the row above - [`docs/photon-context-hook.md`](photon-context-hook.md) §5 experiment 1 | whether the capture is taken and reused, and the two tok/s |
+| **the D2H copy** | the copy in `photon_run_rows` is `M × kInkHidden` floats (`M × 2304 × 4` bytes) on the forward's own stream, followed by `cudaStreamSynchronize`. Time the two `--bench` commands above - the same `--prompt-len` and `--gen`, the same card and the same build, once with the container and once without - and quote both `decode=` figures with the free MiB read before each run | the two `[bench]` lines, `nvidia-smi` before each |
+| **the CUDA Graph's scope** | `forward_seq()` captures a graph only under `use_cuda_graph && !swa_in_host && !ls_active && !has_img_step && no passes override && M == 1 && slot0 == 0 && !hybrid.needs_eager() && !elastic_kv.needs_eager_for_pos` (`ink_runner.cuh` 7390). Whether a capture survives a host round trip inside a step is a run-time fact: `--parallel 1` **is** `M = 1`, `slot0 = 0`, so the second command of the pair above is the one with the flag on - read whether the capture is taken | the flag's own start-up line, the two `[bench]` lines |
+| **condition C against the card** | 2.3, from the CUDA configure | the test's last line |
+| **where the context enters (question 9)** | the same capture, with 16 rows of `width` floats sitting where a token lookup would have put them (`d_cur`, `ink_runner.cuh` 6435-6438) instead of a copy to host memory. That is the one measurement that separates the three options on cost, and it is the same start as the row above - [`docs/photon-context-hook.md`](photon-context-hook.md) §5 experiment 1 | whether the capture is taken and reused, and the two `[bench]` lines |
+| **the CPU half of the same pair** | the same two commands on `cfg-cpu-ink`, with `--cpu --threads 4`, which needs neither the card nor a stop of 11072 | the two `[bench]` lines and what they do **not** say (2.3) |
+
+**Measured on this PC, 2026-12-16, the CPU build - the command shape and not a card figure.** `--prompt-len 8 --gen 2`
+on the 16.4 GiB `base.gguf`, once with `--photon off` and once with the container, both with `--draft off`, exit 0
+both (`build/photon-hier/scratch/bench-cpu-2.log` and `bench-cpu-4.log`):
+
+```
+[bench] backend=cpu format=gguf parallel=1 gpus=1 kv=fp16 prompt=8 gen=2 | prefill=1.4 ppts (4.90s) | decode=2.1 tps agg (2.1 tps/slot, 0.94s)
+[bench] backend=cpu format=gguf parallel=1 gpus=1 kv=fp16 prompt=8 gen=2 | prefill=1.9 ppts (4.28s) | decode=2.1 tps agg (2.1 tps/slot, 0.95s)
+```
+
+An 8-token prompt is below the sidecar's own chunk of 512, so **these four numbers say nothing about speed**: they
+are the two commands working, on the build that needs no card, and the second log also carries the container report
+and the `hierarchy NOT applied yet` line. The pair on the card - `--prompt-len 2048 --gen 64`, which is what the
+table above asks for - is the measurement this item exists for and it is **not run yet**: 11072 was up (23774 of
+24576 MiB) while this page was written.
 
 **What the reading of the code adds, and it is NOT a measurement.**  The four items above are run-time facts and stay
 unmeasured.  Three figures below are counted from the source on 2026-12-16 and are labelled as counts, because a
@@ -482,14 +678,26 @@ in an explicit numbered error.
 
 **Check first.** A card to itself; the free MiB of `nvidia-smi`.
 
-**The command.** The 2.1 install and run, with the five names added one at a time:
+**The command.** The 2.1 install and run, with the four names added one at a time. The engine is `strata-inkling` and
+the model is the container's own `base.gguf`, so the command that produces a refusal is a complete one and not an
+ellipsis - measured on this PC 2026-12-16 on the CPU build, where `--draft dspark` already gives the first refusal
+with the container:
 
 ```bat
-… --parallel 4
-… --vram-experts-gb 8
-… --kv-offload on
-… --draft dspark
+cd /d C:\Users\owner\Documents\GitHub\Strata-SM_86
+set BASE=D:\AI\photon-test-data\models\inkling-2-mini\base.gguf
+set BOX=D:\AI\photon-test-data\models\inkling-2-mini\Inkling2-mini-unlock-PHOTON.photon
+set ENG=build\photon-hier\scratch\cfg-cuda\src\inkling2\strata-inkling.exe
+
+%ENG% --native %BASE% --photon %BOX% --parallel 4    --gpu 0 --gen 4
+%ENG% --native %BASE% --photon %BOX% --vram-experts-gb 8 --gpu 0 --gen 4
+%ENG% --native %BASE% --photon %BOX% --kv-offload on   --gpu 0 --gen 4
+%ENG% --native %BASE% --photon %BOX% --draft dspark   --gpu 0 --gen 4
 ```
+
+Each one has to end in a `strata-inkling: PHOTON <n>: …` line naming the setting and the switch that lowers it, and
+the run ends - not a decoded token list. (The `--gen 4` is a token count so that a run that does **not** refuse is
+still short; the refusals are answered at start-up, before any token.)
 
 **Expected, and the criterion.** Every one of the four prints its own `strata-inkling: PHOTON <n>: …` line with the
 number and the switch that lowers it, and the run ends — no quietly wrong output. The five names and their numbers
@@ -511,8 +719,13 @@ are in `ink_photon_refusals.h` (1.3 runs the rule without a model).
 | one slot's global K/V at 128K, FP16 | **4 294 967 296 B** - the whole PHOTON part above is **4.0 %** of it |
 
 These are **counts of rows and of bytes, not measurements**: no card, no model, no run. `ink_batch_budget_test`
-asserts them (`build/photon-hier/scratch/cfg-cuda` and `cfg-cpu-ink`, 2026-12-15, both `OK`), and the start-up line a
-PHOTON run prints is `[InkCUDA] PHOTON: <MiB> held back for the hierarchy (…)`.
+asserts them (`build/photon-hier/scratch/cfg-cuda` and `cfg-cpu-ink`, 2026-12-15, both `OK`).
+
+**The start-up line, now measured.** A PHOTON run prints `[InkCUDA] PHOTON: <MiB> held back for the hierarchy (…)`,
+and the owner's run of 2026-12-16 printed it with **2.29 MiB**: `strata-inkling.exe --native <base.gguf> --photon
+<container> --draft off --gpu 0` on the run folder's build. The line above is the same rule this table prices - the
+planner holds the per-slot state back before the model starts - and 2.29 MiB is what one slot costs at the Inkling
+sidecar's own geometry (width 2304, prefix 16, chunk 512), `--parallel 1`.
 
 **The 24 GB fit itself is still not measured**, and it is the part this item asks for: run 2.1 with `--parallel 4`
 and read the free MiB afterwards. `plan_prefill_chunk()` carries no PHOTON figure on purpose - the chunk is chosen
@@ -522,6 +735,19 @@ from the memory left *after* the experts, and the hierarchy's state does not cha
 by the planner, so the price above changes no refusal and no number in it.
 
 ### 2.6 Condition E — quality and speed on the real model
+
+**Read this first: while `photon_hierarchy_applied()` is `false`, an "on" run and an "off" run are the same path.**
+The switch is one line, `photon_sidecar.hpp` 64, and the run answers with `hierarchy NOT applied yet (decoding runs
+as a plain GGUF)` - measured on both the owner's served run and this page's own `--bench` runs of 2026-12-16. So
+every comparison this item makes today - the two token lists of 2.2, the two `--bench` lines of 2.4, the quality
+scores below - compares a run that read the sidecar and held 2.29 MiB back against a run that did not, and the
+difference the two show is **the price of the state, not the work of the hierarchy**. That is a real measurement
+(2.2's condition B is exactly it: the untouched path) but it is **not** the condition-E answer, and a column filled
+today would be a column of "the same number twice".
+
+The item becomes meaningful in the commit where the switch flips - the owner's own rule, "Questions for owner" 7 -
+and the plan below is written for that day. Until then, run it if the card is free and the log is worth keeping, and
+do not read a result into the README.
 
 **For.** The last condition: PHOTON on against off on the real Inkling model — document Q&A and needle-in-a-haystack
 for quality, decode tok/s for speed, at 8K / 32K / 64K / 128K. **A poor result is not a stop**; the numbers go into
@@ -557,25 +783,41 @@ cell it was run for). Its wall-clock time has three parts:
 
 | part | the size of it | its time |
 |---|---|---|
-| the model load | **17 629 760 704 bytes** of `base.gguf`, read from the container header by range requests ([`photon-investigation.md`](photon-investigation.md) §3.7, and 2.1's table) - **measured** | **not measured** |
-| the prefill | `prompt_len` tokens: **8192 / 32768 / 65536 / 131072**, the four lengths the acceptance page names - **measured as a count of tokens** | **not measured** |
+| the model load | **17 629 760 704 bytes** of `base.gguf`, read from the container header by range requests ([`photon-investigation.md`](photon-investigation.md) §3.7, and 2.1's table) - **the size is measured** | **measured once**: trunk **0.50 s**, experts **70.20 s** on the first load and **13.79 s** on the second, 2026-12-16 (2.1) |
+| the prefill | `prompt_len` tokens: **8192 / 32768 / 65536 / 131072**, the four lengths the acceptance page names - **measured as a count of tokens** | **not measured at those lengths.** The only prefill figure on this PC is the CPU build's `prefill=1.4` / `1.9 ppts` over 8 tokens (2.4), which is below one chunk and is not a cell |
 | the decode | `gen` tokens, one forward each | **not measured** |
 
-The only figures that exist are the size of the file and the two lengths. Every time is **not measured**, so the
-per-run figure for 2.6 reads *"not measured"* and the first cell run on this card is the measurement that replaces it.
-That is also why question 8 (the free-card window) stays open: the count is known, the price of one unit is not.
+The load is a figure now and the other two are not, and the load figure is **not** a cell: it is the served model of
+2.1, `--native <base.gguf> --photon off|<container> --draft off --gpu 0`, one cold load and one warm load of the same
+file, not a `--bench` run at 8K, 32K, 64K or 128K. So the per-run figure for 2.6 still reads *"not measured"*, the
+first cell run on this card is the measurement that replaces it, and question 8 (the free-card window) stays open on
+its real question: the count of runs is known, the price of one cell is not.
 
-**The command.** The 2.1 run, once with the container and once with `--photon off`, the same prompt set, the same
-`--max-context`:
+**The command.** One cell, the first length, both switches: the 2.2 pair with `--bench` and the cell's own
+`--prompt-len` / `--gen` on it. The same `--max-context` is not passed - `cmd_bench()` raises it to
+`prompt_len + gen_len + 16` itself, which is what the clamping line reports. `--draft off` is not optional (1.3: a
+PHOTON run refuses a drafter, and the refusal is the first line of the log), and `--gpu 0` is the same card both runs
+have to be on.
 
 ```bat
-… --photon <container>  --prompt-len 8192  --gen 128
-… --photon off          --prompt-len 8192  --gen 128
+cd /d C:\Users\owner\Documents\GitHub\Strata-SM_86
+set BASE=D:\AI\photon-test-data\models\inkling-2-mini\base.gguf
+set BOX=D:\AI\photon-test-data\models\inkling-2-mini\Inkling2-mini-unlock-PHOTON.photon
+set ENG=build\photon-hier\scratch\cfg-cuda\src\inkling2\strata-inkling.exe
+
+nvidia-smi
+%ENG% --bench --native %BASE% --photon off   --draft off --gpu 0 --prompt-len 8192  --gen 128 > cell-off-8k.log 2>&1
+nvidia-smi
+%ENG% --bench --native %BASE% --photon %BOX% --draft off --gpu 0 --prompt-len 8192  --gen 128 > cell-on-8k.log 2>&1
 ```
 
-(repeat with `--prompt-len 32768`, `65536`, `131072`. `cmd_bench()` raises `max_ctx` to `prompt_len + gen_len + 16`
-when the two do not fit and prints a `[bench] clamping …` line when it has to clamp - a clamped run is not the cell it
-was run for, so that line is part of what gets pasted.)
+(Repeat the block with `--prompt-len 32768`, `65536` and `131072`, renaming the two log files each time; the other
+three numbers are in the same command line and nothing else changes. `cmd_bench()` raises `max_ctx` to
+`prompt_len + gen_len + 16` when the two do not fit and prints a `[bench] clamping …` line when it has to clamp - a
+clamped run is not the cell it was run for, so that line is part of what gets pasted. Time each run: the two `>` lines
+and the `nvidia-smi` around them are where the wall-clock figure comes from, and the time is the figure 2.6 is missing.
+`--prompt-len 8192` is the length this page picked, not a rule: 2.1's run left **4413 MiB** free after an
+`--photon off` load, so a second model beside it is not what this command asks for - it replaces it.)
 
 **Expected, and the criterion.** Two columns per context length, both filled, both with the free MiB and the driver
 version beside them. The only outside figure today is
@@ -601,11 +843,11 @@ stops of section 2 are the owner's, one at a time, with the PID read again each 
 
 | condition | what measures it | today |
 |---|---|---|
-| A | the install step + the start-up line of the log | route in place; **never downloaded on this PC**. The start-up report itself is measured on both builds and agrees line for line (1.2, 2026-12-16, `EXIT_CPU=2` / `EXIT_CUDA=2`) |
-| B | the two greedy token lists | not run |
-| C | the parity test, CPU **and** CUDA | CPU **done** (`0 failed, 0 skipped`, and 5 / 5 tests in a CUDA configure on 2026-12-15); CUDA output **not run** |
-| D | the planner's numbers and the refusal list | the refusal rule is in and tested (`ink_photon_refusals_test`, exit 0 on 2026-12-16 after 作業 4); the 24 GB fit is **not priced** |
-| E | the measured run | nothing measured |
+| A | the install step + the start-up line of the log | **the second half is measured**, the owner's run of 2026-12-16 (2.1): the 16.4 GiB `base.gguf` loads and the container is accepted beside it, `PHOTON: 2.29 MiB held back for the hierarchy`. The **download** is still not measured - no timing on this PC for either - and the start-up report on the test bundle agrees line for line on both builds (1.2, `EXIT_CPU=2` / `EXIT_CUDA=2`) |
+| B | the two greedy token lists | **measured, the owner's run** (2.2): the same 32 tokens out of `--photon off` and of `--photon <container>`. The **bitwise** half - `INK_LOGITS_HASH=1` over both logs - is the one line still to paste |
+| C | the parity test, CPU **and** CUDA | **both done**: CPU `0 failed, 0 skipped`, and the CUDA configure now too - `photon_hiergen_test: 0 failed, 0 skipped` over a folder the generator wrote, 2026-12-16 (2.3). Neither is a **decode**: no model file is opened by either |
+| D | the planner's numbers and the refusal list | the refusal rule is in and tested (`ink_photon_refusals_test`, exit 0 on 2026-12-16 after 作業 4), and the start-up price is now a figure - **2.29 MiB** at `--parallel 1` (2.5, the owner's run). The **24 GB fit** is not priced: no `--parallel 4` run with the free MiB read after it |
+| E | the measured run | **one load figure** - trunk 0.50 s, experts 70.20 s cold and 13.79 s warm, 2026-12-16 (2.1, 2.6) - and **no cell**: no prefill or decode figure at 8K / 32K / 64K / 128K, and no quality score. `photon_hierarchy_applied()` is still `false`, so an "on" and an "off" run are the same path today (2.6's first note) |
 
 ---
 
@@ -613,12 +855,16 @@ stops of section 2 are the owner's, one at a time, with the PID read again each 
 
 Not guessed; each one is an open point the code does not answer.
 
-1. **Does the Kiyo1130 `base.gguf` load in `strata-inkling` as it stands?** The container names
-   `architecture = inkling2_loop`, width 2304, `embedding_rows 201024`, `q8_0` embedding and 744 tensors, and
-   `ink_gguf_loader.h` accepts both `inkling2` and `inkling2_loop`, so on paper it fits — but the file is 16.4 GiB and
-   has never been downloaded here, so the metadata keys, the expert types and the tensor names are **unconfirmed for
-   this file**. The owner answered half of it (decision (i): `setup.py` extracts the members and passes `base.gguf` as
-   `--native`); what is left is the contents of the real file, which only a download settles.
+1. **Does the Kiyo1130 `base.gguf` load in `strata-inkling` as it stands? - yes, both halves, 2026-12-16.** The
+   container names `architecture = inkling2_loop`, width 2304, `embedding_rows 201024`, `q8_0` embedding and 744
+   tensors, and `ink_gguf_loader.h` accepts both `inkling2` and `inkling2_loop`; the extracted member now answers
+   `strata-inkling --info <base.gguf>` with exit 0 and
+   `arch=inkling2_loop format=gguf build=GGUF-NVFP4 layers=24 visits=48 hidden=2304 vocab=200058 experts=128 eos=200006 drafter=none images=1 image_pad=200054 parallel=64`
+   (section 0), and the owner's run then **served** that file and decoded 32 tokens out of it (2.1). So the metadata
+   keys, the expert types and the tensor names of the real file are confirmed by two runs, and the decision the owner
+   already made (decision (i): `setup.py` extracts the members and passes `base.gguf` as `--native`) holds. What
+   remains of this question is not the file but the **download**: no timing of the 16.4 GiB fetch exists on this PC,
+   and 2.1's own numbers are still counted from the container header.
 2. **Which prefill mode may a PHOTON run use?** The CUDA backend has three (`forward_seq_allvram_macro`, 8704 tokens;
    `forward_seq_layer_major`; the chunked `eff_chunk_run_` path) and the sidecar's own chunk is 512. Whether the
    hierarchy runs in all three, only in the chunked one, or has to pin the mode is not answered by the code.
@@ -656,21 +902,27 @@ Not guessed; each one is an open point the code does not answer.
      INJECTION (`ink_photon_adapter.h` 362-377, called at `ink_cpu_backend.cpp` 612) and the drop of the same event
      (555-591).  Both sit behind `photon_sidecar_given_`, so `--photon off` reaches neither, which is condition B's
      rule satisfied by construction and not by a branch.
-   - **Condition C's CPU half passes on the arithmetic and NOT on a decode.**  `photon_hiergen_test` `0 failed,
-     0 skipped` and the CUDA configure's 5 / 5 (section 0, 2026-12-15) compare the hierarchy against the reference
-     over the same rows; neither drives `run_serve_loop()`, and 作業 4's read-back has the same gap.  A decode figure
-     - the two greedy token lists of condition B - has never been produced with a container on this PC, because the
-     container that would produce it is 16.4 GiB and has never been downloaded here (question 1).
-   - **The card half has never run.**  Condition C on the card, 2.3 and 2.4, and the `--bench` numbers of 2.6 are all
-     open, so the second half of the owner's rule - B and C on the CPU **and** on the card - is open on both sides.
-   Flipping the line today would turn the injection on for every run that has a sidecar, with no B and no C measured
-   on either backend, which is why the flip is the last step of the plan and not a step of it.
+   - **Condition C passes on the arithmetic and NOT on a decode - in both configure trees.**  `photon_hiergen_test`
+     `0 failed, 0 skipped` on the CPU (section 0) and now in the CUDA configure as well, over a folder the generator
+     wrote (2.3, 2026-12-16); neither drives `run_serve_loop()`, and 作業 4's read-back has the same gap.  A decode
+     figure does exist since 2026-12-16 - the owner's two greedy runs gave the same 32 tokens - but it is a decode of
+     the **plain path**, with the switch off, which is exactly what condition B asks for and exactly what the flip
+     would change.
+   - **The card half has run, and it is the same path.**  The owner's served run of 2026-12-16 (2.1, 2.2) loaded the
+     16.4 GiB file on the card twice and printed `hierarchy NOT applied yet` both times; 2.3's parity test now runs in
+     the CUDA configure and 2.4's `--bench` pair is written as a command, with the CPU half measured.  What is still
+     open is a card figure that says something about PHOTON: 2.4's two `[bench]` lines and 2.6's eight cells.
+   Flipping the line today would turn the injection on for every run that has a sidecar, with B met on the untouched
+   path only and no cell measured on either backend, which is why the flip is the last step of the plan and not a step
+   of it.
 8. **What is the free-card window?** Sections 2.1-2.6 each need the card and 2.1 needs 16.4 GiB of disk. The order
    the owner asked for is the three stages; whether one borrow of the card covers 2.1 → 2.3 → 2.6, or each gets its
-   own, decides how the acceptance script's own stops are written. **The counts on that decision are known and its
-   price is not**: 2.1 → 2.5 is 11 model loads and 2.6 adds 8 more with `8 x (4 + N + M)` runs inside them (section 2's
-   table, and 2.6), while the time of one load and the time of one run are both **not measured** on this PC. The
-   first cell of 2.6 is what turns "one window or several" into a figure.
+   own, decides how the acceptance script's own stops are written. **The counts on that decision are known and most of
+   its price is not**: 2.1 → 2.5 is 11 model loads and 2.6 adds 8 more with `8 x (4 + N + M)` runs inside them (section
+   2's table, and 2.6). One part of the price is now a figure - a load of the 16.4 GiB file costs **70.20 s** cold and
+   **13.79 s** warm on the owner's card (2.1) - so eleven loads are between about 2.5 and 13 minutes of loading alone,
+   and the rest of the window is the runs inside them: prefill and decode at four lengths, which is **not measured**
+   (2.6's table). The first cell of 2.6 is what turns "one window or several" into a figure.
 9. **Where does the `prefix`-long context enter the base model?** Three options - (a) prefill only, (b) at the
    token-embedding position, (c) after the embed norm at `d_h_norm` / `cur` - are written out for a decision in
    [`docs/photon-context-hook.md`](photon-context-hook.md): what the reference's own specification settles
