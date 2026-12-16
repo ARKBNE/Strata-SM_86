@@ -287,11 +287,9 @@ netstat -ano | findstr :11072
 nvidia-smi --query-gpu=memory.total,memory.used,driver_version --format=csv
 ```
 
-**The PID is read every time, and no item of this page fixes one.** It has moved at least three times on this PC:
-**6652**, the `strata.exe` child §3.2 of [`photon-investigation.md`](photon-investigation.md) read on 2026-12-14;
-then **5588** and **19764** on 2026-12-15, the last being the LISTENING `python.exe` the `netstat` above answers
-(the middle number is the owner's, from the run he watched; the two others are in those two pages). So every step
-below takes the number at the moment it runs:
+**The PID is read every time, and no item of this page fixes one.** It has moved at least three times on this PC -
+once for a `strata.exe` child, twice for the LISTENING `python.exe` - and no number is written down here, because a
+number that is read is a number that is still true. So every step below takes the number at the moment it runs:
 
 ```bat
 netstat -ano | findstr :11072 | findstr LISTENING
