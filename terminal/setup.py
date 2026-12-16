@@ -14478,9 +14478,12 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
         members = photon_fetch(a, folder, _PHOTON)
         model_file = members["base"]                  # the container's own base.gguf, its SHA-256 checked by photon_fetch
         photon_sidecar = members["sidecar"]           # the HierGen sidecar's path, kept for the report below
-        files = inkling_family.files_of(PHOTON_BUILD, vision) if vision else []
+        # The model file is the container's own base.gguf and not an entry of the pinned build table, so the only file
+        # the step may still add is the one the container does not hold: the picture reader, as for every build.
+        # (`inkling_family.files_of()` is for a pinned build and raises for this one: BUILDS has no PHOTON entry.)
+        files = [inkling_family.VISION_FILE] if vision else []
         vision_path = None
-        if vision:                                    # the container holds no picture reader: it is downloaded as for every build
+        if vision:
             try:
                 vision_path = inkling_fetch(a, inkling_family.VISION_FILE, folder, own)
             except SystemExit:

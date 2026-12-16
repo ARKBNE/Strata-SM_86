@@ -303,9 +303,12 @@ def test_the_alignment_matches_the_cpp_reader():
     assert pc.MAGIC == MAGIC
 
 
-def _install_run(tmp_path, monkeypatch):
+def _install_run(tmp_path, monkeypatch, *, asked_vision="no"):
     """Drive `install_inkling2` the way `--photon FILE --family inkling-2-mini` does, with every step that needs a
-    PC, an engine or the network stubbed: returns (the run's args object, {"cfg": the config it wrote})."""
+    PC, an engine or the network stubbed: returns (the run's args object, {"cfg": the config it wrote}).
+
+    `asked_vision` is what the run was asked for (`--vision yes|no|gpu|cpu`): the default run is a `--vision no`, and
+    `"yes"` is the route where a picture reader has to be fetched into the model folder."""
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
     import setup as S
@@ -324,7 +327,7 @@ def _install_run(tmp_path, monkeypatch):
         family = "inkling-2-mini"
         yes = no_start = check = inspect = False
         context = None
-        vision = "no"
+        vision = asked_vision
         parallel = None
         kv = None
         gguf_dir = None
@@ -352,23 +355,41 @@ def _install_run(tmp_path, monkeypatch):
     a = A()
     monkeypatch.setattr(S, "photon_fetch", lambda aa, folder, i=None, **kw: _plain_fetch(i, Path(folder)))
     monkeypatch.setattr(S, "engine_step", lambda *args, **kw: (None, tmp_path / "engine", {"component": "missing"}, [], {"index": 0}, None))
-    monkeypatch.setattr(S, "inkling_fetch", lambda aa, name, folder, own: folder / name)
+    def stub_fetch(aa, name, folder, own):
+        """`inkling_fetch` with the network mocked: the file appears in the model folder, the size it has on the
+        server would.  The real `inkling_family` decides the name and the pin (`inkling_have`, `inkling_verify`)."""
+        dst = Path(folder) / name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(b"\x00" * 4096)
+        return dst
+
+    monkeypatch.setattr(S, "inkling_fetch", stub_fetch)
     monkeypatch.setattr(S, "inkling_fetch_dflash2", lambda aa, folder, own: None)
-    monkeypatch.setattr(S, "inkling_tokenizer_dir", lambda *args, **kw: tmp_path / "tok")
+    def stub_tokenizer(*args, **kw):
+        """The tokenizer folder as the real one leaves it behind: made, and empty (no engine here to export one)."""
+        out = Path(args[3])
+        out.mkdir(parents=True, exist_ok=True)
+        return out
+
+    monkeypatch.setattr(S, "inkling_tokenizer_dir", stub_tokenizer)
     monkeypatch.setattr(S, "pip_install", lambda *args, **kw: None)
     monkeypatch.setattr(S, "data_folder_for", lambda aa: (tmp_path, []))
     monkeypatch.setattr(S, "runtime_packages", lambda: [])
     monkeypatch.setattr(S, "free_gb", lambda p: 400.0)
     monkeypatch.setattr(S, "home", lambda: tmp_path)
-    monkeypatch.setattr(S, "start",
-                        lambda cfg_path, port, *args, **kw: (written.update(cfg=json.loads(Path(cfg_path).read_text(encoding="utf-8-sig"))), 0)[1])
+    def record(cfg_path, port, *args, **kw):
+        """`--no-start`: the run stops after the config and the start script.  `install_inkling2` returns before the
+        start, so the config is read here, off the disk, and the real `start()` is never reached."""
+        written.update(cfg=json.loads(Path(cfg_path).read_text(encoding="utf-8-sig")), path=Path(cfg_path))
+        return 0
+
+    monkeypatch.setattr(S, "start", record)
     monkeypatch.setattr(S, "gpu_name", lambda g: "a card")
     monkeypatch.setattr(S, "effective_vram_gb", lambda g: 24.0)
     monkeypatch.setattr(S, "inkling_pc", lambda gpu, ram: (24.0, 64.0, False, False, "sm_86"))
     monkeypatch.setattr(S, "inkling_plan_extra", lambda gpu: {})
     monkeypatch.setattr(S, "inkling_plan_kv", lambda aa, backend: {})
     monkeypatch.setattr(S, "engine_exe", lambda eng: "strata-inkling.exe")
-    monkeypatch.setattr(S, "write_run_script", lambda tag, cfg_path, port, browser: Path(cfg_path).with_suffix(".cmd"))
     monkeypatch.setattr(S, "_multi_gpu_cards", lambda *args, **kw: [])
     monkeypatch.setattr(S, "inkling_picture_reader", lambda *args, **kw: None)
     monkeypatch.setattr(S, "inkling_expert_flags", lambda *args, **kw: [])
@@ -416,6 +437,56 @@ def test_a_photon_run_config_names_the_container_and_its_base(tmp_path, monkeypa
     assert cfg["model_name"] == "inkling-2-mini-sample"
     assert a.model == S.PHOTON_BUILD
     assert S.inkling_fit.BUILDS.get(S.PHOTON_BUILD) is None, "the run's build entry is removed again"
+
+
+@pytest.mark.parametrize("asked, pictures", [("no", False), ("yes", True)])
+def test_a_photon_install_reaches_the_end_with_and_without_a_picture_reader(tmp_path, monkeypatch, asked, pictures):
+    """The owner's item 2: the same failure must not be met twice.
+
+    `--vision yes` used to die at step 5 on `inkling_family.files_of(PHOTON_BUILD, ...)`, which reads the pinned
+    build table and has no entry for a container - the model file is the container's own base.gguf and the only
+    extra file a container does not hold is the picture reader, fetched as for every build.
+
+    Everything from the extraction to the end runs for real: `inkling_family` and `inkling_fit` (the placement, the
+    context rule, the flags), `write_setup_config` and `write_run_script`.  The network, the engine, the card and the
+    questions are the mocks of `_install_run`, so nothing is downloaded and no test depends on a build table the
+    container is not in."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+
+    a, written = _install_run(tmp_path, monkeypatch, asked_vision=asked)
+    assert written, "the run stopped before the config was written"
+    cfg = written["cfg"]
+    args = cfg["args"]
+
+    assert args[0] == "--native" and args[1].endswith("base.gguf"), args
+    assert "--photon" in args and args[args.index("--photon") + 1].endswith("sample.photon"), args
+    assert cfg["photon_sidecar"].endswith("hierarchy.gguf")
+    assert args[args.index("--draft"): args.index("--draft") + 2] == ["--draft", "off"], "no DFlash 2 file: no drafter"
+
+    folder = tmp_path / "models" / "inkling-2-mini"
+    vision_file = folder / S.inkling_family.VISION_FILE
+    if pictures:
+        assert vision_file.is_file(), "the picture reader was fetched into the model folder"
+        assert "--vision" in args and args[args.index("--vision") + 1] == str(vision_file), args
+    else:
+        assert "--vision" not in args, args
+        assert not vision_file.exists(), "text only: no picture reader is downloaded"
+
+    # the config on the disk is what the run wrote, and every path it names is a real file
+    on_disk = json.loads(Path(written["path"]).read_text(encoding="utf-8-sig"))
+    assert on_disk["args"] == args and on_disk["exe"] == cfg["exe"] and on_disk["port"] == 8099
+    assert Path(on_disk["cwd"]).is_dir() and Path(on_disk["tokenizer"]).is_dir()   # and the run's own folder
+    assert Path(on_disk["photon_base"]).is_file() and Path(on_disk["photon_sidecar"]).is_file()
+    assert Path(on_disk["photon_container"]).name == "sample.photon"
+    assert (tmp_path / "run-inkling-2-mini-photon-sample.bat").is_file(), "the start script was written"
+    assert "--config" in (tmp_path / "run-inkling-2-mini-photon-sample.bat").read_text(encoding="utf-8"), "it starts this config"
+
+    # the planner ran against the entry derived from the container's own file, and it is gone again afterwards
+    assert a.model == S.PHOTON_BUILD
+    assert S.inkling_fit.BUILDS.get(S.PHOTON_BUILD) is None, "the run's build entry is removed again"
+    assert cfg["parallel"] >= 1 and cfg["drafting"] in ("off", "auto", "dflash2")
 
 
 def test_the_photon_engine_argument_is_a_file_or_off():
