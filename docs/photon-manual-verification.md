@@ -34,6 +34,17 @@ The verification model is **Inkling-2-Mini** — the Kiyo1130 container, `archit
 HierGen sidecar ([`docs/photon-investigation.md`](photon-investigation.md) §2.6). It is the only PHOTON model
 confirmed so far, so every item below is written against it and against no other.
 
+**The folder names the commands below need.** They are placeholders, not paths of one machine: the owner's
+checkout, the run folder and the model download live on three different drives, and this page is read on
+others. Each command block still shows its own `set` lines, so a block reads and runs as written; this list is
+what the names stand for.
+
+| placeholder | stands for |
+|---|---|
+| `<this clone>` | the Strata checkout the checks are run from - the folder that holds `terminal\`, `engine\` and `build\` |
+| `<run folder>` | the folder `strata launch` serves the model from (the run config, `models\`) |
+| `<photon data folder>` | the folder the `.photon` container and its `models\inkling-2-mini\` members were downloaded into |
+
 ---
 
 ## 0. What is already measured, and where it came from
@@ -51,7 +62,7 @@ confirmed so far, so every item below is written against it and against no other
 | the card | `nvidia-smi`, 2026-12-15 | **RTX 3090, 24576 MiB total, 24021 MiB used, driver 621.24** — about 555 MiB free, so nothing GPU-heavy was run on it |
 | the card, during this page's own run | `nvidia-smi --query-gpu=…`, 2026-12-16 | 24576 MiB total, **23774 MiB used, driver 621.24** — 802 MiB free, so 2.2-2.6's GPU figures stay the owner's and only the CPU build was run here |
 | the reference test, in the CUDA configure, from a folder the generator wrote | `photon_hiergen_test --out <folder> --topk 8` after `photon_hiergen_ref.py` wrote the three cases, 2026-12-16 | **`photon_hiergen_test: 0 failed, 0 skipped`**, every intermediate of all three cases compared by name (`…/scratch/hiergen-test-cuda.log`) |
-| the server on 11072 | `netstat -ano \| findstr :11072`, then the process table | the listener is **PID 19764**, `python.exe`, `terminal/serve/server.py --engine strata --config D:\AI\Strata-SM_86\terminal\strata-qwen4-35b-a3b-quasar-qat-qwen4-35b-a3b-gguf.json --port 11072 --open`, its parent **PID 15832**. **The PID moves: read it again before every stop** |
+| the server on 11072 | `netstat -ano \| findstr :11072`, then the process table | a `python.exe` listening on 11072, run as `terminal/serve/server.py --engine strata --config <run config>.json --port 11072 --open`, with a parent process of its own. **The PID is a number of one moment and is not written into this page: read it again before every stop, and read the parent with it** |
 
 Two build trees of `strata-inkling` exist in the editing folder:
 
@@ -77,8 +88,8 @@ is itself one of the checks below.
 
 ## 1. The checks that need a build tree only
 
-Each one is run from the repository root, `c:\Users\owner\Documents\GitHub\Strata-SM_86`. None of them touches the
-card, the model files or port 11072.  **All four together, with no build knowledge at all, are one command:**
+Each one is run from the repository root, `<this clone>`. None of them touches the card, the model files or port
+11072.  **All four together, with no build knowledge at all, are one command:**
 `tools\photon-acceptance.bat`, which runs the same checks in order, writes every log under
 `build\photon-hier\scratch\` and offers section 2 at the end.  Its own run on 2026-12-15 is the measurement this page
 quotes: eleven steps, `[1]` 38 passed, `[9]` exit 2 by design.
@@ -299,7 +310,7 @@ taskkill /PID <that number> /T /F
 ```
 
 `/T` takes the child with it — the child is the component's own `strata.exe`, which is the process holding the VRAM.
-**Only by PID, and only after asking**: the rule is that the run folder `D:\AI\Strata-SM_86` and 11072 are not touched
+**Only by PID, and only after asking**: the rule is that the run folder `<run folder>` and 11072 are not touched
 without the owner's word, and this is that word.
 
 **The criterion that the card is free.** `nvidia-smi` afterwards shows the model's memory gone; on this card that
@@ -308,12 +319,11 @@ means `memory.used` back near 0 MiB rather than ~24000.
 **Undo (start it again).** From the run folder, the command the process table showed:
 
 ```bat
-cd /d D:\AI\Strata-SM_86\terminal
+cd /d <run folder>\terminal
 .venv\Scripts\python.exe serve\server.py --engine strata --config strata-qwen4-35b-a3b-quasar-qat-qwen4-35b-a3b-gguf.json --port 11072 --open
 ```
 
-or, from a terminal with `strata` on the PATH: `strata launch --status` then `strata launch`. The owner's own
-one-click entry point is `D:\Desktop\Start-Strata-Q8.bat`.
+or, from a terminal with `strata` on the PATH: `strata launch --status` then `strata launch`.
 
 ### 2.1 Condition A — a `.photon` URL reaches a running server
 
@@ -350,7 +360,7 @@ wall-clock time of the download is **not measured here** and is not guessed: it 
 first run on this PC is the measurement.
 
 **Where that room is, measured on this PC (2026-12-15).** `C:` carries 181.1 GiB free of 499.0, so the 33 GiB fits
-there with room; `D:` carries 1003.9 GiB free of 1407.6. The run folder `D:\AI\Strata-SM_86` already holds **92.16
+there with room; `D:` carries 1003.9 GiB free of 1407.6. The run folder `<run folder>` already holds **92.16
 GiB** in seven `.gguf` / `.photon` / `.part` files (its `models\` folder, counted with `build\diskprobe.py`, the folder
 itself only walked and read) - the free figure above is that folder's disk, not the folder's own size. Which of the
 two drives the install writes to is the config's `--gguf-dir`, not this page's to decide.
@@ -367,14 +377,14 @@ two drives the install writes to is the config's `--gguf-dir`, not this page's t
 **The command.** The container, and the two ways into it:
 
 ```bat
-cd /d D:\AI\Strata-SM_86
+cd /d <run folder>
 START-HERE.bat --setup --family inkling-2-mini --photon <the .photon download address> --yes
 ```
 
 or non-interactive, the same code:
 
 ```bat
-cd /d D:\AI\Strata-SM_86\terminal
+cd /d <run folder>\terminal
 python -X utf8 setup.py --family inkling-2-mini --photon <the .photon download address> --yes
 ```
 
@@ -433,9 +443,9 @@ and prints tok/s instead of tokens; it belongs to 2.4.
 each in its own file:
 
 ```bat
-cd /d C:\Users\owner\Documents\GitHub\Strata-SM_86
-set BASE=D:\AI\photon-test-data\models\inkling-2-mini\base.gguf
-set BOX=D:\AI\photon-test-data\models\inkling-2-mini\Inkling2-mini-unlock-PHOTON.photon
+cd /d <this clone>
+set BASE=<photon data folder>\models\inkling-2-mini\base.gguf
+set BOX=<photon data folder>\models\inkling-2-mini\Inkling2-mini-unlock-PHOTON.photon
 set ENG=build\photon-hier\scratch\cfg-cuda\src\inkling2\strata-inkling.exe
 
 %ENG% --native %BASE% --photon off    --draft off --gpu 0 > ph-off.log 2>&1
@@ -536,7 +546,7 @@ cases live; the test compares what is in that folder and skips when there is not
 item), so the third line - the generator - is what makes the fourth one a comparison rather than three skips.
 
 ```bat
-cd /d C:\Users\owner\Documents\GitHub\Strata-SM_86
+cd /d <this clone>
 call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
 cmake --build build\photon-hier\scratch\cfg-cuda --target photon_hiergen_test --config Release
 python -c "import sys;sys.path.insert(0,'engine/tests/photon');import photon_hiergen_ref as m;from pathlib import Path;[print(n, m.write_case(m.parser(), list(a), Path('build/photon-hier/scratch/cases')/n, 12345, 8, 4)) for n, a in m.CASES]"
@@ -598,9 +608,9 @@ below are the same command with and without the container, on the same build, on
 read before each:
 
 ```bat
-cd /d C:\Users\owner\Documents\GitHub\Strata-SM_86
-set BASE=D:\AI\photon-test-data\models\inkling-2-mini\base.gguf
-set BOX=D:\AI\photon-test-data\models\inkling-2-mini\Inkling2-mini-unlock-PHOTON.photon
+cd /d <this clone>
+set BASE=<photon data folder>\models\inkling-2-mini\base.gguf
+set BOX=<photon data folder>\models\inkling-2-mini\Inkling2-mini-unlock-PHOTON.photon
 set ENG=build\photon-hier\scratch\cfg-cuda\src\inkling2\strata-inkling.exe
 
 nvidia-smi --query-gpu=memory.used,memory.free,driver_version --format=csv
@@ -684,9 +694,9 @@ ellipsis - measured on this PC 2026-12-16 on the CPU build, where `--draft dspar
 with the container:
 
 ```bat
-cd /d C:\Users\owner\Documents\GitHub\Strata-SM_86
-set BASE=D:\AI\photon-test-data\models\inkling-2-mini\base.gguf
-set BOX=D:\AI\photon-test-data\models\inkling-2-mini\Inkling2-mini-unlock-PHOTON.photon
+cd /d <this clone>
+set BASE=<photon data folder>\models\inkling-2-mini\base.gguf
+set BOX=<photon data folder>\models\inkling-2-mini\Inkling2-mini-unlock-PHOTON.photon
 set ENG=build\photon-hier\scratch\cfg-cuda\src\inkling2\strata-inkling.exe
 
 %ENG% --native %BASE% --photon %BOX% --parallel 4    --gpu 0 --gen 4
@@ -800,9 +810,9 @@ PHOTON run refuses a drafter, and the refusal is the first line of the log), and
 have to be on.
 
 ```bat
-cd /d C:\Users\owner\Documents\GitHub\Strata-SM_86
-set BASE=D:\AI\photon-test-data\models\inkling-2-mini\base.gguf
-set BOX=D:\AI\photon-test-data\models\inkling-2-mini\Inkling2-mini-unlock-PHOTON.photon
+cd /d <this clone>
+set BASE=<photon data folder>\models\inkling-2-mini\base.gguf
+set BOX=<photon data folder>\models\inkling-2-mini\Inkling2-mini-unlock-PHOTON.photon
 set ENG=build\photon-hier\scratch\cfg-cuda\src\inkling2\strata-inkling.exe
 
 nvidia-smi
@@ -876,13 +886,13 @@ Not guessed; each one is an open point the code does not answer.
    slot. Whether the numbers should be re-priced for the Inkling run is the owner's call.
 5. **How does the run folder get the `strata-inkling` binary of this source?** `setup.py --update` writes `engine/`
    (the Strata engine) only, and a shape engine is a feed component, so the `engine/…` files of this work reach
-   `D:\AI\Strata-SM_86` only if the component is rebuilt from here — `strata components install-file`,
+   `<run folder>` only if the component is rebuilt from here — `strata components install-file`,
    `START-HERE.bat --update --build`, or a copy of a freshly built `strata-inkling.exe` into the component folder.
    And does `engine-cuda12/` need the same rebuild, or is this PC on CUDA 13 only?
-6. **Is `D:\AI\Strata-SM_86` a git clone with a branch and an `origin`?** `update_pull()` needs one; the answer
+6. **Is `<run folder>` a git clone with a branch and an `origin`?** `update_pull()` needs one; the answer
    decides whether the owner can move this work with `--update` or has to copy the files by hand. (Measured
    2026-12-15 from the running process table: the 11072 server runs
-   `D:\AI\Strata-SM_86\terminal\serve\server.py`, so that folder exists and serves; nothing in it was read, written,
+   `<run folder>\terminal\serve\server.py`, so that folder exists and serves; nothing in it was read, written,
    started or stopped by this work.)
 7. **When does `photon_hierarchy_applied()` flip?** The owner's rule is the commit where the hierarchy actually
    affects decoding and conditions B and C pass on the CPU **and** on the card. Until then every adapter call answers

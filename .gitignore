@@ -133,3 +133,7 @@ _tmp_audit/
 
 # the AI assistants handoff folder (.ai_note/main.md and its split files): local only, never committed
 .ai_note/
+
+# a folder literally named '%temp%' at the repository root: a shell that did not expand
+# %TEMP% created it (see .ai_note/lessons.md). Ignored so the same slip stays invisible.
+/%temp%/
