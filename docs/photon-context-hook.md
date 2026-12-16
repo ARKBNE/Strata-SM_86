@@ -223,19 +223,15 @@ three is three unmeasured things at once.
 
 ---
 
-## 5. An experiment that would settle it - proposed, **not run**
+## 5. The experiments, and what two of them measured
 
-Three of them, in the order that answers the most with the least. None has been run: no card, no model file.
+Three were proposed. Two have now been run, on 2026-12-16, and the numbers are below; the third still needs the card.
 
 1. **Does the embed position survive the CUDA Graph?** (card, one start) Capture a one-token step with a device buffer
    of 16 injected rows at `d_cur` and read whether `forward_seq()` takes its capture (`ink_runner.cuh` 7390-7418) and
    whether the capture is reused on the second step (`graph_cache`, 3159). The answer decides between (b)/(c) and (a)
-   on cost, and it is the same measurement 2.4 of the manual already asks for. **Not run.**
-2. **Is the injected row's RMSNorm the reference's?** (CPU, no card) Take B0's own `expected.json` for one case,
-   read `summary.ctx` (16 values), and compare `rmsnorm(ctx)` against `ctx` and against
-   `embedding_rms * ctx`: three numbers, one sidecar, `engine/tests/photon/photon_hiergen_ref.py`'s `rmsnorm`. This
-   says whether a second normalisation at the embed position changes the rows by more than condition C's tolerance
-   (rel_l2 ≤ 1e-5, max_abs ≤ 1e-4). **Not run.**
+   on cost, and it is the same measurement 2.4 of the manual already asks for. **Not run** - it needs the card.
+2. **Is the injected row's RMSNorm the reference's?** (CPU, no card) **Run**, §5.2 below.
 3. **Does the base model's own tensor settle the channel?** (one download, then a header read) The container's
    `runtime.compatibility` already carries `embedding_interface` and `hidden_interface` for the Qwen4 sidecar
    ([`docs/photon-investigation.md`](photon-investigation.md) §2.1: `token-conditioned`, `backend-result`) and
@@ -249,18 +245,156 @@ What would settle it if all three ran: (2) says whether the rows can be handed o
 hand-over can physically live, (3) says whether the choice is a model question at all. Only (1) needs the card, and
 it is already item 2.4 of the manual.
 
+### 5.1 Experiment 4 - the embedding rows and `photon.embedding_rms`, over HTTP range
+
+Run 2026-12-16 against the published container
+`Kiyo1130/Inkling2-mini-unlock-PHOTON/Inkling2-mini-unlock-PHOTON.photon` (17 643 048 960 bytes; members
+`base.gguf` at 0 / 17 629 760 704 bytes and `hierarchy.gguf` at 17 629 761 536 / 13 283 328), reading `base.gguf`'s
+`token_embd.weight` [2304, 201024] `Q8_0` at offset 492 125 184 and `token_embd_norm.weight` [2304] `F32` at offset
+984 231 936, `data_start` 11 979 968, 744 tensors, 62 KV keys.  Twenty fixed tokens (ids 0-19) were read.
+
+Scripts: `build/photon-hier/scratch/exp4-rows20.py` (the measurement) and its output
+`build/photon-hier/scratch/exp4-rows20.out`; the readers are `tools/photon_probe.py`'s `Reader.rows()` for the
+`Q8_0` rows and gguf-py 0.19.0's `GGUFReader` for the `F32` vectors, both over the same published bytes.
+
+**How the two readers had to be split, and why.**  `tools/photon_probe.py` decodes `Q8_0` with the fp16 scale at
+byte **+30** and the 32 int8 at **+0** (`_dequant_row`, measured: over 200 consecutive blocks of this file the fp16
+at +30 is positive in 200/200 inside 0.00019-0.000723, at +0 in about half of them with a spread to 2.5e4).  gguf-py
+reads the same tensor through `quant_shape_to_byte_shape` and hands back `(201024, 2448)` raw bytes; taken as
+ggml's `block_q8_0` (scale at +0) that gives a row RMS of 11.23 instead of 0.0219, and the two readers disagree about
+where the tensor starts by 4096 bytes (`exp4-bytes.out`, `exp4-lay.out`, `exp4-off.py`).  The embedding rows are
+therefore taken from `photon_probe` and the `F32` vectors from gguf-py, each with the other's answer recorded next to
+it.  This is a fact about the two readers on this file, not about the file: the file's own offsets are consistent
+(`492 125 184 + 492 106 752 = 984 231 936` exactly, one table of `201024 × 2448` bytes), and `runtime.source` names
+`embedding_offset 504105152`, `embedding_rows 201024`, `embedding_type q8_0`.
+
+| figure | value |
+|---|---|
+| `rms(token_embd[id])`, ids 0-19, mean | **0.02166163** (min 0.02108429, max 0.0221518) |
+| `rms(token_embd[id] * token_embd_norm)`, mean | **0.02017011** (min 0.01772252, max 0.0254217) |
+| `rms(normalise(row) * norm)` - the reference's own chain, mean | **0.9299867** (min 0.8257371, max 1.159829) |
+| `photon.embedding_rms` of the published hierarchy weights | **0.99690878** |
+| after / `embedding_rms` | 0.0202327 |
+| before / `embedding_rms` | 0.0217288 |
+| chain / `embedding_rms` | 0.93287 |
+| `rms(token_embd_norm)` | 0.902066 (2304 finite, 2302 positive, 1553 in [0.5, 2.0]) |
+
+`cos(row, norm)` is small for every token (−0.024 to +0.041), so the norm is not a per-row scalar: it rescales each
+column by its own factor, and the RMS of a row changes by about 7% (0.931145) when it is applied.
+
+The controls are the file's other `F32` vectors, read the same way: `blk.0.attn_norm.weight` rms 1.25834 (2216 of
+2304 in [0.5, 2.0]), `blk.1.attn_norm.weight` 1.8579, `blk.0.ffn_norm.weight` 1.05192, `output_norm.weight` 5.59106
+(11 of 2304 in [0.5, 2.0]).  Every one of them is a vector of order 1, which is what a norm vector is.
+
+**The rule the owner set, applied.**  `embedding_rms` is 0.99690878.  Neither figure the embed position can produce
+lands on it: the raw row is 0.0217 (46× below) and the row with the norm applied is 0.0202 (49× below).  The figure
+that does land on it is the reference's own chain - `normalized_embedding_into()` divides the row by its own RMS and
+then multiplies by the norm column, and that row's RMS is 0.930, within 7% of `embedding_rms`.  So:
+
+- **close to (b)** - the injected row is a **normalised** embedding.  `photon.embedding_rms` is the scale the
+  hierarchy's own rows carry, and it matches the RMS of a row that has been normalised and then scaled, not the RMS
+  of a raw Q8_0 lookup row.  A row handed to the embed position as it is would be 46× too small.
+- **(c) at `d_cur` is not settled by this measurement** and stays the fallback: it adds to what the lookup produced,
+  and the lookup there is already normalised, so the two figures above do not decide whether the add is right.  It
+  needs experiment 1 (the card).
+- **(a)** is not taken (the owner's decision) and nothing here changes that.
+
+Recorded under "Questions for owner" as the answer to the position: the row is normalised, the position is (b), and
+(c)-at-`d_cur` remains the fallback if the embed position turns out to need an `InkBackend` change the CUDA Graph
+does not survive.
+
+### 5.2 Experiment 2 - is the injected row's RMSNorm the reference's?
+
+Run 2026-12-16 on the CPU, against B0's stored `expected.json` for `ref-q4` (2048 / 16 / 64 / 4 / 16, 320 tokens).
+Script `build/photon-hier/scratch/exp2-ctx.py`, output `build/photon-hier/scratch/exp2-ctx.out`; the reference's own
+`rmsnorm` (eps 1e-6) comes from `engine/tests/photon/photon_hiergen_ref.py`, and the judgement is condition C's
+tolerance (rel_l2 ≤ 1e-5, max_abs ≤ 1e-4).
+
+The stored `summary.ctx` of that case is **two** values, `[1.09791167, -1.09193174]`, and `shapes.embedding_rms` is
+`[1]` - the case's own sidecar, not the published one.  The three figures:
+
+| comparison | rel_l2 | max_abs | verdict at 1e-5 / 1e-4 |
+|---|---|---|---|
+| `ctx` vs `rmsnorm(ctx)` | 8.670e-02 | 9.519e-02 | **FAIL** |
+| `ctx` vs `embedding_rms * ctx` | 0.000e+00 | 0.000e+00 | **PASS** (identical) |
+| `rmsnorm(ctx)` vs `embedding_rms * ctx` | 9.493e-02 | 9.519e-02 | **FAIL** |
+
+`rms(ctx)` is 1.09492579 and `rms(rmsnorm(ctx))` is 0.999999583, so the two differ by the 9.5% a normalisation
+removes.  What the case says, and what step 3 has to follow:
+
+- **`ctx` as stored is already scaled, not normalised.**  `ctx` and `embedding_rms * ctx` are the same numbers to
+  the last bit (rel_l2 exactly 0), which is only possible when `embedding_rms` is 1 - and it is, `[1]` in this
+  case's `shapes`.  A second `rmsnorm` at the embed position would move the rows by 9.5%, three orders of magnitude
+  past condition C's tolerance, so **the injected rows are handed over as the hierarchy produced them and are not
+  re-normalised**.
+- The general rule this instance proves: whether a further normalisation is allowed is decided by the case's own
+  `embedding_rms`, and for `embedding_rms = 1` the answer is "no, and the difference is visible".  A case whose
+  `embedding_rms` is not 1 needs the same three figures again before the same claim is made for it.
+
 ---
 
 ## 6. What is decided, what is waiting, and where
 
-- **Waiting on the owner:** which of (a) / (b) / (c) the top-down decode reads. Recorded under "Questions for owner"
-  of [`docs/photon-manual-verification.md`](photon-manual-verification.md) and in
-  `docs/photon-investigation.md` §3.6 item 2.
+- **Decided by the owner (2026-12-16):** (a) is not taken; the injected row is a **normalised** embedding, so the
+  position is **(b)** at the token-embedding position, with **(c) at `d_cur`** kept as the fallback if the embed
+  position turns out to need an `InkBackend` change the CUDA Graph does not survive.  The measurement behind it is
+  §5.1: `photon.embedding_rms` 0.99690878 lands on the RMS of the reference's own chain (0.930) and not on the RMS
+  of a raw lookup row (0.0217) nor of that row with the norm applied (0.0202).
+- **Waiting on the owner:** nothing about the position any more.  What is still open is the *layer* of the hand-over
+  - the reference's worker, not PHOTON, decides it (`convert_unlock.cpp` 632-652, 827, 838, 845-856) - and
+  experiment 1 (the card) for whether the embed position survives the CUDA Graph.
 - **Waiting on nothing:** the per-chunk context and the per-chunk latents (作業 4 priced them,
   `estimate_photon_slot_bytes()` of `engine/src/inkling2/ink_batch.h`, read by `plan_vram_reserve()`); the four
   numbered refusals; the container, the sidecar and the shared arithmetic.
 - **What this page changes:** nothing in `engine/`. It is a reading, and the reading is checked against named lines
   rather than against memory - the same rule the rest of the PHOTON docs follow.
+
+### 6.1 Does the reference drop the previous chunk's KV? Yes - and that decides Strata's KV management
+
+`build/photon-ref/hiergen_model.h`, `apply_parent(rollover)`, lines 657-714. The whole policy is this one branch:
+
+```cpp
+if (rollover && cached_tools_len > 0
+    && local.discard_after(cached_tools_len)) {
+    // Static tools prefix [0, cached_tools_len) remains warm in KV cache.
+} else {
+    local.reset();                       // -> Session::reset(), hiergen_model.h:661-664
+    cached_tools_len = 0;
+    // ... the tools are re-appended, one token at a time ...
+}
+```
+
+`Session::discard_after` (line 788) is `llama_memory_seq_rm(ctx, -1, first_rejected, -1)`; `Session::reset`
+(line 661) is `llama_memory_clear(ctx, true)` - a full clear. So on **every** chunk rollover the base session's KV
+memory is either (i) truncated to the first `cached_tools_len` tokens, or (ii) emptied and the tools re-sent. The
+previous chunk's tokens are gone from the KV cache in both branches, and the new prefix is refilled afterwards with
+`prefill_batch = 128` (line 726). `apply_parent(true)` is called at line 783 of the decode loop, once per chunk, and
+the first chunk is skipped (lines 730-732).
+
+Three facts follow for Strata, and they are facts about this tree's code, not inferences:
+
+1. **`SlotKvPages` needs a truncation entry point.** `engine/src/inkling2/ink_batch.h:325` stores SWA state as
+   `[n_swa*max_swa_pages]` pages plus `[n_swa*max_swa_pages]` scales, and global state as on-demand 64-row groups
+   (`kGroupSize = 64`). `write_k_vec` / `write_v_vec` (lines 452-486) append at `seq_len` and never move anything
+   back, and `store_global` / `load_global` (lines 505-546) allocate whole groups. Nothing in the class removes rows
+   from the end. The reference's `discard_after` therefore has no counterpart yet: it needs a "drop everything from
+   position P on" that keeps `[0, P)` warm and leaves the page pool intact.
+2. **`ensure_global_kv_cap` is CUDA-only and cannot be the CPU's path.** It is `ink_runner.cuh:4304`, and the CPU
+   backend never calls it. The CPU keeps its global KV in `SlotKvPages::global_pages`, allocated by
+   `SlotKvPages::init` from `SlotMemBudget::global_page_groups`. A CPU-side truncation has to be written against
+   `SlotKvPages`, not against the runner.
+3. **`save_prompt_checkpoint` already has the shape needed.** `ink_cpu_backend.cpp:351` copies the short-conv state,
+   the four SWA page and scale vectors and `dspark_len` into `prompt_*`, and `restore_prompt_checkpoint`
+   (lines 365-379) writes them back and sets `seq_len`. That is exactly "truncate to a saved point", with the
+   short-conv half already handled. What it does not do is the global half: `prompt_n_swa_groups` is captured but
+   `prompt_swa_pages` holds SWA pages only, so a checkpoint taken before a chunk is not a checkpoint of the global
+   KV. The reference's `cached_tools_len` branch is the one that needs this to be whole.
+
+The consequence for the plan, stated once so it is not re-derived: the per-chunk state of 作業 2 must own a
+"KV from position P onwards is dropped, `[0, P)` stays warm" operation on the CPU, and 作業 3's decode hookup has to
+call it on every rollover, not once per request.
+
+## 7. Who decides what, and what each decision was measured on
 
 | who | what | where |
 |---|---|---|

@@ -89,6 +89,51 @@ def type_name(t: int) -> str:
     return TYPES.get(t, f"ggml_type_{t}")
 
 
+#: The two types a `token_embd*` pair of the measured file carries, and their ggml block sizes
+#: (`block_q8_0` is 32 int8 + one fp16 scale = 34 bytes per 32 columns; F32 and F16 have no blocks).
+Q8_0_TYPE, F32_TYPE, F16_TYPE = 8, 0, 1
+QK8_0 = 32
+
+
+def row_stride(ttype: str, cols: int) -> int:
+    """How many bytes one row of one of these three types takes.  Anything else is named, not guessed."""
+    if cols % QK8_0 and ttype == "Q8_0":
+        raise ValueError(f"a row of {cols} columns is not a multiple of {QK8_0}, so Q8_0 blocks do not divide it")
+    if ttype == "Q8_0":
+        return (cols // QK8_0) * 34
+    if ttype == "F32":
+        return cols * 4
+    if ttype == "F16":
+        return cols * 2
+    raise ValueError(f"{ttype} rows are not decoded here (only Q8_0, F32 and F16 are)")
+
+
+def _fp16_to_f32(bits: int) -> float:
+    """ggml's `fp16_to_fp32`, the same conversion `dequant_q8_0` uses (`engine/src/quant/dequant.cpp` 147)."""
+    return struct.unpack("<e", struct.pack("<H", bits & 0xFFFF))[0]
+
+
+def _dequant_row(ttype: str, raw: bytes, cols: int) -> list:
+    """One row as floats.  Q8_0 is `y = qs * d` (`dequant_q8_0`, `engine/src/quant/dequant.cpp` 139-153) in a
+    block of 34 bytes: the 32 int8 first and the fp16 scale **last**, at byte 30.
+
+    **Measured, not recalled.**  The Kiyo1130 `base.gguf` writes its scales there: over 200 consecutive blocks
+    of `token_embd.weight` the fp16 at +30 is positive in 200 of 200 and every value sits inside
+    0.00019-0.000723, while at +0 the same 200 read out 100 positive with a spread to 2.5e4 (`scratch/
+    exp4-period.py`, 2026-12-16).  This tree's own `block_q8_0` puts `ggml_half d` first
+    (`engine/include/strata/quant/strata-quant-common.h` 274-278), and reading it that way gave a row whose
+    RMS was 677 826 instead of 0.0219.  The two disagree about the file, so the file is what is followed."""
+    if ttype == "Q8_0":
+        out: list = []
+        for b in range(cols // QK8_0):
+            blk = raw[b * 34:(b + 1) * 34]
+            d = _fp16_to_f32(struct.unpack_from("<H", blk, 30)[0])
+            out.extend(q * d for q in struct.unpack_from("<32b", blk, 0))
+        return out
+    fmt = "<%df" % cols if ttype == "F32" else "<%de" % cols
+    return list(struct.unpack_from(fmt, raw, 0))
+
+
 #: The GGUF metadata value types, by the id a `.gguf` header carries them with.  Distinct from `TYPES` above,
 #: which numbers the *tensor* types; the two numbering schemes agree on 0-6 and 8 and disagree above that.
 #:
@@ -430,6 +475,30 @@ class Reader:
                 return t
         return None
 
+    def rows(self, name: str, first: int, count: int) -> tuple[list, int]:
+        """`count` rows of one tensor as Python floats, read by range from the member's own payload.
+
+        The row stride and the block layout are ggml's (`block_q8_0`: one fp16 scale and 32 int8 per 32
+        columns, 34 bytes).  Only the types a `token_embd*` pair actually carries are decoded here - Q8_0, F32
+        and F16 - and any other type is named in the error rather than guessed, because the RMS of a
+        mis-decoded row is a plausible number and not a wrong-looking one.
+        """
+        t = self.find(name)
+        if t is None:
+            raise KeyError(f"{name} is not in this file")
+        if len(t["shape"]) != 2:
+            raise ValueError(f"{name} has shape {t['shape']}, not a row-major [rows, cols] tensor")
+        cols, rows = int(t["shape"][0]), int(t["shape"][1])
+        if not 0 <= first < rows:
+            raise ValueError(f"row {first} of {rows} is outside {name}")
+        count = min(count, rows - first)
+        stride = row_stride(t["type"], cols)
+        out: list = []
+        for r in range(first, first + count):
+            raw = self.g.get(t["offset"] + r * stride, stride)
+            out.append(_dequant_row(t["type"], raw, cols))
+        return out, cols
+
 
 def photon_header(g: RangeGet) -> tuple[dict, int]:
     """The container header and where the payloads start (aligned to 4 KiB past the header's own bytes)."""
@@ -459,6 +528,34 @@ def photon_payload(g: RangeGet, entry: dict, offset: int) -> RangeGet:
     return out
 
 
+def rows_mode(g: RangeGet, header: dict, start: int, names: list, members: list, spec: str,
+              header_limit: int, quiet: bool) -> int:
+    """`--rows TENSOR:FIRST:COUNT`: whole rows of one tensor, as text, from the member's own payload.
+
+    The rows come out one line per row, comma separated, at full float32 precision - a caller that wants an RMS
+    does the arithmetic itself, over the bytes this tool read and no rounding of its own in between.
+    """
+    parts = spec.split(":")
+    if len(parts) != 3:
+        raise SystemExit(f"--rows wants TENSOR:FIRST:COUNT, got {spec!r}")
+    tensor, first, count = parts[0], int(parts[1]), int(parts[2])
+    for name in members:
+        entry = next(e for e, n in zip(header["entries"], names) if n == name)
+        pay = photon_payload(g, entry, start + entry["offset"])
+        r = Reader(pay, limit=header_limit, verbose=not quiet)
+        if r.truncated:
+            raise SystemExit(f"{name}: the header walk stopped ({r.truncated})")
+        rows, cols = r.rows(tensor, first, count)
+        info = r.find(tensor)
+        print(f"# {name}::{tensor} shape={info['shape']} type={info['type']} offset={info['offset']} "
+              f"rows {first}..{first + len(rows) - 1} of {info['shape'][1]}")
+        print(f"# columns={cols} requests={pay.requests} bytes={pay.bytes_read}")
+        for i, row in enumerate(rows):
+            print(f"# row {first + i}")
+            print(",".join(f"{v:.9g}" for v in row))
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("source", help="a .photon file: an http(s) URL or a local path")
@@ -469,6 +566,10 @@ def main() -> int:
     ap.add_argument("--header-limit", type=int, default=HEADER_WALK,
                     help=f"how many bytes of one member's header the walk may read (default {HEADER_WALK})")
     ap.add_argument("--quiet", action="store_true", help="no progress on stderr")
+    ap.add_argument("--rows", default="", metavar="TENSOR:FIRST:COUNT",
+                    help="read whole rows of one tensor instead of reporting the header: `TENSOR` is the tensor's "
+                         "own name, `FIRST` the first row, `COUNT` how many.  This reads the payload and not the "
+                         "header, so it costs one range request per row.")
     args = ap.parse_args()
     g = RangeGet(args.source)
     log = lambda s: sys.stderr.write(s)      # progress goes to stderr, the report to stdout
@@ -489,6 +590,8 @@ def main() -> int:
     if len(names) == 1 and names[0] == "self" and args.member and args.member != "self":
         members = ["self"]
     skip = {s.strip() for s in args.skip.split(",") if s.strip()}
+    if args.rows:
+        return rows_mode(g, header, start, names, members, args.rows, args.header_limit, args.quiet)
     for name in members:
         if name in skip:
             log(f"[skip] {name}\n")
