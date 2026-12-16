@@ -747,7 +747,7 @@ supported-model routes and report only (§3.5.5). What follows is the work on In
   records, not flags: `photon_container`, `photon_box`, `photon_base`, `photon_sidecar`, `photon_hierarchy`
   (chunk size, prefix tokens, prompt tail tokens, training steps, the source SHA-256).
 
-Unconfirmed, recorded in `.ai_note.md` under "Questions for owner" rather than guessed here: whether the
+Unconfirmed, and stated here rather than guessed at: whether the
 `inkling2_loop` `base.gguf` of the Kiyo1130 container loads in `strata-inkling` as it stands (the file is 16.4 GiB
 and has not been downloaded on this PC), which of the CUDA backends' prefill modes a PHOTON run may use, and how
 the hierarchy interacts with the DFlash 2 drafter that every GPU backend drafts with.

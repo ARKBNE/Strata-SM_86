@@ -424,8 +424,8 @@ See `docs/MAC.md`.
   `bench_recovered_repo_eval.py` and `bench_recovered_repo_eval2.py` (repo-understanding, TypeScript and
   engine-C++ evals with rubric scoring) and `bench_recovered_check_ts.js` (the TypeScript answer of the
   second eval, runnable with `node`). They print their own numbers; run them against a serving model.
-- **Project state**: `.ai_note.md` (workspace root) is the shared handoff document for the AI assistants
-  working here — read it before changing anything.
+- **Project state**: the maintainers keep a shared handoff note for the assistants working here, in their
+  own local workspace; it is not part of the repository, and nothing in it is needed to build or run a clone.
 - **PHOTON support is experimental and off by default**: nothing changes unless `--photon` is used. That is checked
   structurally — the flag is parsed into one option and only a report block reads it, so `off` reaches the code that
   was there before — and the on-card identity run is still open (see

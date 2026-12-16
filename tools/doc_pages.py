@@ -8,8 +8,10 @@ import subprocess
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-# Folders that are never scanned: dependencies, build output, version control, other people's code.
-SKIP_DIRS = {".git", "node_modules", "third_party", "dist", "target", "build", "__pycache__", ".venv", "venv"}
+# Folders that are never scanned: dependencies, build output, version control, other people's code, and the
+# AI handoff folder (`.ai_note/`: git-ignored, not published, so not a page and not link-checked).
+SKIP_DIRS = {".git", "node_modules", "third_party", "dist", "target", "build", "__pycache__", ".venv", "venv",
+             ".ai_note"}
 
 # Archived material: dated reports, finished campaigns, release notes, measurement logs.  They keep the versions and
 # the links they had when they were written.  (Folders end in "/"; "docs/release-notes-" is a file-name prefix.)

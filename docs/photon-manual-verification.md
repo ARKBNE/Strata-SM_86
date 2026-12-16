@@ -225,8 +225,8 @@ configured Python, `engine/.venv`, `terminal/.venv`, `python3`, `python`.
 
 The card holds the 11072 server: **24021 of 24576 MiB used on 2026-12-15**. Every item in this section needs the
 server down, because a second model does not fit beside it and because a speed figure measured against it is a
-contention figure, not a speed figure (the same lesson is recorded in `.ai_note.md` under Failed Attempts for the MTP
-A/B).
+contention figure, not a speed figure — the same lesson is behind the MTP A/B wall times of 2026-12-12, which
+were measured with the 11072 server holding the card and are therefore not an MTP speed verdict.
 
 Every item below needs 2.0 - the PID read, the server stopped by it, and the server started again afterwards. The
 table is the list for one sitting. **The last column counts work; it does not tell the time.** Four of section 2's

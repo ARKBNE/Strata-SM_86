@@ -130,3 +130,6 @@ node_modules/
 
 # scratch folder of local audit scripts (never committed)
 _tmp_audit/
+
+# the AI assistants handoff folder (.ai_note/main.md and its split files): local only, never committed
+.ai_note/
