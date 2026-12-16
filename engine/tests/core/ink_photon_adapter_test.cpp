@@ -19,10 +19,16 @@
 //      rows of its own positions only, hands the engine's own row back where the slot has nothing pooled, and leaves a
 //      position no slot owns - and a context of a length other than `rows_per_token` - on the plain path, which is the
 //      byte-identical `--photon off` reading.
+//   6. **the K/V half of a chunk rollover** (作業 2, `docs/photon-context-hook.md` §6.4): `InkPhotonRun::chunk_crossed()`
+//      answers `true` once per pooled chunk and not once per step, and the `SlotKvPages::discard_after()` a call site
+//      takes on that `true` leaves the kept rows readable and the dropped ones at zero, with `seq_len` moved to the
+//      position the next token is written at.  `ink_batch_budget_test.cpp` case (i) checks the same drop's POSITION
+//      arithmetic; this one checks the edge that decides when it is called.
 //
 // The sidecar is built here by hand (the same four tensors `photon_sidecar_test` writes into a GGUF) so the test
 // needs no file; the numbers are the Inkling container's own - width 2304, rank 64 - at a small `chunk` and `prefix`
 // so a run is quick, and once at the reference's own geometry.
+#include "../../src/inkling2/ink_batch.h"
 #include "../../src/inkling2/ink_manifest.h"
 #include "../../src/inkling2/ink_photon_adapter.h"
 
@@ -602,6 +608,182 @@ int main() {
             std::printf("  the published sidecar's context: prefix %zu, rms %.6f\n", zc.size(), zrms);
             check(std::isfinite(zrms) && zrms > 0.0, "and it carries the bias, the gate and the gain");
         }
+    }
+
+    // 11. The K/V half of a chunk rollover (作業 2, `docs/photon-context-hook.md` §6.4): `InkPhotonRun::chunk_crossed()`
+    // and the `SlotKvPages::discard_after()` a call site takes on it.  The reference's rule is one line -
+    // `local.discard_after(cached_tools_len)` on every chunk after the first (`build/photon-ref/hiergen_model.h`
+    // 659-660) - and `Session::discard_after()` sets `position = first_rejected` beside `llama_memory_seq_rm`
+    // (`convert_unlock.cpp` 788-794), so the position restarts with the surviving prefix.  Two halves are checked here
+    // and they are the two halves of one event: WHEN the drop is called, and what the drop leaves behind.
+    //
+    // The K/V geometry is the small one `ink_batch_budget_test.cpp`'s `kv` namespace uses and not the model's, for the
+    // same reason: `kWin` 256 over `kKvPageTokens` 64 is four pages of ring, so a check can name a page and tell
+    // "the drop cleared it" from "the ring wrapped round to it".  The hierarchy's geometry is the published one -
+    // chunk 512, tail 128, prefix 16 - which is item 9's.
+    {
+        note();
+        constexpr int kSwa = 2, kGlob = 2, kDim = 1024, kWin = 256;
+        const strata::photon::SidecarTensors chain = sidecar_with_a_real_chain(2304, 64, 512, 16, 128, 4);
+        InkPhotonRun run(chain, ink_hidden());
+        // Named `wd` and not `W`, which the file already holds at 155 as `sc.width`: the same value here, but a second
+        // declaration of the name inside the block shadowed it and MSVC said so (C4456).
+        const size_t wd = static_cast<size_t>(chain.width);
+
+        // The rows the hierarchy reads, one set per position: the same range `rows_of()` writes with the position folded
+        // in, so two positions of one chunk are not identical - a pooled mean of identical rows is the same number
+        // whatever the order, and the edge below would then be checked against nothing.
+        const size_t npos = 512 + 512 + 128 + 37;   // three whole chunks and the short one the body leaves
+        std::vector<uint64_t> ids(npos);
+        std::vector<float> rows(npos * wd);
+        for (size_t i = 0; i < npos; ++i) {
+            ids[i] = static_cast<uint64_t>(1000 + i);
+            for (size_t w = 0; w < wd; ++w)
+                rows[i * wd + w] = static_cast<float>(
+                    1.0 + static_cast<double>((i + (w % 97)) % 89) * 0.01 + static_cast<double>(w % 61) * 1e-3);
+        }
+
+        // (1) The edge before anything is pooled, and over a run that never ran: `false` is the answer a call site in a
+        // slot that never entered the hierarchy reaches, and it is what keeps `--photon off` byte-identical.
+        check(!run.chunk_crossed(), "a run with nothing pooled has crossed no chunk");
+        check(!run.chunk_crossed(), "and asking again answers the same");
+        check(!InkPhotonRun(chain, ink_hidden()).chunk_crossed(), "a fresh run over a real sidecar crosses nothing");
+        check(run.chunk() == 512 && run.tail() == 128,
+              "and the two figures a call site needs are the sidecar's own, read before anything is pooled");
+        // `tail` 128 is INSIDE `chunk` 512, which is the case `ink_photon_chunk_slices()` and `hiergen()` read the same
+        // way (116-126) - and the reason a decode step of one position is refused by `pool()` rather than pooling.
+        check(chain.tail < chain.chunk, "the tail is inside the chunk, so one position at a time has no body");
+
+        // (2) The decode loop's own shape: one position per step, which is what `ink_serve.h` pushes.  A step of a
+        // single position pools NOTHING at any length - `pool()`'s guard, `n_tokens == min(tail, n)`, refuses it
+        // before `hiergen()` is called - so the edge does not move over a whole chunk of steps either.  That is the
+        // figure this block measures, and it is the reason the counter is `chunks_pooled_` and not
+        // `positions_read_ / chunk`: the first run of this block read the positions and failed all three checks,
+        // because 512 positions over a `chunk` of 512 is `512 / 512 = 1` for a run that had pooled nothing at all.
+        //
+        // The call that DOES pool is one call of `tail + chunk` positions, which is the chunk's own body plus the tail's
+        // rows - the shape `ink_photon_chunk_slices()` hands a prefill and the shape the reference's own rollover call
+        // has.  It is the second loop below, and the two loops together are the whole answer to WHEN: one position at a
+        // time never crosses, a chunk-sized call crosses once, and the crossing is once per chunk and not per step.
+        const size_t tail = static_cast<size_t>(chain.tail);   // 128, the published sidecar's own figure
+        std::vector<uint64_t> one(1);
+        std::vector<float> one_rows(wd);
+        for (size_t i = 0; i < tail + 40; ++i) {
+            one[0] = ids[i];
+            std::copy(rows.begin() + static_cast<ptrdiff_t>(i * wd),
+                      rows.begin() + static_cast<ptrdiff_t>((i + 1) * wd), one_rows.begin());
+            run.pool(one.data(), 1, one_rows.data(), wd);   // false: every one of them
+        }
+        // `positions_read()` stays 0 as well: the guard is BEFORE `pool()`'s counters, so a step of one position moves
+        // nothing at all - no latent, no id, no count, no sentence.  That is the whole reason a decode step cannot be
+        // the counter, and it is measured here and not argued (`one position per step: 168 steps, 0 chunks pooled,
+        // 0 positions read` is the line the first run of this block printed).
+        check(run.chunks_pooled() == 0 && run.positions_read() == 0,
+              "a step of one position pools nothing however far the run has read, and the guard leaves the run's own "
+              "bookkeeping at zero - it is a refused CALL, not a counted position");
+        std::printf("  one position per step: %zu steps, %llu chunks pooled, %llu positions read\n", tail + 40,
+                    static_cast<unsigned long long>(run.chunks_pooled()),
+                    static_cast<unsigned long long>(run.positions_read()));
+        check(!run.chunk_crossed(), "and so no chunk has been crossed: the K/V of a chunk being written stays");
+
+        InkPhotonRun whole_run(chain, ink_hidden());
+        const size_t nwhole = tail + 512;   // `tail + chunk`: a body of one chunk
+        std::vector<uint64_t> wid(nwhole);
+        for (size_t i = 0; i < nwhole; ++i) wid[i] = ids[i];
+        check(whole_run.pool(wid.data(), nwhole, rows.data(), wd),
+              "one call of `tail + chunk` positions has a body and pools");
+        check(whole_run.chunks_pooled() == 1 && whole_run.positions_read() == nwhole,
+              "which is one chunk, and every position of the call is counted");
+        check(whole_run.chunk_crossed(), "and that call passes the edge");
+        check(!whole_run.chunk_crossed(), "and the next call does not: the edge is once per chunk, not once per step");
+        const size_t before = whole_run.positions_read();
+        check(whole_run.pool(wid.data(), nwhole, rows.data(), wd),
+              "a second call of the same size has a body again and pools a second chunk");
+        check(whole_run.positions_read() == before + nwhole && whole_run.chunks_pooled() == 2,
+              "and the run holds both, which is what `rebuild()` reads - the parent is the sum over every chunk");
+        check(whole_run.chunk_crossed(), "and the second chunk passes the edge on its own");
+        check(!whole_run.chunk_crossed(), "and not twice for one chunk");
+
+        // (3) The same event over the slices, which is the case a long prompt's prefill runs: `ink_photon_chunk_slices()`
+        // hands the chunks one call each, so every call is a rollover and the counter is per call and not per position.
+        InkPhotonRun sliced(chain, ink_hidden());
+        std::vector<int> crossed;
+        std::vector<int> pooled;
+        for (const std::pair<size_t, size_t>& q : ink_photon_chunk_slices(npos, chain)) {
+            const bool ok = sliced.pool(ids.data() + q.first, q.second, rows.data() + q.first * wd, wd);
+            pooled.push_back(ok ? 1 : 0);
+            crossed.push_back(ok && sliced.chunk_crossed() ? 1 : 0);
+        }
+        const size_t slices = ink_photon_chunk_slices(npos, chain).size();
+        check(slices == 3 && sliced.chunks_pooled() == 3, "three slices of the prompt pool three chunks");
+        auto digits = [](const std::vector<int>& xs) {
+            std::string s;
+            for (int x : xs) s += std::to_string(x);
+            return s;
+        };
+        std::printf("  one chunk per call: pooled %s, chunk_crossed() %s over %zu slices\n", digits(pooled).c_str(),
+                    digits(crossed).c_str(), slices);
+        bool all_crossed = true;
+        for (int c : crossed) all_crossed = all_crossed && c == 1;
+        check(all_crossed, "every chunk-sized call passes the edge once");
+        check(sliced.positions_read() == npos && sliced.chunks_pooled() == 3,
+              "and the run holds the whole prompt it was given");
+
+        // (4) What the drop leaves behind, read back through `store_*` / `load_*` - the functions the model runs with.
+        // The K/V is filled the way `ink_cpu_backend.cpp` 1126 fills it: `seq_len` is raised from the batch.
+        SlotKvPages kv;
+        kv.init(kSwa, kGlob, kDim, kWin, KvDtype::FP16);
+        std::vector<float> k(kDim), v(kDim);
+        const int run_len = 1152;   // the position the run reached; one `chunk` of it goes
+        for (int p = 0; p < run_len; ++p) {
+            for (int d = 0; d < kDim; ++d) {
+                k[d] = static_cast<float>(p % 997) * 1e-3f;
+                v[d] = static_cast<float>((p + 1) % 997) * 1e-3f;
+            }
+            kv.store_swa(0, p, k.data(), v.data());
+            kv.store_global(0, p, k.data(), v.data());
+            kv.seq_len = std::max(kv.seq_len, p + 1);
+        }
+        const int reach = kv.seq_len;
+        const int keep = run_len - static_cast<int>(sliced.chunk());
+        const int kept = kv.discard_after(keep);
+        check(kept == keep && kv.seq_len == kept,
+              "the drop keeps `[0, keep)` and moves `seq_len` to where the next token is written");
+        check(kept != reach, "and that is NOT the position the run reached - the figure a `seq_len`-only drop keeps");
+
+        // The kept rows still read their own and the dropped ones read zero.  Both halves, because a drop that emptied
+        // the whole slot passes the first check alone (`kvprobe4.cpp`, `dropped glob g0 p 128 -> k[0] 512.0`).
+        bool kept_reads = true, dropped_read_zero = true;
+        for (int p = 0; p < keep; ++p) {
+            kv.load_global(0, p, k.data(), v.data());
+            kept_reads = kept_reads && std::fabs(k[0] - static_cast<float>(p % 997) * 1e-3f) < 1e-3f;
+        }
+        for (int p = keep; p < reach; p += 7) {
+            kv.load_global(0, p, k.data(), v.data());
+            dropped_read_zero = dropped_read_zero && std::fabs(k[0]) < 1e-6f && std::fabs(v[0]) < 1e-6f;
+        }
+        check(kept_reads, "the kept positions read their own rows after the drop");
+        check(dropped_read_zero, "and the dropped ones read zero, not the row they used to hold");
+        std::printf("  the drop: run %d -> keep %d, seq_len %d; the kept rows read back, the dropped read 0\n", reach,
+                    keep, kv.seq_len);
+
+        // The positions after the drop are contiguous from `kept`, which is what `Session::attach()` gives every row it
+        // appends: `{position, position, position, 0}` then `++position` (`convert_unlock.cpp` 918-924).  The `prefix`
+        // latent rows of `apply_parent()` (693) take `kept .. kept + prefix - 1` and the tokens behind them the rest.
+        int pos = kept;
+        for (size_t i = 0; i < chain.prefix; ++i, ++pos)
+            check(kv.discard_after(pos) == std::min(pos, kv.seq_len),
+                  "a position in front of the cut moves nothing - the next token starts at `kept + prefix`");
+        check(pos == kept + static_cast<int>(chain.prefix),
+              "and the next token starts at `kept + prefix`, not at the position the run reached");
+
+        // (5) `clear()` is a new conversation in the same slot, and it takes the edge with it: a run that cleared answers
+        // `false` until it pools a whole chunk again.
+        run.clear();
+        check(!run.chunk_crossed(), "clear() takes the edge away with the run's own bookkeeping");
+        check(run.positions_read() == 0 && run.chunks_pooled() == 0 && run.rebuilds() == 0,
+              "and every figure of the run with it");
+        note();
     }
 
     // 5. a call with the switch off is the same call whatever the rows are: no allocation, no partial state.

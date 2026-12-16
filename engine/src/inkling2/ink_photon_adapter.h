@@ -381,6 +381,36 @@ public:
     uint64_t positions_read() const noexcept { return positions_read_; }
     uint64_t chunks_pooled() const noexcept { return chunks_pooled_; }
     uint64_t rebuilds() const noexcept { return rebuilds_; }
+
+    /// The sidecar's own `chunk` and `tail`, the two figures a caller needs to know WHEN a rollover is.  They are
+    /// exposed and not re-derived at a call site because both are the sidecar's and both are read by `pool()`'s own
+    /// guard and by `hiergen()`'s own `n_chunks`, so a caller that computed them from something else would be counting
+    /// a different chunk than the one that pools.
+    uint64_t chunk() const noexcept { return sc_.chunk; }
+    uint64_t tail() const noexcept { return sc_.tail; }
+
+    /// A chunk rollover: whether this run has just read a whole chunk it did not read before, `true` for the ONE call
+    /// that finds out - and then `true` again after the next whole chunk, because `chunks_seen_` is a count and not a
+    /// latch.  A run that reads one position per step reaches this on every `chunk`-th step; a run that pools three
+    /// chunks in one call passes it once with `chunks_pooled_` up by three, which is what `rebuild()`'s own contract
+    /// gives (`rebuild()` re-reads every chunk the run holds) and what the reference does on the same call.
+    ///
+    /// The edge is `chunks_pooled_` and not `positions_read_`, and the difference is one whole chunk.  `pool()` appends
+    /// the chunks the body holds, `ceil((n - min(tail, n)) / chunk)` of them (`photon_hiergen.cpp` 128-129, 152), so
+    /// `positions_read_ / chunk` reaches a new value on the step that only pools the `tail` positions the last chunk
+    /// left over: a run of `chunk + tail` positions per chunk passes that figure with nothing pooled, and the K/V of a
+    /// chunk still being written would be dropped one step early.  `chunks_pooled_` counts what `pool()` appended, which
+    /// is the reference's own condition - `current.size() == threshold` with `threshold = chunk`
+    /// (`hiergen_model.h` 777-778) - and the `rolling_tail` half of the reference's threshold is how many tokens it
+    /// keeps in flight and not a figure of the hierarchy, so it is `pool()`'s guard and not this counter.
+    ///
+    /// `--photon off` never reaches any of it: a slot's run is never built without a sidecar, so `pool()` is never
+    /// called, `chunks_pooled_` stays 0, and a caller asking after the first step gets `false`.
+    bool chunk_crossed() {
+        if (chunks_pooled_ == chunks_seen_) return false;
+        chunks_seen_ = chunks_pooled_;
+        return true;
+    }
     const std::vector<float>& ctx() const { return ctx_; }
     const std::vector<float>& latents() const { return latents_; }
     const std::vector<uint64_t>& ids() const { return ids_; }
@@ -397,6 +427,7 @@ public:
         positions_read_ = 0;
         chunks_pooled_ = 0;
         rebuilds_ = 0;
+        chunks_seen_ = 0;
         last_why_.clear();
     }
 
@@ -423,6 +454,7 @@ private:
     uint64_t positions_read_ = 0;
     uint64_t chunks_pooled_ = 0;
     uint64_t rebuilds_ = 0;
+    uint64_t chunks_seen_ = 0;   ///< how many pooled chunks `chunk_crossed()` has already answered for
     std::string last_why_;
 };
 

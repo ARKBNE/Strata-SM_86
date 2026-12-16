@@ -488,6 +488,16 @@ public:
             // 1..64 requests), so each token goes to its own slot's run and the rows are the ones this step produced -
             // `cur`, the `d_cur` above, read as produced and not re-derived.  A token of a slot that was never
             // allocated is dropped, which is the same answer `pool()` gives a call it refuses.
+            //
+            // A slot that pooled a whole chunk is a ROLLOVER, and the two halves of it happen here and nowhere else:
+            // the K/V of the chunk that ended leaves the slot (`kv.discard_after()`, below) and the context of the
+            // chunk that is running is rebuilt from every chunk the run now holds (`rebuild()`).  Both are behind
+            // `photon_sidecar_given_`, so `--photon off` reaches neither, and the drop is the reference's own rule -
+            // `apply_parent(true)` on every chunk after the first, `hiergen_model.h` 657-714, with
+            // `Session::discard_after()` setting `position = first_rejected` beside `llama_memory_seq_rm`
+            // (`convert_unlock.cpp` 788-794).  What the drop has to move with the K/V - the prefix rows, the token
+            // positions, and the one figure the reference has no counterpart for, the short-conv state - is written
+            // out in `docs/photon-context-hook.md` §6.4 BEFORE this call site, and item 4 of it is the open question.
             std::vector<std::vector<uint64_t>> slot_ids(static_cast<size_t>(B));
             std::vector<std::vector<float>> slot_rows(static_cast<size_t>(B));
             for (int b = 0; b < B; ++b) {
@@ -512,6 +522,39 @@ public:
                 if (ids.empty()) continue;
                 if (sl.photon_run.pool(ids.data(), ids.size(), rows.data(), static_cast<size_t>(D)))
                     sl.photon_run.rebuild();
+                // The K/V half of the same event, beside the hierarchy's own: `InkPhotonRun::clear()` is reached from
+                // `reset_slot()` / `rollback_slot()` (368, 422) and the drop is reached from here, and a run that is
+                // reset drops the whole slot rather than one chunk.
+                //
+                // `keep` is the position the sequence now ends at, `chunk()` the length of the chunk that just ran, and
+                // `chunk_crossed()` answers `true` once per pooled chunk (`ink_photon_adapter.h` 392-410), so a step
+                // inside a chunk - which is every step between two rollovers - drops nothing.  The arithmetic is the
+                // reference's read the other way round: `Session::discard_after(first_rejected)` keeps what is in front
+                // of the cut (`convert_unlock.cpp` 788-794), and `apply_parent()` names its own cut
+                // `local.discard_after(cached_tools_len)` (`hiergen_model.h` 659-660).  A `cut` at or below zero is
+                // `discard_after()`'s own no-op and keeps `seq_len` as it stands, which is the case of a prompt shorter
+                // than a chunk and of the first chunk of a short slot.
+                if (sl.photon_run.chunk_crossed()) {
+                    const int cut = sl.kv.seq_len - static_cast<int>(sl.photon_run.chunk());
+                    ++photon_rollovers_;
+                    // `seq_len` IS the position the sequence now ends at: `discard_after()` returns it
+                    // (`ink_batch.h` 585-587, "Returns the position the sequence now ends at") and sets the member to
+                    // the same figure, so reading it after the call is the reading and not a second counter.  That is
+                    // the reference's own pair - `Session::discard_after()` sets `position = first_rejected` beside
+                    // `llama_memory_seq_rm` (`convert_unlock.cpp` 788-794) and `Session::attach()` - the only place a
+                    // position reaches the model - gives every appended row `{position, position, position, 0}` and
+                    // then does `++position` (918-924).  What the serve loop reads next is `ActiveReq::cur_pos`
+                    // (`ink_serve.h` 478), which is its own counter and is NOT moved here:
+                    // `docs/photon-context-hook.md` §6.4 item 3 names that as the figure a caller has to move, and the
+                    // call site that can move it is 作業 4's.
+                    //
+                    // The one figure with no counterpart in the reference is the short-conv state
+                    // (`SlotShortConvState`, `ink_batch.h` 757-776): a 3-lag history addressed by run order and not by
+                    // position, so the third lag of the chunk that ended is mixed into the next token's K/V by
+                    // `shortconv4_step_f32` (703).  §6.4 item 4 is the reading and leaves it as an owner question, so
+                    // the state is left as it stands and the counter says how often the case was reached.
+                    (void)sl.kv.discard_after(cut);
+                }
             }
 
             // 作業 3, the injection at position (b): the rows the model continues from are the hierarchy's `prefix`-long
@@ -1440,6 +1483,7 @@ private:
     std::string photon_last_why_;   // the last call's answer, for the run's report
     bool photon_applied_ = false;   // whether the last call ran the hierarchy
     uint64_t photon_steps_ = 0;     // how many forwards asked it
+    uint64_t photon_rollovers_ = 0; // how many chunk rollovers dropped a slot's K/V (`forward_batch`, 525-548)
 
     std::unordered_map<std::string, std::vector<float>> trunk_f32_;
     std::unordered_map<std::string, PackedTensor> packed_trunk_;

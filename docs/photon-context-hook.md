@@ -697,6 +697,48 @@ The third is the faithful one and it costs a snapshot per step; the second is wh
 produces and is free.  **This is a question for the owner, not a fact**, and it is the only one: the K/V drop, the
 prefix rows and the positions are all settled by the lines above, and this one is not.
 
+**5. The call site, and what it measured.**  Written 2026-12-16 **after** items 1-4, at the owner's instruction -
+*"ロールオーバーごとに `SlotKvPages::discard_after()` を `InkPhotonRun::clear()` の隣で呼ぶ"*.  Two things had to be
+settled before the call could be written, and both are measurements of this tree and not readings of the reference.
+
+*The event.*  `InkPhotonRun::chunk_crossed()` (`ink_photon_adapter.h` 392-410) is the counter, and it counts pooled
+chunks - `chunks_pooled_` - and not positions.  The first version of this call site counted
+`positions_read_ / chunk` and the test of it failed three checks in one run, because a run of 512 positions over a
+`chunk` of 512 gives `512 / 512 = 1` for a run that had pooled nothing at all: a position is not a chunk, and the
+guard `pool()` carries (`n_tokens == min(tail, n)`, 229) refuses a call before it moves any counter.  The figures the
+test prints are the two halves of that, at the published sidecar's own geometry (chunk 512, tail 128):
+
+| what the run is handed | `chunk_crossed()` | the printed line |
+|---|---|---|
+| 168 steps of **one position each** | every one `false` | `one position per step: 168 steps, 0 chunks pooled, 0 positions read` |
+| 3 calls of a **chunk each** (`ink_photon_chunk_slices()`) | every one `true` | `one chunk per call: pooled 111, chunk_crossed() 111 over 3 slices` |
+| one call of `tail + chunk` | `true`, and `false` on the next call | - |
+
+So a decode step of one position never reaches a drop, a chunk-sized call reaches exactly one, and the edge is once
+per chunk and not once per step - which is what the reference's own `current.size() == threshold` says
+(`hiergen_model.h` 777-778) and what `pool()`'s guard makes true here.
+
+*What the drop leaves.*  `ink_photon_adapter_test.cpp` item 11 reads the K/V back through `store_*` / `load_*` - the
+functions the model runs with - over a 1152-position sequence with `keep = 1152 - 512`:
+
+```
+  the drop: run 1152 -> keep 640, seq_len 640; the kept rows read back, the dropped read 0
+```
+
+`discard_after()` returns `kept` and sets `seq_len` to the same figure, which is the reference's pair -
+`position = first_rejected` beside `llama_memory_seq_rm` (`convert_unlock.cpp` 788-794) and `attach()`'s
+`{position, position, position, 0}` + `++position` (918-924).  The kept positions read their own rows, the dropped ones
+read 0, and the positions after the drop run contiguously from `kept` for `prefix` rows and on.  `ink_batch_budget_test.cpp`
+case (i) (`test_rollover_positions()`) checks the same arithmetic from the other side: `kept == keep`, `kv.seq_len ==
+kept`, `kept != next_pos`, and a second rollover whose `second` is neither `kept` nor `pos + chunk`.
+
+*What is still not moved.*  `ActiveReq::cur_pos` (`ink_serve.h` 478) is the serve loop's own counter and the call site
+does not reach it - `forward_batch()` is called with `batch.pos[]` already written from it (1484) and has nothing to
+write back.  Item 3 above is why that matters, and the place that can move it is 作業 4's: the generation loop has to
+take the position the sequence restarted at and push it into the next step, or the RoPE positions of the new chunk
+carry on from the dropped one.  `photon_rollovers_` on `CpuBackend` counts the drops so a run can say how many
+happened; the `SlotShortConvState` of item 4 is left as it stands until the owner answers.
+
 ## 7. Who decides what, and what each decision was measured on
 
 | who | what | where |
