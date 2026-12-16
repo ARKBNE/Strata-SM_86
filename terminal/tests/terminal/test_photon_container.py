@@ -221,10 +221,79 @@ def test_a_container_on_the_internet_is_downloaded_whole_first(tmp_path):
         Path(dst).write_bytes(raw)
 
     got = S.photon_fetch(None, out, info, download=fake_download)
-    assert seen == [(info["url"], (h.header_bytes + 4096 + 8192, None))], "the whole container, its own size as the pin"
+    assert seen == [(info["url"], None)], "the server's own length is the pin: a container with a tail is longer than the header"
+    assert h.bytes_end == h.header_bytes + 4096 + 8192 == len(raw), "here the members sit back to back, so the two agree"
     assert (out / "sample.photon").is_file(), "the container itself lands beside the members"
     assert got["base"].read_bytes() == b"B" * 4096
     assert got["sidecar"].read_bytes() == b"H" * 8192
+
+
+def test_bytes_end_counts_the_padding_between_the_members():
+    """The 832 bytes of Kiyo1130/Inkling2-mini-unlock-PHOTON: `bytes_total` leaves them out, `bytes_end` does not.
+
+    Measured on the published container on 2026-12-16 (docs §2.6): `base.gguf` ends at 17,629,760,704 and
+    `hierarchy.gguf` starts at 17,629,761,536, and the writer aligned the sidecar.  A download was asked for
+    `header_bytes + bytes_total` and stopped 832 bytes short of the file it had just downloaded."""
+    entries = [{"name": "base.gguf", "offset": 0, "size": 4096},
+               {"name": "hierarchy.gguf", "offset": 4096 + 832, "size": 8192}]
+    h = pc.parse_header(written({**published_header(), "entries": entries}, b"B" * 4096 + b"P" * 832 + b"H" * 8192))
+    assert h.bytes_total == 4096 + 8192, "the members' own bytes, the 832-byte gap between them left out"
+    assert h.bytes_end == h.header_bytes + 4096 + 832 + 8192
+    assert h.bytes_end - h.header_bytes == h.bytes_total + 832
+
+
+def test_a_container_with_bytes_past_its_last_member_is_not_refused(tmp_path):
+    """The writer's tail: past the last declared byte the engine never looks (`photon_file.hpp` 95-107).
+
+    `photon_fetch` asks the download for `bytes_end` and says which bytes are extra, but a member that is not whole
+    in the container is still refused by the reader - the check is narrower than "any size", not weaker."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+    entries = [{"name": "base.gguf", "offset": 0, "size": 4096},
+               {"name": "hierarchy.gguf", "offset": 4096 + 832, "size": 8192}]
+    header = {**published_header(), "entries": entries}
+    raw = written(header, b"B" * 4096 + b"P" * 832 + b"H" * 8192 + b"z" * 4096)
+    h = pc.parse_header(raw)
+    info = {"url": "https://hf.co/owner/repo/resolve/main/tail.photon", "header": h}
+    out = tmp_path / "out"
+    seen: list = []
+
+    def fake_download(url, dst, what=None, expect=None):
+        seen.append((url, expect))
+        Path(dst).write_bytes(raw)
+
+    said: list = []
+    with mock.patch.object(S, "warn", lambda msg: said.append(msg)):
+        got = S.photon_fetch(None, out, info, download=fake_download)
+
+    assert seen == [(info["url"], None)], "the download is asked for the file as the server has it, not for the header's number"
+    assert h.bytes_end == len(raw) - 4096, "the 4096 bytes after it are the writer's, past every member"
+    assert any("4,096 more" in line and "past the last member" in line for line in said), said
+    assert got["base"].read_bytes() == b"B" * 4096
+    assert got["sidecar"].read_bytes() == b"H" * 8192, "the member is cut at its own offset and size, the tail untouched"
+
+
+def test_a_container_that_stops_before_its_last_member_is_refused(tmp_path):
+    """A cut-off download: fewer bytes than the member table ends at is the case the check still stops on."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+    entries = [{"name": "base.gguf", "offset": 0, "size": 4096},
+               {"name": "hierarchy.gguf", "offset": 4096 + 832, "size": 8192}]
+    header = {**published_header(), "entries": entries}
+    raw = written(header, b"B" * 4096 + b"P" * 832 + b"H" * 8192)
+    h = pc.parse_header(raw)
+    info = {"url": "https://hf.co/owner/repo/resolve/main/short.photon", "header": h}
+    whole: list = []
+
+    def fake_download(url, dst, what=None, expect=None):
+        whole.append(expect)
+        Path(dst).write_bytes(raw[:-832])                       # it ends inside the gap before the sidecar
+
+    with pytest.raises(SystemExit):
+        S.photon_fetch(None, tmp_path / "out", info, download=fake_download)
+    assert whole == [(None)], "nothing on the server was assumed to be the length: the file itself was asked for"
 
 
 def test_the_alignment_matches_the_cpp_reader():

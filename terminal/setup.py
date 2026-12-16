@@ -12203,7 +12203,13 @@ def photon_fetch(a, folder: Path, info: dict | None = None, *, download=download
     progress line, parallel connections) into `<folder>/<container name>` and every member is then cut out of it with
     the entry's own offset and size (`photon_container.extract_member`) and checked against the SHA-256 the container
     declares.  A member that is already whole and carries that hash is not cut again; a `.part` is continued by
-    `download()`.  Returns {"base": Path, "sidecar": Path | None, "bytes": int}: `base` is what `--native` gets."""
+    `download()`.  Returns {"base": Path, "sidecar": Path | None, "bytes": int}: `base` is what `--native` gets.
+
+    The length the download is asked for is `header.bytes_end`, the byte past the last member the header declares -
+    not `bytes_total`, which leaves the padding between the members out.  `download()` then asks the server how long
+    the file is, so a container whose writer left bytes past its last member (`photon_file.hpp` 95-107: the engine
+    reads a member by its own offset and size and never looks at the tail) is fetched whole and checked as it is;
+    one that stops before its last member is a cut-off download and says so."""
     info = info or _PHOTON
     header = info.get("header")
     if header is None:
@@ -12211,27 +12217,34 @@ def photon_fetch(a, folder: Path, info: dict | None = None, *, download=download
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     url = str(info["url"])
-    box_size = header.header_bytes + header.bytes_total          # the container's own size, from its member table
+    box_end = header.bytes_end                                   # every declared byte: the header, the members and any padding after them
     plan = photon_container.member_plan(header, folder)
     todo = sum(row["todo"] for row in plan)
     if todo:
         free = free_gb(folder)
         say(f"  {len(plan)} member(s) of the container: {todo:,} bytes to extract, {free:.0f} GB free in {folder}")
-        if free * 1e9 < todo + box_size:
+        if free * 1e9 < todo + box_end:
             fail(f"not enough free disk space in {folder}: the members need {todo:,} bytes and the container itself "
-                 f"{box_size:,}, {free:.0f} GB are free",
+                 f"{box_end:,}, {free:.0f} GB are free",
                  "use --models-dir on a bigger drive")
     if url.startswith(("http://", "https://")):
         # a container on the internet is downloaded whole by setup's own downloader (resumable, progress line,
-        # parallel connections) and the members are cut out of that copy
+        # parallel connections) and the members are cut out of that copy.  `download()` takes the length of the file
+        # from the server, so it is not given the header's number: a container with the writer's tail is not shorter
+        # than what is there.
         box = folder / Path(url.split("?")[0]).name
         have = box.stat().st_size if box.is_file() else 0
-        if have != box_size:
-            download(photon_member_url(url), box, box.name, expect=(box_size, None))
+        if have < box_end:
+            download(photon_member_url(url), box, box.name)
             have = box.stat().st_size
-        if have != box_size:
-            fail(f"{box.name} is {have:,} bytes, the container says {box_size:,}",
+        if have < box_end:
+            fail(f"{box.name} is {have:,} bytes, the container declares {box_end:,}",
                  "run it again (the download resumes where it stopped)")
+        if have > box_end:
+            # The writer's tail: past the last declared byte the engine never looks.  The members are still cut and
+            # checked one by one below, which is where a wrong byte shows up.
+            warn(f"{box.name} is {have:,} bytes, {have - box_end:,} more than the {box_end:,} its member table "
+                 "ends at: the extra bytes are past the last member, and the members are checked one by one below")
     else:
         # a file the person already has (a path, a file:// URL): it is read where it is, nothing is copied
         box = Path(url[7:] if url.startswith("file://") else url)

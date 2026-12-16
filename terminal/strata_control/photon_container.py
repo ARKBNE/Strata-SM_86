@@ -137,7 +137,25 @@ class PhotonHeader:
 
     @property
     def bytes_total(self) -> int:
+        """The bytes the member table holds, with the padding between the members left out.
+
+        This is NOT the length of a `.photon` on the disk, and not what a download of one should be asked for: the
+        members do not have to sit back to back, and the last one may be followed by anything."""
         return sum(m.size for m in self.members)
+
+    @property
+    def bytes_end(self) -> int:
+        """The offset just past the last byte the container declares: `header_bytes` plus the largest
+        `offset + size` of its member table (`photon_file.cpp` 293-296, `payload_end_`).
+
+        `bytes_total` is the members' own bytes; this is the length the container says it is, the padding between
+        the members included.  A tail past the last declared byte is possible and not a fault - the engine reads a
+        member by its own offset and size (`photon_file.hpp` 95-107) and never looks further - which is why
+        `photon_fetch()` treats this as the least a download must reach, not as the length the server should have."""
+        end = self.header_bytes
+        for m in self.members:
+            end = max(end, self.header_bytes + m.offset + m.size)
+        return end
 
     def to_dict(self) -> dict:
         return {"path": self.path, "version": self.version, "architecture": self.architecture,
