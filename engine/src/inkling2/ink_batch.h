@@ -451,7 +451,18 @@ struct SlotKvPages {
         }
     }
 
+    // A page that is not allocated holds no row at all: `clear_swa_page()` / `clear_global_page()` leave it that way
+    // on purpose, so the pool keeps its allocation, and a position whose page went is read through the page's own
+    // null `data()`.  Every type happens to decode that to 0 today (`f32_to_fp16(0)` is the all-zero bit pattern, and
+    // an int8 read of a null buffer times a null scale row is 0), but "happens to" is not a guarantee an allocator
+    // keeps and a 1024-element read past a null pointer is not a read anyone wants to defend later.  So the empty
+    // page is written out here, once, and the readers below stay readers of an allocated page.
+    /// A page that is NOT ALLOCATED reads 0, which is what a dropped position has to read.  `clear_swa_page()` and
+    /// `clear_global_page()` empty a page and leave the pool of pages alone - that is what makes a rollover cost no
+    /// re-allocation - so a position whose page went is read through a page that is not there, and its value is
+    /// written out here once instead of being left to whatever a null buffer decodes to.
     void read_k_vec(const uint8_t* page, const float* scales, int slot_in_page, float* dst) const noexcept {
+        if (page == nullptr) { for (int i = 0; i < kv_dim; ++i) dst[i] = 0.0f; return; }
         if (dtype == KvDtype::FP16) {
             const uint16_t* src = reinterpret_cast<const uint16_t*>(page) + static_cast<size_t>(slot_in_page) * kv_dim;
             for (int i = 0; i < kv_dim; ++i) dst[i] = fp16_to_f32(src[i]);
@@ -473,6 +484,7 @@ struct SlotKvPages {
     }
 
     void read_v_vec(const uint8_t* page, const float* scales, int slot_in_page, float* dst) const noexcept {
+        if (page == nullptr) { for (int i = 0; i < kv_dim; ++i) dst[i] = 0.0f; return; }
         if (dtype != KvDtype::K8V4) {
             read_k_vec(page, scales, slot_in_page, dst);
             return;
@@ -511,8 +523,14 @@ struct SlotKvPages {
         const int rpos = pos % swa_win;
         const int p_idx = swa_slot * max_swa_pages + (rpos / kKvPageTokens);
         const int off = rpos % kKvPageTokens;
-        read_k_vec(swa_k_pages[p_idx].data(), swa_k_scales[p_idx].empty() ? nullptr : swa_k_scales[p_idx].data(), off, k);
-        read_v_vec(swa_v_pages[p_idx].data(), swa_v_scales[p_idx].empty() ? nullptr : swa_v_scales[p_idx].data(), off, v);
+        // The same rule as `load_global`: a page that is not allocated reads 0, and a page past the end of the vector
+        // is not allocated.  `clear_swa_page()` empties a page and leaves the pool of pages alone, so the ring's own
+        // pages are the case this has to answer (`docs/photon-context-hook.md` §6.1).
+        const bool allocated = p_idx >= 0 && p_idx < static_cast<int>(swa_k_pages.size()) && !swa_k_pages[p_idx].empty();
+        read_k_vec(allocated ? swa_k_pages[p_idx].data() : nullptr,
+                   allocated && !swa_k_scales[p_idx].empty() ? swa_k_scales[p_idx].data() : nullptr, off, k);
+        read_v_vec(allocated ? swa_v_pages[p_idx].data() : nullptr,
+                   allocated && !swa_v_scales[p_idx].empty() ? swa_v_scales[p_idx].data() : nullptr, off, v);
     }
 
     void store_global(int glob_slot, int pos, const float* k, const float* v) {
@@ -539,10 +557,194 @@ struct SlotKvPages {
     void load_global(int glob_slot, int pos, float* k, float* v) const {
         const size_t pg = static_cast<size_t>(pos / kKvPageTokens);
         const int off = pos % kKvPageTokens;
-        read_k_vec(glob_k_pages[glob_slot][pg].data(),
-                   k_scales_per_tok() > 0 ? glob_k_scales[glob_slot][pg].data() : nullptr, off, k);
-        read_v_vec(glob_v_pages[glob_slot][pg].data(),
-                   v_scales_per_tok() > 0 ? glob_v_scales[glob_slot][pg].data() : nullptr, off, v);
+        // A position whose page is gone reads 0 - which is what a dropped position has to read, and the case the
+        // hierarchy's chunk rollover creates.  `clear_global_page()` empties the page and LEAVES THE VECTOR its
+        // length, which is what keeps the pool allocated, so the guard is on the page and not on the vector: a
+        // cleared page is `.empty()` and an unguarded `resize` of it is what `store_global` does next.  Asking only
+        // about `size()` read the row back - `kvprobe4.cpp`, `dropped glob g0 p  128 -> k[0] 512.0` against the 0 the
+        // drop is meant to produce.
+        const bool allocated = pg < glob_k_pages[glob_slot].size() && !glob_k_pages[glob_slot][pg].empty();
+        read_k_vec(allocated ? glob_k_pages[glob_slot][pg].data() : nullptr,
+                   k_scales_per_tok() > 0 && allocated && !glob_k_scales[glob_slot][pg].empty()
+                       ? glob_k_scales[glob_slot][pg].data() : nullptr, off, k);
+        read_v_vec(allocated ? glob_v_pages[glob_slot][pg].data() : nullptr,
+                   v_scales_per_tok() > 0 && allocated && !glob_v_scales[glob_slot][pg].empty()
+                       ? glob_v_scales[glob_slot][pg].data() : nullptr, off, v);
+    }
+
+    // ---- What the hierarchy's chunk rollover needs (docs/photon-context-hook.md §6.1) ----
+    //
+    // PHOTON Rebuilt rebuilds the base session at every chunk boundary: `apply_parent(rollover)`
+    // (build/photon-ref/hiergen_model.h 657-714) either keeps the static prefix warm with
+    // `local.discard_after(cached_tools_len)` or empties the whole session with `local.reset()` and re-appends the
+    // tokens in front of it.  Either way the tokens of the chunk that just ended leave the KV cache.  On this tree the
+    // two operations are `discard_after()` and `clear()` below.  Both keep the page pool: a page a later position
+    // writes to is allocated by `store_swa` / `store_global` exactly as it is today, so a rollover costs no
+    // re-allocation, and `--photon off` never reaches either call.
+
+    /// Drop every row from position `keep` on, in both the SWA and the global state, and leave `[0, keep)` as it is.
+    /// `keep` clamps to `[0, seq_len]`, so `keep == seq_len` drops nothing and `keep == 0` empties the sequence.
+    /// Returns the position the sequence now ends at.
+    ///
+    /// This is `Session::discard_after()` of the reference (build/photon-ref/hiergen_model.h 788-791,
+    /// `llama_memory_seq_rm`), reached by `apply_parent()` (657-714) on every chunk rollover: the tokens of the chunk
+    /// that just ended leave the KV cache and only the static prefix in front of them stays warm.
+    ///
+    /// Three rules the implementation has to keep.  The first two are read off `store_swa` / `store_global` above and
+    /// the third is a measurement of what they add up to (`build/photon-hier/scratch/kvprobe2.cpp`).
+    ///
+    ///   * **A page is the unit of the allocator** (`kKvPageTokens` rows).  Dropping mid-page keeps the page and
+    ///     zeroes the rows past `keep`; dropping whole pages clears them, which `store_*` re-fills on the next write.
+    ///     Either way the page vector keeps its length, so a rollover costs no re-allocation.
+    ///   * **A page is only cleared when no KEPT position reaches it.**  `store_swa` puts position `p` at
+    ///     `rpos = p % swa_win` and a page of the ring holds every turn of it, so clearing "the page of position 300"
+    ///     would also take position 44, which is inside `[0, keep)` and stays.  The rule is therefore per RING SLOT -
+    ///     a slot goes when nothing of `[0, seq_len)` is on it, no kept position is on it and a dropped one is - which
+    ///     `build/photon-hier/scratch/kvprobe4.cpp` measures as a bitmap of every kept position after the drop: the
+    ///     positions whose turn was overwritten read `p + swa_win`'s row and every position from there on reads its
+    ///     own, because the turn past the run was never written.  That is what makes a drop of one chunk inside a long
+    ///     conversation keep the window's own pages instead of emptying the whole ring.
+    ///   * **The global half is not a ring.**  `store_global` indexes by absolute position, so a dropped position's
+    ///     page is cleared outright and the kept page's tail is zeroed.  A read of a dropped position is then 0, not
+    ///     the old row, which is the claim the budget test makes.
+    ///
+    /// `seq_len` is the length the next `store_*` appends at, which is why the caller's own sequence bookkeeping -
+    /// the short-conv state, `dspark_len`, the prompt checkpoint - has to move with it.  `CpuBackend::
+    /// discard_after()` (ink_cpu_backend.cpp) does that, and the reference does the same in `Session::step`.
+    int discard_after(int keep) {
+        if (seq_len <= 0) return std::max(0, seq_len);
+        const int kept = std::clamp(keep, 0, seq_len);
+
+        // SWA: a ring page goes when NOTHING of `[0, seq_len)` is on it AND a dropped position is.  Both halves are
+        // asked per ring slot - `max_swa_pages` of them, so a long sequence does not cost `seq_len` steps - because
+        // `store_swa` puts position `p` at `rpos = p % swa_win` and one page of the ring holds every turn of it.
+        //
+        // The kept half is what makes the rule: with `swa_win = 256`, `kKvPageTokens = 64` and `keep = 128`, ring slot
+        // 0 holds positions 0..63, 128..191 and 256..300, so a page of the dropped range is also the page of a KEPT
+        // position and may not be cleared - the kept position's own row is on it.  Slots 2 and 3 hold only 192..255
+        // and 320..383 of the dropped range, so they go, and `kvprobe4.cpp` prints both figures from one run:
+        // `swa[0]: 131072 131072 0 0` after the drop and the kept positions reading the ring's own rows before it.
+        // `swa_win >= seq_len` is the case where the ring has never come round and every position owns its own page,
+        // which is why `swa_win >= seq_len` is asked per slot and not per position: the model's own geometry is 1024
+        // against a long sequence and the per-position loop got that case wrong (`docs/photon-context-hook.md` §6.1).
+        for (int swa = 0; swa < n_swa_visits; ++swa) {
+            const int base = swa * max_swa_pages;
+            for (int slot = 0; slot < max_swa_pages; ++slot) {
+                bool any_position_is_on_it = false;
+                for (int q = 0; q < seq_len && !any_position_is_on_it; ++q)
+                    any_position_is_on_it = (q % swa_win) / kKvPageTokens == slot;
+                if (!any_position_is_on_it) continue;   // the slot was never written: nothing of it to clear
+                bool a_kept_position_is_on_it = false;
+                for (int q = 0; q < kept && !a_kept_position_is_on_it; ++q)
+                    a_kept_position_is_on_it = (q % swa_win) / kKvPageTokens == slot;
+                if (a_kept_position_is_on_it) continue;
+                bool a_dropped_position_is_on_it = false;
+                for (int p = kept; p < seq_len && !a_dropped_position_is_on_it; ++p)
+                    a_dropped_position_is_on_it = (p % swa_win) / kKvPageTokens == slot;
+                if (!a_dropped_position_is_on_it) continue;
+                const int idx = base + slot;
+                if (idx >= 0 && idx < static_cast<int>(swa_k_pages.size())) clear_swa_page(idx);
+            }
+        }
+
+        // Global: the pages the dropped positions are on, per page, with the same two-sided rule the ring uses - a
+        // page goes when nothing of `[0, kept)` is on it AND a dropped position is.  Asked per position it cost
+        // `seq_len - kept` steps and got the `swa_win < seq_len` case wrong; asked per page it is `max_swa_pages`
+        // steps here and the model's own geometry (1024 window, a long sequence) is the one it has to answer.
+        const int last_page = (seq_len - 1) / kKvPageTokens;
+        for (int g = 0; g < n_glob_visits; ++g) {
+            if (g >= static_cast<int>(glob_k_pages.size())) continue;
+            for (int pg = 0; pg <= last_page; ++pg) {
+                bool a_kept_position_is_on_it = false;
+                for (int q = 0; q < kept && !a_kept_position_is_on_it; ++q) a_kept_position_is_on_it = q / kKvPageTokens == pg;
+                if (a_kept_position_is_on_it) continue;
+                bool a_dropped_position_is_on_it = false;
+                for (int p = kept; p < seq_len && !a_dropped_position_is_on_it; ++p) a_dropped_position_is_on_it = p / kKvPageTokens == pg;
+                if (!a_dropped_position_is_on_it) continue;
+                clear_global_page(g, static_cast<size_t>(pg));
+            }
+            // The page the cut is INSIDE keeps its head and loses its tail: zeroed, not resized, so the page stays a
+            // whole page and `store_global`'s own `resize` guard keeps working.  The scales go back to the `store_*`
+            // default of 1.0f, which is the neutral value a page is allocated with.
+            const int cut_page = kept / kKvPageTokens;
+            if (kept % kKvPageTokens == 0) continue;   // the cut is on a page edge: nothing of the kept page goes
+            if (cut_page >= static_cast<int>(glob_k_pages[g].size())) continue;
+            clear_global_tail(g, static_cast<size_t>(cut_page), static_cast<size_t>(kept % kKvPageTokens));
+        }
+
+        seq_len = kept;
+        return kept;
+    }
+
+    /// Every row gone, in both halves - `local.reset()` of the reference (hiergen_model.h 661-664,
+    /// `llama_memory_clear`), the branch a rollover takes when there is no static prefix to keep warm.  The pages
+    /// keep their allocation, so a following `store_*` does not re-allocate.
+    void clear() {
+        for (size_t i = 0; i < swa_k_pages.size(); ++i) clear_swa_page(static_cast<int>(i));
+        for (int g = 0; g < n_glob_visits; ++g) {
+            if (g >= static_cast<int>(glob_k_pages.size())) continue;
+            for (size_t pg = 0; pg < glob_k_pages[g].size(); ++pg) clear_global_page(g, pg);
+        }
+        seq_len = 0;
+    }
+
+    /// How many pages of the global pool are held, summed over the visits.  Read by the budget test so the figure a
+    /// slot's global K/V is priced at and the figure the pool holds are checked against each other instead of
+    /// against two copies of the same arithmetic.
+    size_t global_pages_held() const noexcept {
+        size_t n = 0;
+        for (int g = 0; g < n_glob_visits; ++g)
+            if (g >= 0 && g < static_cast<int>(glob_k_pages.size())) n += glob_k_pages[g].size();
+        return n;
+    }
+
+private:
+    void clear_swa_page(int idx) {
+        if (idx < 0 || idx >= static_cast<int>(swa_k_pages.size())) return;
+        swa_k_pages[idx].clear();
+        swa_v_pages[idx].clear();
+        if (idx < static_cast<int>(swa_k_scales.size())) swa_k_scales[idx].clear();
+        if (idx < static_cast<int>(swa_v_scales.size())) swa_v_scales[idx].clear();
+    }
+
+    void clear_global_page(int g, size_t pg) {
+        if (pg >= glob_k_pages[g].size()) return;
+        glob_k_pages[g][pg].clear();
+        glob_v_pages[g][pg].clear();
+        if (pg < glob_k_scales[g].size()) glob_k_scales[g][pg].clear();
+        if (pg < glob_v_scales[g].size()) glob_v_scales[g][pg].clear();
+    }
+
+    /// The row a position OUTSIDE the sequence reads: all zero, in both vectors.  The callers - `load_global` above and
+    /// the attention loop of a backend - never ask for such a position on the `--photon off` path, so this is not part
+    /// of the identity; it is the value a dropped position gets, and `--photon off` writes only inside `[0, seq_len)`.
+    ///
+    /// The reader of a page PAST the end has to be defined, and this is why: `clear_global_page()` leaves the page
+    /// vector a whole page shorter, which is what keeps the pool allocated, and an unconditional index of it runs off
+    /// the end - `kvprobe2.cpp` printed the old rows and the budget test read the same out-of-range byte 1024 times.
+    /// FP16 and K8V4 both happen to decode a null page to 0 (`f32_to_fp16(0)` is the all-zero bit pattern, K8's scale
+    /// row reads `1.0f` from an empty vector's null pointer), but "happens to" is not a guarantee an allocator keeps.
+    void zero_row(float* k, float* v) const noexcept {
+        for (int i = 0; i < kv_dim; ++i) { k[i] = 0.0f; v[i] = 0.0f; }
+    }
+
+    void clear_global_tail(int g, size_t pg, size_t from_row) {
+        const size_t kb = static_cast<size_t>(kKvPageTokens) * k_row_bytes();
+        const size_t vb = static_cast<size_t>(kKvPageTokens) * v_row_bytes();
+        if (kb && !glob_k_pages[g][pg].empty())
+            std::fill(glob_k_pages[g][pg].begin() + from_row * k_row_bytes(),
+                      glob_k_pages[g][pg].begin() + kb, static_cast<uint8_t>(0));
+        if (vb && !glob_v_pages[g][pg].empty())
+            std::fill(glob_v_pages[g][pg].begin() + from_row * v_row_bytes(),
+                      glob_v_pages[g][pg].begin() + vb, static_cast<uint8_t>(0));
+        const size_t ks = static_cast<size_t>(kKvPageTokens) * k_scales_per_tok();
+        const size_t vs = static_cast<size_t>(kKvPageTokens) * v_scales_per_tok();
+        if (ks && pg < glob_k_scales[g].size() && !glob_k_scales[g][pg].empty())
+            std::fill(glob_k_scales[g][pg].begin() + from_row * k_scales_per_tok(),
+                      glob_k_scales[g][pg].begin() + ks, 1.0f);
+        if (vs && pg < glob_v_scales[g].size() && !glob_v_scales[g][pg].empty())
+            std::fill(glob_v_scales[g][pg].begin() + from_row * v_scales_per_tok(),
+                      glob_v_scales[g][pg].begin() + vs, 1.0f);
     }
 };
 

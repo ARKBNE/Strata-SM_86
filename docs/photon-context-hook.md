@@ -371,7 +371,7 @@ previous chunk's tokens are gone from the KV cache in both branches, and the new
 `prefill_batch = 128` (line 726). `apply_parent(true)` is called at line 783 of the decode loop, once per chunk, and
 the first chunk is skipped (lines 730-732).
 
-Three facts follow for Strata, and they are facts about this tree's code, not inferences:
+Five facts follow for Strata, and they are facts about this tree's code, not inferences:
 
 1. **`SlotKvPages` needs a truncation entry point.** `engine/src/inkling2/ink_batch.h:325` stores SWA state as
    `[n_swa*max_swa_pages]` pages plus `[n_swa*max_swa_pages]` scales, and global state as on-demand 64-row groups
@@ -390,9 +390,68 @@ Three facts follow for Strata, and they are facts about this tree's code, not in
    `prompt_swa_pages` holds SWA pages only, so a checkpoint taken before a chunk is not a checkpoint of the global
    KV. The reference's `cached_tools_len` branch is the one that needs this to be whole.
 
+4. **`store_*` never moves `seq_len`.** It appends at `pos` and writes the page; the length of the sequence is raised
+   by the backend from the batch it ran (`ink_cpu_backend.cpp:1049`, `sl.kv.seq_len = std::max(sl.kv.seq_len,
+   batch.pos[b] + 1);`). Anything that reads or truncates `[0, seq_len)` therefore has to be tested the way the
+   backend writes, and `discard_after`'s own `keep` clamp is `min(keep, seq_len)` on that same figure.
+5. **A cleared page keeps the vector's length, so the reader has to ask about the page.** `clear()` and the drop empty
+   a page and leave `swa_k_pages` / `glob_k_pages` their length - which is the property that makes a rollover cost no
+   re-allocation, and also what `load_global` had to be guarded on. Guarded on the vector alone (`pg < size()`) a
+   dropped GLOBAL position read the row the dropped page still held: `kvprobe4.cpp` printed
+   `dropped glob g0 p  128 -> k[0] 512.0` against the `0` the drop is meant to produce, and the eight failures of
+   `ink_batch_budget_test.cpp:226` were that one line. Guarded on the page (`!…[pg].empty()`) the same run prints 0
+   at all three elements.
+
 The consequence for the plan, stated once so it is not re-derived: the per-chunk state of 作業 2 must own a
 "KV from position P onwards is dropped, `[0, P)` stays warm" operation on the CPU, and 作業 3's decode hookup has to
 call it on every rollover, not once per request.
+
+### 6.2 What the drop does on this tree, measured
+
+`SlotKvPages::discard_after(int keep)` (`engine/src/inkling2/ink_batch.h`) is the counterpart of the reference's
+`Session::discard_after`, and `SlotKvPages::clear()` is the counterpart of `local.reset()`. Both keep the page pool:
+a page a later position writes to is allocated by `store_swa` / `store_global` exactly as before, so a rollover costs
+no re-allocation. `--photon off` reaches neither call.
+
+The rule a ring forces, which is not the rule a linear cache has. `store_swa` puts position `p` at
+`rpos = p % swa_win`, so one page of the ring holds every turn of it, and "clear the page of position 276" would also
+take position 20 - `276 % 256 = 20`, on ring slot 0 - inside `[0, keep)` and staying. A ring slot therefore goes only
+when **nothing** of `[0, seq_len)` is on it, **no kept position** is on it and a **dropped** one is. At `swa_win = 256`,
+`kKvPageTokens = 64`, `keep = 128` and a 250-position run, that clears ring slots 2 and 3 of both visits and keeps
+slots 0 and 1:
+
+```
+before: seq_len 250 held 8 | glob[0]: 131072 131072 131072 131072 glob[1]: 131072 … swa[0]: 131072 131072 131072 131072 …
+after : seq_len 128 held 8 | glob[0]: 131072 131072 0 0           glob[1]: 131072 131072 0 0 swa[0]: 131072 131072 0 0 …
+```
+
+(`build/photon-hier/scratch/kvprobe4.cpp`, `main_gone()`, 2026-12-16.) `held` - `global_pages_held()` - does not
+move with the pages: 8 before and after. That is the difference between "the tokens are gone" and "the memory came
+back", and it is why `save_prompt_checkpoint` and the planner need no new figure.
+
+A dropped position reads **0**, in both halves: `read_k_vec` / `read_v_vec` treat a page that is not allocated as
+"no page" and write zeros, rather than reading 1024 elements past the end of a vector whose length stayed. Fact (5)
+above is the guard that makes that true for the global half.
+
+Two figures a test of this has to respect, both measured in the same probe:
+
+- **FP16 keeps a half of a number only up to 1024** - half-ulp 0.5 to 1024, 1.0 from 1024, 2.0 above. A row marker of
+  `pos * 4 + visit` with `+ 0.5` on V is exact to position 255 (marker 1020) and reads `v[1023] 1025.0` against the
+  1024.5 asked for from 256 on. At a step of 8 the boundary is 128. So the test's run is 250 positions and its step
+  is 4, and both constants carry this figure in their comment.
+- **The ring overwrites, and only in the positions of its last, partial page.** Over a 300-position run with
+  `swa_win = 256` the first 44 read `p + swa_win`'s row and every position from 44 on reads its own - identically with
+  nothing dropped, at `keep = 128` and at `keep = 64`, because the turn past the run was never written. 44 is the
+  partial page the ring's first turn ends on - `256 - 3 * 64 = 44`, positions 212..255 of that turn - and the rows a
+  later turn lands on. It is a property of the window and the run length, not of the drop; the figure the probe prints
+  is the one a check should assert rather than a count derived from it. A run shorter than the window has no
+  overwritten position at all, which is why the test's 250-position run checks every SWA read as a plain own-row read.
+
+Verified: `ink_batch_budget_test` OK (`engine/tests/core/ink_batch_budget_test.cpp`, case (h), 250-position run,
+`keep = 128` and `keep = 64`, plus a mid-page cut at 200), `ink_photon_adapter_test`, `ink_photon_refusals_test` and
+`photon_sidecar_test` all passing in the CPU configure `build/photon-hier/scratch/cfg-cpu-ink`. `photon_hiergen_test`
+reports `0 failed, 3 skipped` - the three reference folders are skipped because `photon_hiergen_ref.py` was invoked
+with a `gen` positional the current argparse does not take, which is pre-existing and not this change.
 
 ## 7. Who decides what, and what each decision was measured on
 

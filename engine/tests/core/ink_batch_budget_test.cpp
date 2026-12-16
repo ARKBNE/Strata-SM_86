@@ -54,6 +54,366 @@ size_t listed(const BatchGeom& g, size_t B) {
 }
 }  // namespace
 
+// ---- The chunk rollover's KV drop (docs/photon-context-hook.md §6.1).  The reference rebuilds the base session at
+// every chunk boundary - `apply_parent(rollover)`, build/photon-ref/hiergen_model.h 657-714 - either truncating to a
+// kept prefix with `local.discard_after(cached_tools_len)` or emptying it with `local.reset()`.  `SlotKvPages` had no
+// counterpart of either until this block; these checks are the two operations the header now carries, read back
+// through `store_*` / `load_*`, which are the same functions the model runs with. ----
+namespace kv {
+// A small geometry so a check can name a page: 2 SWA visits over a 256-token window (4 pages each) and 2 global
+// visits, at the model's own kv_dim of 1024.  The window is four pages wide on purpose - a drop has to be able to
+// reach past one turn of the ring, and with two pages a check cannot tell "the drop cleared the page" from "the ring
+// wrapped round to it".
+constexpr int kSwa = 2, kGlob = 2, kDim = 1024, kWin = 256;
+// The row marker: `pos * 4 + visit`, and `kVShift` between K and V.  The run below is 250 positions and not 300
+// because FP16 keeps a HALF of a number only up to 1024 - its half-ulp is 0.5 to 1024, 1.0 from 1024 and 2.0 above it -
+// so the marker has to stay under that for the last position of the run: 250 * 4 + 1 = 1001, which is.  `kvprobe4.cpp`
+// prints the boundary: at a step of 4 the last exact position of a longer run is 255 (marker 1020) and position 256
+// (marker 1024) reads `v[1023] 1025.0` against the 1024.5 the marker asked for, an error of 0.5.
+constexpr int kStep = 4;
+constexpr float kVShift = 0.5f;   // the shift `fill` writes between K and V, at every position
+constexpr int kRun = 250;         // positions the checks write and read, one turn of the ring
+
+// The row `store_*` writes for one position and visit, so a read can say which row it got.  Four facts of the code
+// limit what a check may claim, and all four were measured rather than assumed
+// (`build/photon-hier/scratch/kvprobe.cpp`, `kvprobe2.cpp`, `kvprobe3.cpp`, `kvprobe4.cpp`, the geometry below):
+//
+//   * **The SWA half is a ring and it overwrites.**  `store_swa` puts position `p` at `rpos = p %% swa_win`, so a
+//     position past one turn lands on the page of the position `swa_win` before it.  `kvprobe4.cpp` prints the wrap of
+//     every position of a long run as a bitmap: the first `kWin %% kKvPageTokens` of them - 44 at `kWin = 256` and a
+//     page of 64 rows - read `p + kWin`'s row because the turn that followed overwrote them, and every position from
+//     there on reads its own, because the turn past the run was never written.  Only the GLOBAL half - which
+//     `store_global` indexes by absolute position - carries the claim of the drop.
+//   * **A cleared page is a zero page, and a cleared page is still a page.**  `clear_global_page` empties the page
+//     vector, so a read of it goes through `read_k_vec` on a page that is not there: FP16 reads whatever bytes are
+//     there, which after `clear()` are zero, and K8V4 reads its (scale, min) pair at 1.0f / 0.0f.  Either way the row
+//     reads 0, and the check compares against that rather than against "gone".
+//   * **A constant row cannot tell a kept page from an empty one.**  `fill` writes one number into all 1024 elements,
+//     and a page that holds zeros reads the same 0 - so `reads` and `gone` are only meaningful together with the page
+//     LENGTH checks below, which are the figures that do separate the two.  `kvprobe4.cpp` prints both sides.
+//   * **The visit is not separable in FP16, and neither is a fraction.**  0.001 is under FP16's half-ulp at 128
+//     (0.0625), so it reads the same as nothing.  The visit goes into the INTEGER part instead - `pos * 4 + visit` -
+//     which is also what makes "position 128 of visit 1" a different row from "position 129 of visit 0", and the step
+//     stays at 4 so that `kVShift` is still half of what FP16 keeps at the last position of the run.
+//
+bool same(float got, float want, float tol) { return std::fabs(got - want) <= tol; }
+// The two readers of one row, and the two figures they compare against.  `reads` expects the row `fill` wrote - the
+// position's own number and the same number plus 0.5 on V - and `gone` expects 0, which is what a page that is not
+// there reads.  Both take the TOLERANCE OF THE TYPE and not a slack: `kvprobe4.cpp` measures one store+load round
+// trip per position and finds it EXACT in FP16 (0.0000 at every position from 0 to 255) and up to 0.0996 in K8V4 at
+// position 100, which is inside the CPU backend's own selfcheck figures (0.05 for K, 0.45 for the 4-bit V,
+// `ink_cpu_backend.cpp` 1319-1322).  So the expected value is the written row and the tolerance is what the type
+// keeps of it.
+//
+// Both read ONE element of each vector rather than all 1024, because the row is constant - which is also why the
+// page-length checks below carry the part a read cannot: an empty page and a page of zeros read the same zero.
+//
+// V is read at the last element and K at the first, so a K/V mix-up lands in two different elements instead of one,
+// and both are compared against the marker `fill` wrote - `base` for K and `base + kVShift` for V.
+bool reads(const float* k, const float* v, int pos, int visit, float tol) {
+    const float base = float(pos * kStep + visit);
+    return same(k[0], base, tol) && same(k[kDim - 1], base, tol) && same(v[kDim - 1], base + kVShift, tol);
+}
+bool gone(const float* k, const float* v, float tol) {
+    return same(k[0], 0.0f, tol) && same(k[kDim - 1], 0.0f, tol) && same(v[kDim - 1], 0.0f, tol);
+}
+// The row `store_*` writes for one position and visit.  The visit goes into the INTEGER part - `pos * kStep + visit` -
+// because 0.001 is under FP16's half-ulp at 128 and would read the same as nothing, and `kVShift` on V so a reader
+// that mixed K and V up shows it.  The two readers of that row live in `test_chunk_rollover_kv` below, because a check
+// has to be able to print the figure it failed on.
+void fill(float* k, float* v, int pos, int visit) {
+    const float base = float(pos * kStep + visit);
+    for (int i = 0; i < kDim; ++i) {
+        k[i] = base;
+        v[i] = base + kVShift;   // the same number, shifted: a reader that mixed K and V up would show it
+    }
+}
+}  // namespace kv
+
+// `SlotKvPages::discard_after()` and `::clear()`, checked through the pair's own readers and writers.
+static void test_chunk_rollover_kv() {
+    SlotKvPages kv;
+    kv.init(kv::kSwa, kv::kGlob, kv::kDim, kv::kWin, KvDtype::FP16);
+
+    // (1) a run of `kv::kRun` tokens - one turn of the ring and a little of the next, and short of the position where
+    // FP16 stops keeping a half of the marker: every position written once, into both halves, with its own row.
+    // `store_*` does not move `seq_len` - the backend raises it from the batch (`ink_cpu_backend.cpp` 1049) - so the
+    // test does what the backend does.
+    std::vector<float> k(kv::kDim), v(kv::kDim);
+    for (int p = 0; p < kv::kRun; ++p) {
+        for (int s = 0; s < kv::kSwa; ++s) {
+            kv::fill(k.data(), v.data(), p, s);
+            kv.store_swa(s, p, k.data(), v.data());
+        }
+        for (int g = 0; g < kv::kGlob; ++g) {
+            kv::fill(k.data(), v.data(), p, g);
+            kv.store_global(g, p, k.data(), v.data());
+        }
+        kv.seq_len = std::max(kv.seq_len, p + 1);
+    }
+    CHECK(kv.seq_len == kv::kRun);
+    CHECK(kv.global_pages_held() == (size_t)kv::kGlob * 4);   // ceil(250 / 64) = 4 pages per visit
+
+    // (2) `discard_after(kRun)` after the run above: that is `seq_len`, so nothing is dropped and every page stays as it
+    // is.  Only the GLOBAL half can carry "nothing moved" as a read - `store_global` indexes by absolute position, so
+    // every position reads its own row - while the SWA half is a ring and the run is shorter than `kWin`, so no
+    // position was overwritten and every one of them reads its own row there as well.
+    CHECK(kv.discard_after(kv::kRun) == kv::kRun);
+    CHECK(kv.seq_len == kv::kRun);
+    // One half at a time.  `k` and `v` are the scratch every reader writes into, so a SWA read of a position overwrites
+    // what a global read of the same position left there; reading them in one loop compares the wrong half against the
+    // wrong figure (`kvprobe4.cpp` reads one half at a time for the same reason).
+    for (int p = 0; p < kv::kRun; ++p) {
+        for (int g = 0; g < kv::kGlob; ++g) {
+            kv.load_global(g, p, k.data(), v.data());
+            CHECK(kv::reads(k.data(), v.data(), p, g, 0.05f));   // every kept position still reads its own row
+        }
+    }
+    for (int p = 0; p < kv::kRun; ++p) {
+        for (int s = 0; s < kv::kSwa; ++s) {
+            kv.load_swa(s, p, k.data(), v.data());
+            CHECK(kv::reads(k.data(), v.data(), p, s, 0.05f));   // one turn of the ring: no position was overwritten
+        }
+    }
+    CHECK(kv.global_pages_held() == (size_t)kv::kGlob * 4);
+
+    // (3) the reference's own case: keep the static prefix `[0, 128)` and drop the chunk that followed.  128 is a page
+    // edge, so whole global pages go and the kept ones do not.  The rows are `fill`, so "the row still reads" and "the
+    // row is gone" are two different figures rather than the same zero.
+    //
+    // The GLOBAL half carries the claim for every kept position, because `store_global` indexes by absolute position.
+    // The SWA half is the ring and the run is one turn of it, so a kept position reads its own row there as well.
+    CHECK(kv.discard_after(128) == 128);
+    CHECK(kv.seq_len == 128);
+    for (int p = 0; p < 128; ++p) {
+        for (int g = 0; g < kv::kGlob; ++g) {
+            kv.load_global(g, p, k.data(), v.data());
+            CHECK(kv::reads(k.data(), v.data(), p, g, 0.05f));
+        }
+    }
+    for (int p = 0; p < 128; ++p) {
+        for (int s = 0; s < kv::kSwa; ++s) {
+            kv.load_swa(s, p, k.data(), v.data());
+            CHECK(kv::reads(k.data(), v.data(), p, s, 0.05f));
+        }
+    }
+    // What the drop did to the pages, which is the part a read cannot carry: the two kept pages are still 131072 B
+    // and the two the dropped positions were on are EMPTY - `glob_k_pages[0][2..3]` - while `global_pages_held()`
+    // stays 8, because the page vector keeps its length.  That is the difference between "the tokens are gone" and
+    // "the memory came back", and the second one is the reason a rollover costs no re-allocation.
+    CHECK(kv.glob_k_pages[0][0].size() == (size_t)kKvPageTokens * kv.k_row_bytes());
+    CHECK(kv.glob_k_pages[0][1].size() == (size_t)kKvPageTokens * kv.k_row_bytes());
+    // The shape of the drop, page by page - the figures `kvprobe4.cpp` prints for the same geometry.  250 positions
+    // are four pages of 64 rows and 128 is a page edge, so pages 0 and 1 are the kept ones and pages 2 and 3 went:
+    // `glob[0]` and `glob[1]` read `131072 131072 0 0`.  `global_pages_held()` is the figure that does NOT move with
+    // them - 8 before and after - which is the whole point: the tokens are gone and the memory is not.
+    for (int g = 0; g < kv::kGlob; ++g) {
+        CHECK(kv.glob_k_pages[g].size() == (size_t)4);
+        CHECK(kv.glob_k_pages[g][0].size() == (size_t)kKvPageTokens * kv.k_row_bytes());
+        CHECK(kv.glob_k_pages[g][1].size() == (size_t)kKvPageTokens * kv.k_row_bytes());
+        for (size_t pg : {(size_t)2, (size_t)3}) {
+            CHECK(kv.glob_k_pages[g][pg].empty());
+            CHECK(kv.glob_v_pages[g][pg].empty());
+        }
+    }
+    CHECK(kv.global_pages_held() == (size_t)kv::kGlob * 4);
+    // and the dropped positions read the row a page that is not there defines - 0.  `load_global` indexes by absolute
+    // position, which is why the drop has to reach the page at all.  199 is here to show the cut is not a page edge:
+    // it is on page 3 with 200..249, and both read 0.
+    for (int p : {128, 199, 200, 249}) {
+        for (int g = 0; g < kv::kGlob; ++g) {
+            kv.load_global(g, p, k.data(), v.data());
+            CHECK(kv::gone(k.data(), v.data(), 0.05f));
+        }
+    }
+    // The SWA half of the drop, stated as the ring is: `kWin = 256` and `kKvPageTokens = 64`, so a ring slot of visit 0
+    // holds positions 0..63, 64..127, 128..191 and 192..249.  `keep = 128` leaves a kept position on slots 0 and 1, so
+    // those stay, and slots 2 and 3 - which only the dropped 128..249 were on - go.  `kvprobe4.cpp` prints the same
+    // two figures from one run: the decision per slot and the page sizes after it.
+    CHECK(kv.swa_k_pages[0].size() == (size_t)kKvPageTokens * kv.k_row_bytes());   // visit 0, slot 0: 0..63 are on it
+    CHECK(kv.swa_k_pages[1].size() == (size_t)kKvPageTokens * kv.k_row_bytes());   // visit 0, slot 1: 64..127 are on it
+    CHECK(kv.swa_k_pages[2].empty());   // visit 0, slot 2: only 128..191, all dropped
+    CHECK(kv.swa_k_pages[3].empty());   // visit 0, slot 3: only 192..249, all dropped
+    for (int s = 0; s < kv::kSwa; ++s) {
+        CHECK(kv.swa_k_pages[s * 4 + 2].empty());   // visit 1, slot 2
+        CHECK(kv.swa_k_pages[s * 4 + 3].empty());   // visit 1, slot 3
+        for (int p = 0; p < 128; ++p) {
+            kv.load_swa(s, p, k.data(), v.data());
+            CHECK(kv::reads(k.data(), v.data(), p, s, 0.05f));
+        }
+    }
+    // the same drop with `keep = 64`: slot 1 now holds only 64..127 and 192..249, all of them dropped, so it goes and
+    // slot 0 - which kept positions 0..63 are on - does not.  A fresh pair, because `seq_len` is already 128.
+    {
+        SlotKvPages r;
+        r.init(kv::kSwa, kv::kGlob, kv::kDim, kv::kWin, KvDtype::FP16);
+        for (int p = 0; p < kv::kRun; ++p) {
+            for (int s = 0; s < kv::kSwa; ++s) {
+                kv::fill(k.data(), v.data(), p, s);
+                r.store_swa(s, p, k.data(), v.data());
+            }
+            for (int g = 0; g < kv::kGlob; ++g) {
+                kv::fill(k.data(), v.data(), p, g);
+                r.store_global(g, p, k.data(), v.data());
+            }
+            r.seq_len = std::max(r.seq_len, p + 1);
+        }
+        CHECK(r.discard_after(64) == 64);
+        CHECK(r.swa_k_pages[0].size() == (size_t)kKvPageTokens * kv.k_row_bytes());   // 0..63 are on it
+        CHECK(r.swa_k_pages[1].empty());                                              // 64..127 and 192..249 are not
+        for (int s = 0; s < kv::kSwa; ++s) {
+            for (int p = 0; p < 64; ++p) {
+                r.load_swa(s, p, k.data(), v.data());
+                // Ring slot 0 holds 0..63 of a run shorter than `kWin`, so every kept position reads its own row.
+                CHECK(r.swa_k_pages[0].size() > 0);
+                CHECK(kv::reads(k.data(), v.data(), p, s, 0.05f));
+            }
+        }
+        // The positions whose only page went read 0: `keep = 64` cleared ring slots 1, 2 and 3 of both visits, so the
+        // positions on them are gone - 70 and 100 on slot 1, 200 and 249 on slots 3 and 2.
+        for (int s = 0; s < kv::kSwa; ++s) {
+            for (int p : {70, 100, 130, 200, 249}) {
+                r.load_swa(s, p, k.data(), v.data());
+                CHECK(kv::gone(k.data(), v.data(), 0.05f));
+            }
+        }
+    }
+
+    // (4) a mid-page cut: keep 200 rows, so global page 3 holds rows 192..255 and only 192..199 of it survive.  The
+    // rows past the cut are zeroed and not resized, so the page keeps its length and `store_global`'s guard keeps
+    // working - which is the difference between (4) and (3): the page is a whole page and the drop is inside it.
+    kv.init(kv::kSwa, kv::kGlob, kv::kDim, kv::kWin, KvDtype::FP16);
+    for (int p = 0; p < 256; ++p) {
+        for (int g = 0; g < kv::kGlob; ++g) {
+            kv::fill(k.data(), v.data(), p, g);
+            kv.store_global(g, p, k.data(), v.data());
+        }
+        kv.seq_len = std::max(kv.seq_len, p + 1);
+    }
+    CHECK(kv.discard_after(200) == 200);
+    for (int p = 0; p < 200; ++p) {
+        for (int g = 0; g < kv::kGlob; ++g) {
+            kv.load_global(g, p, k.data(), v.data());
+            CHECK(kv::reads(k.data(), v.data(), p, g, 0.05f));
+        }
+    }
+    for (int p = 200; p < 256; ++p) {
+        for (int g = 0; g < kv::kGlob; ++g) {
+            kv.load_global(g, p, k.data(), v.data());
+            CHECK(kv::gone(k.data(), v.data(), 0.05f));
+        }
+    }
+    // and the page the cut is on is still a full page of 64 rows: the tail was zeroed inside it, not resized away
+    CHECK(kv.glob_k_pages[0][3].size() == (size_t)kKvPageTokens * kv.k_row_bytes());
+    CHECK(kv.global_pages_held() == (size_t)kv::kGlob * 4);   // pages 0..3 of each visit
+
+    // (5) `clear()` - the reference's `local.reset()` branch, the one a rollover takes with no prefix to keep - empties
+    // both halves and leaves the pool in place.  The pool's LENGTH is the part that has to survive: `store_swa` and
+    // `store_global` re-fill a cleared page on the next write, so a cleared slot needs no re-allocation.
+    for (int p = 0; p < 64; ++p) {
+        for (int s = 0; s < kv::kSwa; ++s) {
+            kv::fill(k.data(), v.data(), p, s);
+            kv.store_swa(s, p, k.data(), v.data());
+        }
+        kv.seq_len = std::max(kv.seq_len, p + 1);
+    }
+    const size_t swa_pages = kv.swa_k_pages.size();
+    const size_t glob_pages = kv.global_pages_held();
+    CHECK(swa_pages == (size_t)kv::kSwa * 4);
+    kv.clear();
+    CHECK(kv.seq_len == 0);
+    CHECK(kv.swa_k_pages.size() == swa_pages);                 // the pool is still there
+    CHECK(kv.global_pages_held() == glob_pages);
+    // Every page is EMPTY, and the pool of pages is still the pool of pages.  Both halves of that sentence are
+    // needed: an empty page and a page that still holds a row read the same, because `load_swa` of an empty page
+    // decodes a null pointer to 0 and a page of zeros also reads 0.  So the length is checked on its own here, and
+    // the read below writes a row whose last element is 14.0 - not 0, and not any figure a surviving page could hold.
+    for (size_t pg = 0; pg < swa_pages; ++pg) CHECK(kv.swa_k_pages[pg].empty() && kv.swa_v_pages[pg].empty());
+    for (int g = 0; g < kv::kGlob; ++g) CHECK(kv.glob_k_pages[g].size() == glob_pages / (size_t)kv::kGlob);
+    for (int g = 0; g < kv::kGlob; ++g)
+        for (size_t pg = 0; pg < kv.glob_k_pages[g].size(); ++pg) CHECK(kv.glob_k_pages[g][pg].empty());
+    for (int p = 0; p < 8; ++p) {
+        for (int s = 0; s < kv::kSwa; ++s) {
+            for (int i = 0; i < kv::kDim; ++i) { k[i] = 7.0f + float(i) * 0.01f; v[i] = 9.0f + float(i) * 0.01f; }
+            kv.store_swa(s, p, k.data(), v.data());
+        }
+    }
+    for (int s = 0; s < kv::kSwa; ++s) {
+        kv.load_swa(s, 3, k.data(), v.data());
+        CHECK(kv::same(k[0], 7.0f, 0.05f) && kv::same(k[kv::kDim - 1], 7.0f + float(kv::kDim - 1) * 0.01f, 0.05f));
+        CHECK(kv::same(v[kv::kDim - 1], 9.0f + float(kv::kDim - 1) * 0.01f, 0.05f));
+    }
+
+    // (6) the two clamped cases, which are the two ends of the reference's branch: `keep == 0` empties the sequence
+    // and `keep > seq_len` keeps all of it.
+    kv.init(kv::kSwa, kv::kGlob, kv::kDim, kv::kWin, KvDtype::FP16);
+    for (int p = 0; p < 70; ++p) {
+        for (int g = 0; g < kv::kGlob; ++g) {
+            kv::fill(k.data(), v.data(), p, g);
+            kv.store_global(g, p, k.data(), v.data());
+        }
+        kv.seq_len = std::max(kv.seq_len, p + 1);
+    }
+    CHECK(kv.discard_after(999) == 70);
+    CHECK(kv.seq_len == 70);
+    CHECK(kv.discard_after(-5) == 0);
+    CHECK(kv.seq_len == 0);
+
+    // (7) the same two operations at a K8V4 geometry, where the K row is 8-bit symmetric per 64 values and the V row
+    // is 4-bit asymmetric with two scale sets per group - the type where the row and the scale arithmetic of
+    // `clear_global_tail` and `write_v_vec` are not the FP16 ones.  The tolerance is the selfcheck's own (0.05 for
+    // K, 0.45 for the 4-bit V, `ink_cpu_backend.cpp` 1319-1322) and `kvprobe4.cpp` puts the K error at 0.0996 for a
+    // row of 100, which is inside both once the scale row is rounded to FP16.
+    SlotKvPages q;
+    q.init(1, 1, kv::kDim, kv::kWin, KvDtype::K8V4);
+    for (int p = 0; p < 130; ++p) {
+        kv::fill(k.data(), v.data(), p, 0);
+        q.store_global(0, p, k.data(), v.data());
+        q.store_swa(0, p, k.data(), v.data());
+        q.seq_len = std::max(q.seq_len, p + 1);
+    }
+    CHECK(q.discard_after(64) == 64);
+    CHECK(q.seq_len == 64);
+    // 130 positions span three pages of 64 rows.  The drop keeps the page the kept rows are on - page 0, rows 0..63 -
+    // and clears the two the dropped rows are on, so `global_pages_held()` is 1 and the other two entries are empty.
+    // `clear()` below empties every page and keeps the pool of them, which is the difference between the two
+    // operations and the reason a rollover costs no re-allocation.
+    CHECK(q.global_pages_held() == (size_t)3);
+    CHECK(!q.glob_k_pages[0][0].empty());        // rows 0..63 are on it
+    CHECK(q.glob_k_pages[0][1].empty());         // rows 64..127 were dropped
+    CHECK(q.glob_k_pages[0][2].empty());         // rows 128..129 were dropped
+    CHECK(q.global_pages_held() == (size_t)3);
+    for (int p = 0; p < 64; ++p) {
+        q.load_global(0, p, k.data(), v.data());
+        CHECK(kv::reads(k.data(), v.data(), p, 0, 0.45f));
+    }
+    // The kept rows are gone with them: `discard_after` cut at 64 and page 0 - the only page that held them - was
+    // cleared to the tail.  A row that is still inside the sequence reads its own row, so this is checked after a
+    // re-store below; what is checked here is that the drop reached the page at all.
+    for (int p = 64; p < 130; ++p) {
+        q.load_global(0, p, k.data(), v.data());
+        CHECK(kv::gone(k.data(), v.data(), 0.45f));
+    }
+    // `clear()` of a pair that holds nothing, and a write after it: the second half of "the pool is still there"
+    q.clear();
+    // `clear()` empties every page of the pair; the page vectors keep their length, which is the pool.
+    CHECK(q.seq_len == 0);
+    CHECK(q.global_pages_held() == (size_t)3);   // the three pages are still held, empty
+    for (size_t pg = 0; pg < q.glob_k_pages[0].size(); ++pg) CHECK(q.glob_k_pages[0][pg].empty());
+    CHECK(q.swa_k_pages[0].empty());
+    for (int p = 0; p < 8; ++p) {
+        kv::fill(k.data(), v.data(), p, 0);
+        q.store_global(0, p, k.data(), v.data());
+        q.store_swa(0, p, k.data(), v.data());
+    }
+    for (int p = 0; p < 8; ++p) {
+        q.load_global(0, p, k.data(), v.data());
+        CHECK(kv::reads(k.data(), v.data(), p, 0, 0.45f));
+    }
+    q.load_swa(0, 3, k.data(), v.data());
+    CHECK(kv::reads(k.data(), v.data(), 3, 0, 0.45f));
+}
+
 // ---- The PHOTON (HierGen) part of one slot (docs/photon-investigation.md §3.6 item 4).  The Inkling sidecar's own
 // figures: width 2304, rank 64, chunk 512, prefix 16, tail 128 - the container's `runtime.hierarchy`
 // (docs/photon-investigation.md §3.7).  No GPU, no model, no container. ----
@@ -264,6 +624,12 @@ int main() {
     CHECK(in_photon_plan(256, photon::kW, 1));   // a prefix of one row still prices, and is one row
     CHECK(estimate_photon_slot_bytes(131072, KvDtype::FP16, 256, 1, photon::kW).photon_ctx_bytes ==
           ink_kv_row_bytes(KvDtype::FP16, (size_t)photon::kW));
+
+    // (h) the chunk rollover's KV drop: `SlotKvPages::discard_after()` and `::clear()`, the two operations
+    // `apply_parent()` of the reference reaches for at every chunk boundary (docs/photon-context-hook.md §6.1).  The
+    // checks are in their own function because they need a `SlotKvPages` of their own and a geometry small enough to
+    // name a page in.
+    test_chunk_rollover_kv();
 
     if (failed) { std::fprintf(stderr, "%d checks failed\n", failed); return 1; }
     std::printf("ink_batch_budget_test OK\n");
