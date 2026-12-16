@@ -15,6 +15,10 @@
 //      whole-prompt `hiergen()` over the SAME rows, one chunk at a time or all at once.  The sidecar carries the
 //      published file's zeros AND a second one with a real gate and bias, because a zero tensor makes every
 //      projection 0 and would let a wrong chain pass as a right one.
+//   5. **the injection itself** (作業 3, position (b)): `InkPhotonRun::inject_rows()` writes a slot's context over the
+//      rows of its own positions only, hands the engine's own row back where the slot has nothing pooled, and leaves a
+//      position no slot owns - and a context of a length other than `rows_per_token` - on the plain path, which is the
+//      byte-identical `--photon off` reading.
 //
 // The sidecar is built here by hand (the same four tensors `photon_sidecar_test` writes into a GGUF) so the test
 // needs no file; the numbers are the Inkling container's own - width 2304, rank 64 - at a small `chunk` and `prefix`
@@ -622,6 +626,195 @@ int main() {
         check(strata::photon::sidecar_groups(ref) == 4, "the reference's sidecar shape carries four pools");
         check(ink_photon_chunks(512 * 4 + 128, ref) == 4, "exactly four chunks' worth of body is four chunks");
         check(ink_photon_chunks(512 * 4 + 128 + 1, ref) == 5, "one token more is a fifth");
+    }
+
+    // 10. 作業 3, the injection at position (b): the rows a step continues from are the hierarchy's `prefix`-long
+    // context where a slot has one and the engine's own row where it has not.  Three runs, because the rule has three
+    // outcomes and each has its own figure: a pooled slot, a slot that pooled nothing (the first chunk's case, and the
+    // reference's own - `build/photon-ref/hiergen_model.h` 730-732), and a position no slot owns.
+    {
+        // The rule the call site of `ink_cpu_backend.cpp` (作業 3, the block at 517-536) hands `inject_rows` is one
+        // context per POSITION and `rows_per_token = D`, the width of the model's hidden state: `contexts[slot]` is
+        // that slot's rebuilt row and every position of that slot reads it.  A context shorter than a row writes its
+        // own values at the start of the position and the rest of the row is the engine's own, so the geometry below
+        // runs at the sidecar's own `prefix` of 16 against a `rows_per_token` of 2304 - the case the model is in, and
+        // the one whose figures are the ones a decode reads.
+        //
+        // The two runs of case (iv) are built over rows of a different shape: 作業 2 measured that a rescale inside the
+        // range is normalised away by the chain's own rmsnorm (max_abs 1.192e-07) while a change of shape is not
+        // (1.550e-06).
+        const strata::photon::SidecarTensors chain = sidecar_with_a_real_chain(2304, 64, 512, 16, 128, 4);
+        const size_t P = static_cast<size_t>(chain.prefix);   // the context's length, 16
+        const size_t n = 4;                      // positions of one step
+        const size_t rows_per_token = static_cast<size_t>(W);   // the width the call site passes, `D`
+        std::vector<float> engine(n * W, 0.0f);
+        rows_of(n, W, engine.data());            // the rows the embed step wrote, one per position
+        std::printf("  the injection block: width %zu prefix %zu tail %zu chunk %zu, %zu positions, rows_per_token %zu\n",
+                    static_cast<size_t>(chain.width), P, static_cast<size_t>(chain.tail),
+                    static_cast<size_t>(chain.chunk), n, rows_per_token);
+        check(P < rows_per_token, "the context is shorter than a row, which is the model's own case");
+
+        // A run with a real chain, so its context is a real row and not the bias of a zero projection.  The run is fed
+        // the two calls a decode makes around a rollover and in between them: `tail + chunk` rows pool one chunk, and
+        // the next call of `tail` rows is inside the tail and appends nothing (`pool()`'s own guard,
+        // ink_photon_adapter.h 229).  Both figures are measured here and not assumed - the first draft of this block
+        // wrote "a call of four rows is inside the tail" and the build said otherwise, because 4 rows against a `tail`
+        // of 32 is a call with no body at all and the guard's `n == min(tail, n)` lets it through.
+        InkPhotonRun live(chain, ink_hidden());
+        const size_t rollover = static_cast<size_t>(chain.tail) + static_cast<size_t>(chain.chunk);
+        std::vector<uint64_t> step_ids(rollover, 5);
+        std::vector<float> step(rollover * W, 0.0f);
+        rows_of(rollover, W, step.data());
+        bool pooled = live.pool(step_ids.data(), rollover, step.data(), W);
+        check(pooled, "a call of `tail + chunk` rows pools - the body is the chunk past the tail");
+        const uint64_t after_rollover = live.positions_read();
+        check(after_rollover == rollover, "which reads every row the call was given");
+
+        const std::vector<uint64_t> between(static_cast<size_t>(chain.tail), 5);
+        std::vector<float> between_rows(static_cast<size_t>(chain.tail) * W, 0.0f);
+        rows_of(static_cast<size_t>(chain.tail), W, between_rows.data());
+        const bool inside = !live.pool(between.data(), static_cast<size_t>(chain.tail), between_rows.data(), W);
+        check(inside, "a call of `tail` rows is inside the tail and pools nothing");
+        check(live.positions_read() == after_rollover, "so the count does not move on that call");
+
+        const std::vector<float> ctx = live.rebuild();   // a copy: `rebuild()` returns a reference into a member the
+        //                                                // next call overwrites, and case (iv) rebuilds a second run
+        check(ctx.size() == P, "and the context of the chunk that ran is the sidecar's `prefix` values long");
+        const std::vector<float> frozen = live.rebuild();
+        check(frozen == ctx, "so a step between two rollovers reads the context already rebuilt, unchanged");
+        note();
+
+        // (i) One slot owns every position of the step.  `inject_rows` copies the context's own length at the position's
+        // offset and leaves every other value as it found it, so the row a slot's position keeps is: the context over
+        // its own length, the engine's own row after that.  Both halves are measured, because a check written as "the
+        // row equals the context" would fail on the half the rule keeps and a check written as "the row is unchanged"
+        // would fail on the half it writes.
+        {
+            const std::vector<int> slots(n, 0);
+            const std::vector<std::vector<float>> contexts(1, ctx);
+            std::vector<float> out;
+            InkPhotonRun::inject_rows(slots, engine, rows_per_token, contexts, out);
+            check(out.size() == engine.size(), "one position per slot is one row of this width");
+            // The copy is bit for bit, so the figures are equality and not a tolerance.
+            for (size_t i = 0; i < n; ++i) {
+                bool over = true, after = true;
+                for (size_t w = 0; w < P; ++w) over = over && out[i * rows_per_token + w] == ctx[w];
+                for (size_t w = P; w < rows_per_token; ++w)
+                    after = after && out[i * rows_per_token + w] == engine[i * rows_per_token + w];
+                check(over, "a position of the slot holds the context over its whole length");
+                check(after, "and keeps the engine's own row after the context");
+            }
+            check(out.front() == ctx.front() && out.front() != engine.front(),
+                  "the first value of the first position is the context's and not the lookup's");
+            check(out[P] == engine[P], "and the value past the context is the engine's own");
+            check(ctx != std::vector<float>(engine.begin(), engine.begin() + P),
+                  "so the two are not the same numbers and the check is not against itself");
+            // The two rows of the same slot, printed because the whole rule is one figure: the context over its own
+            // length and the engine's own row after it, in one row.
+            std::printf("  ctx[0..2] %.6f %.6f %.6f / out[0..2] %.6f %.6f %.6f\n", static_cast<double>(ctx[0]),
+                        static_cast<double>(ctx[1]), static_cast<double>(ctx[2]), static_cast<double>(out[0]),
+                        static_cast<double>(out[1]), static_cast<double>(out[2]));
+            std::printf("  out[%zu..%zu] %.6f %.6f %.6f / engine[%zu..%zu] %.6f %.6f %.6f\n", P, P + 2,
+                        static_cast<double>(out[P]), static_cast<double>(out[P + 1]),
+                        static_cast<double>(out[P + 2]), P, P + 2, static_cast<double>(engine[P]),
+                        static_cast<double>(engine[P + 1]), static_cast<double>(engine[P + 2]));
+
+            const strata::photon::Comparison c = compare(out, engine);
+            std::printf("  inject_rows over four positions: rel_l2 %.3e max_abs %.3e\n", c.rel_l2, c.max_abs);
+            check(c.max_abs > 0.0, "the rows moved, so this is not a comparison of two copies");
+        }
+
+        // (ii) A slot that pooled nothing.  `ctx()` of a run with nothing pooled is empty, which is not `rows_per_token`
+        // long, so the rows stay the engine's own - the byte-identical path, and the first chunk's case.
+        {
+            InkPhotonRun fresh(live.sidecar(), ink_hidden());
+            check(fresh.ctx().empty(), "a run that pooled nothing has no context at all");
+            const std::vector<int> slots(n, 0);
+            const std::vector<std::vector<float>> contexts(1, fresh.ctx());
+            std::vector<float> out;
+            InkPhotonRun::inject_rows(slots, engine, rows_per_token, contexts, out);
+            check(out == engine, "an unpooled slot keeps every row the lookup wrote");
+        }
+
+        // (iii) A position no slot owns, a context of no length at all, and a context LONGER than a row.  The first two
+        // keep the engine's row: `-1` is a position the step does not assign to a conversation and an empty context is
+        // a run that pooled nothing.  A longer one is a row of another sidecar's width, and the copy stops at the
+        // row's own end rather than writing past it.
+        {
+            const std::vector<int> slots(n, -1);
+            const std::vector<std::vector<float>> contexts(1, ctx);
+            std::vector<float> out;
+            InkPhotonRun::inject_rows(slots, engine, rows_per_token, contexts, out);
+            check(out == engine, "a position no slot owns keeps the engine's own row");
+
+            const std::vector<int> owned(n, 0);
+            const std::vector<std::vector<float>> empty_ctx(1, std::vector<float>());
+            InkPhotonRun::inject_rows(owned, engine, rows_per_token, empty_ctx, out);
+            check(out == engine, "an empty context keeps the engine's own row");
+
+            const std::vector<std::vector<float>> long_ctx(1, std::vector<float>(rows_per_token + 7, 0.25f));
+            InkPhotonRun::inject_rows(owned, engine, rows_per_token, long_ctx, out);
+            check(out == engine, "a context longer than a row keeps the engine's own row");
+
+            const std::vector<std::vector<float>> none_ctx;   // no slot at all: the plain path
+            InkPhotonRun::inject_rows(owned, engine, rows_per_token, none_ctx, out);
+            check(out == engine, "a step with no contexts at all is the plain path");
+        }
+
+        // (iv) Two slots in one step, which is what a batched decode is: each position takes its OWN slot's context and
+        // the rows of one slot do not reach another's positions.
+        {
+            // The same two-call shape, and rows of a different range: `rows_of` writes `(i % 97) * 0.01 + (w % 61) *
+            // 1e-3`, so the two runs read the same numbers unless the second is shifted.  The shift is inside the same
+            // range, because 作業 2 measured that a rescale of the rows is normalised away by the chain's own rmsnorm
+            // (max_abs 1.192e-07) while a change of shape is not (1.550e-06).
+            InkPhotonRun second(chain, ink_hidden());
+            std::vector<float> other(step_ids.size() * W, 0.0f);
+            for (size_t i = 0; i < step_ids.size(); ++i)
+                for (size_t w = 0; w < W; ++w)
+                    other[i * W + w] = step[i * W + w] * 0.5f + 0.25f;
+            bool pooled2 = second.pool(step_ids.data(), step_ids.size(), other.data(), W);
+            check(pooled2, "the second run pools the same positions of a different set of rows");
+            const std::vector<float> ctx2 = second.rebuild();   // the same copy, for the same reason
+            check(ctx2.size() == P, "and its context is the same length");
+            check(ctx2 != ctx, "and it is a different row, so the two slots cannot pass as one another");
+            note();
+
+            // One context per position and `rows_per_token = width` (the call site's own rule): every position of slot
+            // 0 reads slot 0's context over its length and keeps the engine's own row after it.
+            const std::vector<int> slots(n, 0);
+            std::vector<std::vector<float>> contexts(2);
+            contexts[0] = ctx;
+            contexts[1] = ctx2;
+            std::vector<float> out;
+            InkPhotonRun::inject_rows(slots, engine, rows_per_token, contexts, out);
+            for (size_t i = 0; i < n; ++i) {
+                bool over = true;
+                for (size_t w = 0; w < P; ++w) over = over && out[i * rows_per_token + w] == ctx[w];
+                check(over, "every position of slot 0 reads slot 0's context");
+            }
+
+            // Now the same step with the two slots split over the positions: position 0 is slot 0's, position 1 is
+            // slot 1's, and the remaining positions own no slot.  A row of one slot must not reach the other's.
+            std::vector<int> split(n, -1);
+            split[0] = 0;
+            split[1] = 1;
+            InkPhotonRun::inject_rows(split, engine, rows_per_token, contexts, out);
+            bool r0 = true, r1 = true;
+            for (size_t w = 0; w < P; ++w) {
+                r0 = r0 && out[w] == ctx[w];
+                r1 = r1 && out[rows_per_token + w] == ctx2[w];
+            }
+            check(r0, "position 0 reads slot 0's context");
+            check(r1, "position 1 reads slot 1's context, and not slot 0's");
+            for (size_t i = 2; i < n; ++i) {
+                const std::vector<float> rest(out.begin() + i * rows_per_token,
+                                              out.begin() + (i + 1) * rows_per_token);
+                const std::vector<float> plain(engine.begin() + i * rows_per_token,
+                                               engine.begin() + (i + 1) * rows_per_token);
+                check(rest == plain, "the positions no slot owns keep the engine's own row");
+            }
+        }
     }
 
     if (g_fail == 0) {

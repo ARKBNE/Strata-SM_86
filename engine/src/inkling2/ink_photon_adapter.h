@@ -37,6 +37,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
@@ -322,6 +323,57 @@ public:
         last_why_ = "the context was rebuilt from " + std::to_string(nch) + " chunk(s) of latents into " +
                     std::to_string(take) + " row(s)";
         return ctx_;
+    }
+
+    /// The rows the base model continues a step from, at the position the owner decided (作業 3, **(b)** - the
+    /// token-embedding position, `docs/photon-context-hook.md` §1.3 and §6): one row per position of this step, taken
+    /// from the slot's context where the slot has one and from the row the engine looked up where it has not.
+    ///
+    /// **The rows are written out as the hierarchy produced them and are not re-normalised.**  §5.2 measured it on
+    /// `ref-q4`'s stored `expected.json`: `ctx` and `embedding_rms * ctx` are the same numbers to the last bit (rel_l2
+    /// exactly 0, which is only possible at `embedding_rms = 1` - and it is, `[1]` in that case's `shapes`), while a
+    /// second `rmsnorm` moves the rows by **8.670e-02 rel_l2**, three orders past condition C's tolerance.  The figure
+    /// is general only where `embedding_rms` says so, so the rule carries its own number and is not stated as a law:
+    /// a case whose `embedding_rms` is not 1 needs the same three figures again before the same claim is made for it.
+    ///
+    /// The first chunk has no context and takes the engine's own row: *"The first chunk has no preceding context. It
+    /// starts directly from the original token embeddings."* (`build/photon-ref/hiergen_model.h` 730-732), and
+    /// `apply_parent()` is skipped for it.  A slot with nothing pooled therefore gets `engine_rows` back, which is the
+    /// byte-identical path - the same rows the embed step wrote, in the same order.
+    ///
+    /// `slots[i]` is the slot position `i` of the step belongs to and `-1` a position no slot owns, which keeps the
+    /// engine's own row rather than being guessed at.  `contexts[s]` is that slot's context row - `rebuild()`'s own
+    /// output, which is `sc.prefix` values long and is copied and not pointed at, because `rebuild()` returns a
+    /// reference into a member the next call overwrites.  `out` is `engine_rows`' own length, so a caller that passes
+    /// `engine_rows` back in gets the untouched path.
+    ///
+    /// The copy takes the context's own length and not `rows_per_token`: a context shorter than a row writes its own
+    /// values at the start of the position and leaves the rest of that row as the lookup wrote it, which is what the
+    /// reference does (`apply_parent()` writes the `prefix` rows of a chunk, `hiergen_model.h` 728-736) and what a
+    /// `prefix` below the model's `width` has to do.  Measured in `ink_photon_adapter_test` item 10: the first value a
+    /// position holds is the context's and the first value past it is the engine's own.
+    ///
+    /// The loop is over the POSITIONS of the step, one per entry of `slots`, and every position of a slot reads that
+    /// slot's context - which is the call site's own shape (`ink_cpu_backend.cpp` 526-536 builds one context per
+    /// position and one slot id per position, and a batched step gives every token of a request the same context).
+    /// `slots` is walked as positions, not as slots: an earlier draft took `contexts.size()` as the loop bound, which
+    /// is one per SLOT, and a two-slot step of four positions then wrote slot 0's context into three of them and left
+    /// the fourth on the engine's own - the figure the test measured (`out[1] 1.010000` against `ctx 1.003057`).
+    static void inject_rows(const std::vector<int>& slots, const std::vector<float>& engine_rows,
+                            size_t rows_per_token, const std::vector<std::vector<float>>& contexts,
+                            std::vector<float>& out) {
+        out.assign(engine_rows.begin(), engine_rows.end());   // the plain path, row for row, and every row of it
+        if (rows_per_token == 0) return;
+        for (size_t i = 0; i < slots.size(); ++i) {
+            const size_t at = i * rows_per_token;
+            if (at + rows_per_token > out.size()) break;
+            const int s = slots[i];
+            if (s < 0 || static_cast<size_t>(s) >= contexts.size()) continue;   // no slot, or a slot with no context
+            const size_t have = contexts[static_cast<size_t>(s)].size();
+            if (have == 0 || have > rows_per_token) continue;      // nothing pooled, or a row of another width
+            const size_t take = std::min(have, out.size() - at);
+            std::memcpy(out.data() + at, contexts[static_cast<size_t>(s)].data(), take * sizeof(float));
+        }
     }
 
     /// The bookkeeping a report and the budget test read: how many positions were read into latents, how many chunks

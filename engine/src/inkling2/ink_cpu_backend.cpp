@@ -488,10 +488,6 @@ public:
             // 1..64 requests), so each token goes to its own slot's run and the rows are the ones this step produced -
             // `cur`, the `d_cur` above, read as produced and not re-derived.  A token of a slot that was never
             // allocated is dropped, which is the same answer `pool()` gives a call it refuses.
-            //
-            // The switch is the call site's (`ink_photon_geometry_ready()` does not ask it) and `photon_hierarchy_applied()`
-            // is still false, so this block runs while every other path stays byte-identical; the context is reported
-            // and not injected, which is 作業 3's step.
             std::vector<std::vector<uint64_t>> slot_ids(static_cast<size_t>(B));
             std::vector<std::vector<float>> slot_rows(static_cast<size_t>(B));
             for (int b = 0; b < B; ++b) {
@@ -517,9 +513,30 @@ public:
                 if (sl.photon_run.pool(ids.data(), ids.size(), rows.data(), static_cast<size_t>(D)))
                     sl.photon_run.rebuild();
             }
-            // Step 2 wires the path only: the context `ph.out.ctx` returns is read by the top-down decode of a later
-            // stage, so nothing of it reaches the tokens below.  `photon_hierarchy_applied()` is still false, which is
-            // what keeps this whole block off until that switch moves.
+
+            // 作業 3, the injection at position (b): the rows the model continues from are the hierarchy's `prefix`-long
+            // rows where a slot has one, and the embed step's own rows where it has not - the first chunk's case, and
+            // the reference's own (`build/photon-ref/hiergen_model.h` 730-732: *"The first chunk has no preceding
+            // context. It starts directly from the original token embeddings."*).  `cur` is written in place, so the
+            // rows below the visits read the context from this step on; a slot with nothing pooled keeps the row the
+            // lookup wrote, which is the byte-identical path and not a special case of it.
+            //
+            // The rows are NOT re-normalised - §5.2 measured a second `rmsnorm` at 8.670e-02 rel_l2 against condition
+            // C's 1e-5, and `ctx` and `embedding_rms * ctx` are bit-identical at `embedding_rms = 1`.
+            std::vector<std::vector<float>> contexts(static_cast<size_t>(slots_.size()));
+            std::vector<int> row_slot(static_cast<size_t>(B), -1);
+            for (int b = 0; b < B; ++b) {
+                const int s = batch.slot_ids[b];
+                if (s < 0 || s >= static_cast<int>(slots_.size()) || !slots_[s].allocated) continue;
+                row_slot[static_cast<size_t>(b)] = s;
+                contexts[static_cast<size_t>(s)] = slots_[static_cast<size_t>(s)].photon_run.ctx();
+            }
+            std::vector<float> injected;
+            InkPhotonRun::inject_rows(row_slot, cur, static_cast<size_t>(D), contexts, injected);
+            if (injected.size() == cur.size()) cur.swap(injected);
+            // `photon_hierarchy_applied()` is still false, which is what keeps `--photon off` - and every run without a
+            // sidecar - byte-identical: this whole block is behind `photon_sidecar_given_` and the switch is the
+            // call site's, 作業 7's flip being the one that moves it.
         }
 
         // Per-token log-position scaling tau

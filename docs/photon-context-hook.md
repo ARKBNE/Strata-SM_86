@@ -349,6 +349,45 @@ removes.  What the case says, and what step 3 has to follow:
 - **What this page changes:** nothing in `engine/`. It is a reading, and the reading is checked against named lines
   rather than against memory - the same rule the rest of the PHOTON docs follow.
 
+### 6.3 作業 3 on the CPU: the injection at (b), and what the tree's own figures say
+
+The position is (b) and the code that implements it is two edits, both behind `photon_sidecar_given_` in
+`engine/src/inkling2/ink_cpu_backend.cpp` 473-540, so `--photon off` and a run without a sidecar never reach either.
+
+- **The rows are handed over as the hierarchy produced them.** `InkPhotonRun::inject_rows()`
+  (`engine/src/inkling2/ink_photon_adapter.h` 328-371) copies the context's own length at each position's offset and
+  leaves every other value as the lookup wrote it.  §5.2's figure is the reason and it is carried in the doc comment:
+  a second `rmsnorm` moves the rows **8.670e-02 rel_l2** against condition C's 1e-5, and `ctx` against
+  `embedding_rms * ctx` is **0.000e+00** at `embedding_rms = 1`.
+- **The first chunk takes the engine's own row**, which is the reference's own rule
+  (`build/photon-ref/hiergen_model.h` 730-732, *"The first chunk has no preceding context. It starts directly from the
+  original token embeddings."*).  A slot with nothing pooled has an empty `ctx()`, which is not `rows_per_token` long,
+  and the row stays the embed step's own - the byte-identical path, not a special case of it.
+- **A position no slot owns keeps the engine's own row**, and so does a context of no length or of a length longer than
+  a row: the copy stops at the row's own end rather than writing past it.
+
+Two figures the CPU's own geometry forces, both measured in `ink_photon_adapter_test` item 10 rather than assumed:
+
+- **The context is `sc.prefix` values long and a row is `width` wide** - 16 against 2304 on the reference's
+  geometry - so the injected row is the context over the first `prefix` values and the engine's own row after them.
+  The first draft of the call site passed `rows_per_token` as the copy length and wrote 2304 values of a 16-long
+  context; the measured row was `out[0] 0.999339` (the context) with the rest of the row still the lookup's.  The copy
+  now takes `min(have, out.size() - at)`, and the test asserts both halves: `out[0..2]` are the context's
+  `1.003057 1.008223 1.011808` and `out[16..18]` are the engine's own `1.016000 1.017000 1.018000`.
+- **The loop is over the POSITIONS of the step, not over the slots.**  `slots` is one entry per position and
+  `contexts` one per slot, and the earlier draft bounded the loop by `contexts.size()`, so a two-slot step of four
+  positions wrote slot 0's context into three of them and left the fourth on the engine's own - measured at
+  `out[1] 1.010000` against `ctx 1.003057`.  That shape is the call site's own (`ink_cpu_backend.cpp` 526-536 builds
+  one context per position and one slot id per position), and it is what a batched step of one request looks like.
+
+Verified on the CPU (`build/photon-hier/scratch/cfg-cpu-ink`, 2026-12-16): `ink_photon_adapter_test` **0 failed**,
+`ink_photon_sidecar_handover_test` **0 failed**, `ink_batch_budget_test` **OK**, and
+`python tools/check_links.py` reporting 147 current pages with every local link resolving.
+
+The K/V half of the same event - `SlotKvPages::discard_after()` on every rollover, beside `InkPhotonRun::clear()` - is
+the next step of 作業 3 and is NOT wired yet: `discard_after()` exists and is tested (§6.2) and nothing in
+`ink_cpu_backend.cpp` calls it.
+
 ### 6.1 Does the reference drop the previous chunk's KV? Yes - and that decides Strata's KV management
 
 `build/photon-ref/hiergen_model.h`, `apply_parent(rollover)`, lines 657-714. The whole policy is this one branch:
