@@ -609,8 +609,13 @@ struct SlotKvPages {
     ///     the old row, which is the claim the budget test makes.
     ///
     /// `seq_len` is the length the next `store_*` appends at, which is why the caller's own sequence bookkeeping -
-    /// the short-conv state, `dspark_len`, the prompt checkpoint - has to move with it.  `CpuBackend::
-    /// discard_after()` (ink_cpu_backend.cpp) does that, and the reference does the same in `Session::step`.
+    /// the short-conv state, `dspark_len`, the prompt checkpoint - has to move with it.  The reference does the same
+    /// thing and it is one line: `Session::discard_after()` sets `position = first_rejected` beside the
+    /// `llama_memory_seq_rm` (`build/photon-ref/convert_unlock.cpp` 788-794), and `Session::attach()` - the only place
+    /// a position reaches the model - gives every appended row `{position, position, position, 0}` and then does
+    /// `++position` (918-924).  So the position restarts with the surviving prefix and does not continue from the
+    /// absolute length of the conversation, and a caller that moved only `seq_len` would leave the next token at the
+    /// position the dropped chunk reached.  `docs/photon-context-hook.md` §6.4 item 3 is that reading.
     int discard_after(int keep) {
         if (seq_len <= 0) return std::max(0, seq_len);
         const int kept = std::clamp(keep, 0, seq_len);

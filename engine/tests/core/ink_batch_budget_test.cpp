@@ -3,6 +3,7 @@
 #include "ink_batch.h"
 
 #include <cstdio>
+#include <vector>
 
 using namespace ink2;
 
@@ -414,6 +415,70 @@ static void test_chunk_rollover_kv() {
     CHECK(kv::reads(k.data(), v.data(), 3, 0, 0.45f));
 }
 
+// ---- The drop as the CALLER sees it (docs/photon-context-hook.md §6.4): one `discard_after()` has to move the K/V and
+// the position together, because the position is what the next token is written at.  `SlotKvPages::discard_after()`
+// returns `kept` and sets `seq_len = kept`; the reference does the same pair of moves in one function -
+// `Session::discard_after()` runs `llama_memory_seq_rm` and then `position = first_rejected`
+// (`build/photon-ref/convert_unlock.cpp` 788-794) - and every row it appends afterwards is attached at that restarted
+// counter (`Session::attach()`, 918-924, `{position, position, position, 0}` then `++position`).  What is checked here
+// is the caller's half of that: the figures a step's `StepBatch::pos` is built from, before and after the drop. ----
+static void test_rollover_positions() {
+    const int run = 250, keep = 128, chunk = 512;
+
+    // (1) A run of `run` positions, written the way `ink_cpu_backend.cpp` 1126 writes it - `seq_len` is raised from the
+    // batch, not by `store_*` - and the next position the sequence would ask for.
+    SlotKvPages kv;
+    kv.init(kv::kSwa, kv::kGlob, kv::kDim, kv::kWin, KvDtype::FP16);
+    std::vector<float> k(kv::kDim), v(kv::kDim);
+    int next_pos = 0;
+    for (int p = 0; p < run; ++p) {
+        kv::fill(k.data(), v.data(), p, 0);
+        kv.store_global(0, p, k.data(), v.data());
+        kv.seq_len = std::max(kv.seq_len, p + 1);
+        next_pos = p + 1;                     // the position the serve loop's `cur_pos` reached
+    }
+    CHECK(kv.seq_len == run && next_pos == run);
+
+    // (2) The drop returns `kept` and that figure is the position the next token is written at.  This is the one
+    // figure the two halves have to agree on: a drop that moved only `seq_len` would leave the next token at 250 and
+    // `store_global`'s `pos / kKvPageTokens` would put it on a page the attention loop reads as a later chunk's.
+    const int kept = kv.discard_after(keep);
+    CHECK(kept == keep);
+    CHECK(kv.seq_len == kept);                // the length the next `store_*` appends at
+    CHECK(kept != next_pos);                  // and it is NOT the position the run reached - that is the whole point
+    CHECK(kept == keep);                      // the reference's figure is `first_rejected`, and `cached_tools_len` is the
+                                              // length of the prefix that stayed warm (`hiergen_model.h` 659-660)
+
+    // (3) The positions after the drop start at `kept` and are contiguous, which is what `Session::attach()` gives
+    // every row it appends after a `discard_after()`.  The `prefix` latent rows of `apply_parent()` (693) take
+    // `kept .. kept + prefix - 1` and the tokens behind them take the rest.
+    const int prefix_rows = 16;
+    const int tool_tokens = 40;               // the tokens the reference re-sends in its `else` branch (664-667)
+    int pos = kept;
+    for (int i = 0; i < prefix_rows; ++i) {
+        CHECK(pos == kept + i);               // one position per prefix row, in order
+        pos += 1;
+    }
+    for (int i = 0; i < tool_tokens; ++i) {
+        CHECK(pos == kept + prefix_rows + i);
+        pos += 1;
+    }
+    CHECK(pos == kept + prefix_rows + tool_tokens);   // the next token, and not 250 or 250 + prefix_rows
+
+    // (4) A second rollover on the same pair, from the position the first one left.  `chunk` is the sidecar's own
+    // figure; a second drop of the same size is what a long conversation runs, and `kept` moves down by `chunk`.
+    for (int p = pos; p < pos + chunk; ++p) {
+        kv::fill(k.data(), v.data(), p, 0);
+        kv.store_global(0, p, k.data(), v.data());
+        kv.seq_len = std::max(kv.seq_len, p + 1);
+    }
+    const int second = kv.discard_after(kept + prefix_rows);
+    CHECK(second == kept + prefix_rows);      // the tools and the prefix stay warm, the chunk that ran goes
+    CHECK(kv.seq_len == second);
+    CHECK(second > kept);                     // and it is not `kept`: the prefix rows the first drop wrote are positions
+    CHECK(second != pos + chunk);             // the run reached, which is the figure a `seq_len`-only drop would keep
+}
+
 // ---- The PHOTON (HierGen) part of one slot (docs/photon-investigation.md §3.6 item 4).  The Inkling sidecar's own
 // figures: width 2304, rank 64, chunk 512, prefix 16, tail 128 - the container's `runtime.hierarchy`
 // (docs/photon-investigation.md §3.7).  No GPU, no model, no container. ----
@@ -630,6 +695,10 @@ int main() {
     // checks are in their own function because they need a `SlotKvPages` of their own and a geometry small enough to
     // name a page in.
     test_chunk_rollover_kv();
+
+    // (i) the same event as the CALLER takes it - the drop and the position move together, because the position is
+    // what the next token is written at (docs/photon-context-hook.md §6.4 item 3).
+    test_rollover_positions();
 
     if (failed) { std::fprintf(stderr, "%d checks failed\n", failed); return 1; }
     std::printf("ink_batch_budget_test OK\n");

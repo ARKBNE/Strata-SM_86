@@ -303,6 +303,94 @@ Recorded under "Questions for owner" as the answer to the position: the row is n
 (c)-at-`d_cur` remains the fallback if the embed position turns out to need an `InkBackend` change the CUDA Graph
 does not survive.
 
+### 5.1a The facts behind the position (b), token by token
+
+Written 2026-12-16 at the owner's request: *"位置 (b) を選んだ根拠を、`docs/photon-context-hook.md` に事実で書く"* -
+the numbers of 実験 4, what §5.2's 8.670e-02 compares, and whether the decision rule (the figure closest to
+`photon.embedding_rms` wins) actually lands on (b).  Every figure below was produced on 2026-12-16 and none of them is
+from memory.
+
+**The tokens.**  `build/photon-hier/scratch/exp4-rows20.py` read 20 fixed tokens, **ids 0-19**, from
+`Kiyo1130/Inkling2-mini-unlock-PHOTON`'s `base.gguf` - `token_embd.weight` `[2304, 201024]` `Q8_0` at offset
+492 125 184 and `token_embd_norm.weight` `[2304]` `F32` at offset 984 231 936 - over HTTP range.  Ids 0-19 are the
+first twenty rows of the vocabulary, not a sample: they are the twenty the range reader reaches first, and the reason
+they are the twenty is that a range read cannot choose them.  The whole table, as the script printed it:
+
+| id | `rms(token_embd[id])` | `rms(row * norm)` | `cos(row, norm)` | `rms(normalise(row) * norm)` |
+|---|---|---|---|---|
+| 0 | 0.02188744 | 0.02202608 | 0.034107 | 1.005286 |
+| 1 | 0.02189567 | 0.0254217 | −0.024325 | 1.159829 |
+| 2 | 0.02162991 | 0.0178797 | 0.039937 | 0.8257371 |
+| 3 | 0.02147287 | 0.01946062 | 0.006491 | 0.9053078 |
+| 4 | 0.02137831 | 0.01870459 | −0.016197 | 0.8739776 |
+| 5 | 0.0221518 | 0.01969388 | −0.002509 | 0.8881372 |
+| 6 | 0.02108429 | 0.01772252 | 0.007861 | 0.8396116 |
+| 7 | 0.02152578 | 0.02082466 | 0.019530 | 0.9663867 |
+| 8 | 0.02198119 | 0.01997 | −0.006774 | 0.9075655 |
+| 9 | 0.02149732 | 0.02039809 | 0.021205 | 0.9478419 |
+| 10 | 0.02205101 | 0.02051718 | 0.014003 | 0.9294861 |
+| 11 | 0.02135093 | 0.0190699 | 0.041199 | 0.8921868 |
+| 12 | 0.02153835 | 0.01858854 | 0.025398 | 0.8621151 |
+| 13 | 0.02177068 | 0.01968074 | −0.012154 | 0.90305 |
+| 14 | 0.0216285 | 0.01986926 | 0.023671 | 0.9176808 |
+| 15 | 0.0217087 | 0.01848298 | 0.009273 | 0.8505069 |
+| 16 | 0.02190381 | 0.01932793 | 0.035136 | 0.8814823 |
+| 17 | 0.02123827 | 0.02191582 | −0.002666 | 1.03076 |
+| 18 | 0.02160659 | 0.02271513 | −0.017254 | 1.050181 |
+| 19 | 0.02193109 | 0.02113292 | −0.008471 | 0.9626051 |
+
+Means and the target: `before` **0.02166163** (min 0.02108429, max 0.0221518), `after` **0.02017011** (min 0.01772252,
+max 0.0254217), `chain` **0.9299867** (min 0.8257371, max 1.159829), `photon.embedding_rms` **0.99690878**.  The three
+columns move together for every one of the 20 tokens - the norm is never the reason a row is 46× small, and it is never
+the reason a normalised row is 7% small - so the mean is not carrying a single outlier and the table is not a mean with
+a tail on it.
+
+**What the decision rule lands on, and it does not land on (b) by itself.**  The rule is "the figure closest to
+`photon.embedding_rms` wins".  Applied to the three figures the embed position could produce:
+
+| the row a position would produce | mean rms | distance from 0.99690878 | ratio |
+|---|---|---|---|
+| the raw Q8_0 lookup row | 0.02166163 | 0.97524715 | 0.0217288 |
+| that row with `token_embd_norm` applied | 0.02017011 | 0.97673867 | 0.0202327 |
+| the reference's own chain, `normalise(row) * norm` | 0.9299867 | **0.06692208** | **0.93287** |
+
+The two rows the embed step can produce are 46× and 49× below the target and are the two closest to each other; the
+reference's chain is within 7% of it.  So the rule picks the **row**, not the position: the injected row has to be a
+row that went through `normalise()` and `* norm` before it arrives.  That is a fact about the tensor, and it does not
+say which of (b) and (c) the tree puts it in.
+
+**What does say it is the channel, and where the rule stops.**  Two more figures are read off the same run and they are
+what carries the position:
+
+- `rms(token_embd_norm)` is **0.902066** - 2304 finite, 2302 positive, 1553 in `[0.5, 2.0]` - and `cos(row, norm)` is
+  between −0.024 and +0.041 for every token, so the norm vector is a per-column scaling and not a per-row scalar.
+  `mean(after) / mean(before)` is **0.931145**, i.e. applying the norm moves a row's RMS by 7%, which is the same 7%
+  that separates the chain (0.9299867) from the target (0.99690878).  `embedding_rms` is the scale of a **normed**
+  embedding row and nothing in the model's own tensors says the model re-norms one.
+- §1.3's "against the reference" was written before either measurement: the reference's rows arrive already normalised
+  (`condition()` 181 multiplies by `scale`, and the context row went through `rmsnorm` at `photon_hiergen.cpp` 289), so
+  a second RMSNorm with `embed_norm.weight` after them is a step the reference's chain does not have at that point.
+  §5.2 measures what that costs and it is not small.
+
+**Where the rule does not decide, and the honest statement of it.**  The decision rule compares an RMS against an RMS.
+Position (b) and position (c) both hand over **the same** `prefix`-long rows (§0's table: the same 16 rows for all
+three options); they differ in whether those rows are the last thing the position sees or whether something is written
+into them.  Neither figure above measures that difference, so the rule cannot settle (b) against (c) - and it does not
+claim to.  What the rule settles is the row, and the position is then decided by the reference's own wording rather
+than by a figure: `convert_unlock.cpp` 818-842 hands the rows to `llama_batch_ext_add_embd()`, which is the
+token-embedding channel, and §1.1's line 66-68 reads that as the position.  So:
+
+- **the row is decided by measurement** - normalised, `prefix` values long, handed over as the hierarchy produced them
+  and not re-normalised (§5.2);
+- **the position is (b) by the channel**, with **(c) at `d_cur`** as the fallback, and the figure that would move it is
+  実験 1 (does the embed position survive the CUDA Graph, `ink_runner.cuh` 7390-7418 and `graph_cache` at 3159) - the
+  card's measurement, not run, and already item 2.4 of the manual.
+
+That is the answer to the owner's third question, and it is written as an answer and not as a claim: **the rule applies
+to the row and not to the position, and the position follows the reference's channel.**  The residual uncertainty is
+named in one sentence so it can be closed by one measurement - if 実験 1 says the CUDA Graph does not survive the embed
+position, (c) at `d_cur` takes over with the same rows and the same rule.
+
 ### 5.2 Experiment 2 - is the injected row's RMSNorm the reference's?
 
 Run 2026-12-16 on the CPU, against B0's stored `expected.json` for `ref-q4` (2048 / 16 / 64 / 4 / 16, 320 tokens).
@@ -330,6 +418,18 @@ removes.  What the case says, and what step 3 has to follow:
 - The general rule this instance proves: whether a further normalisation is allowed is decided by the case's own
   `embedding_rms`, and for `embedding_rms = 1` the answer is "no, and the difference is visible".  A case whose
   `embedding_rms` is not 1 needs the same three figures again before the same claim is made for it.
+
+**What the 8.670e-02 is, exactly, because §5.1a leans on it.**  It is one comparison out of the three above:
+`summary.ctx` of `ref-q4`'s stored `expected.json` - two floats, `[1.09791167, -1.09193174]` - against the same two
+floats run through `photon_hiergen_ref.py`'s `rmsnorm` (eps 1e-6, over all `width` values, the way `hiergen()` does it
+at 289).  `rel_l2 = ‖a − b‖ / ‖b‖` and `max_abs = max |a − b|` over those two values, so 8.670e-02 with a `max_abs` of
+9.519e-02 is the whole row moving by 9.5%, and `rms(ctx)` 1.09492579 against `rms(rmsnorm(ctx))` 0.999999583 is the
+same 9.5% read as an RMS.  It is **not** a comparison of a context against a token row and **not** a comparison against
+`photon.embedding_rms` of the published container: `ref-q4`'s own `shapes.embedding_rms` is `[1]`, which is why the
+second line of the table is bit-identical.  The two measurements therefore answer two different questions - 実験 4 asks
+*what scale the injected row should carry*, 実験 2 asks *whether the row is normalised again on the way in* - and both
+are needed before the rule of §5.1a can be applied: the first says the row is a normed one, the second says the norm is
+applied once and not twice.
 
 ---
 
@@ -491,6 +591,111 @@ Verified: `ink_batch_budget_test` OK (`engine/tests/core/ink_batch_budget_test.c
 `photon_sidecar_test` all passing in the CPU configure `build/photon-hier/scratch/cfg-cpu-ink`. `photon_hiergen_test`
 reports `0 failed, 3 skipped` - the three reference folders are skipped because `photon_hiergen_ref.py` was invoked
 with a `gen` positional the current argparse does not take, which is pre-existing and not this change.
+
+### 6.4 What the drop leaves behind: the prefix rows, the positions, and the short-conv state
+
+Written 2026-12-16 **before** the code, at the owner's instruction - *"落とした後のプレフィックス行の処理と、
+トークン位置の扱い（RoPE の位置など）を、実装の前に docs に書く"*.  Everything below is read off a named line of the
+reference or of this tree; the last block is the one place where this tree has no counterpart and has to be built.
+
+**1. Does the reference's specification assume the KV drop?  Yes, and it is one branch, read from three places.**
+
+| what the reference does | the line |
+|---|---|
+| on a rollover, truncate to the static prefix and keep `[0, cached_tools_len)` warm | `hiergen_model.h` 659-660, `local.discard_after(cached_tools_len)` |
+| … or empty the whole session and re-send the tools | 661-668, `local.reset()` then `local.append(tools…)` |
+| the truncation itself is `llama_memory_seq_rm(…, 0, first_rejected, -1)` | `convert_unlock.cpp` 788-791 |
+| `truncate()` is the same call under another name, and the MTP loop uses it | `convert_unlock.cpp` 750-752; `hiergen_model.h` 936-946, `keep_pos = pos_before + accepted + 1` |
+
+So the drop is not a convenience the reference happens to perform: `apply_parent(true)` is on the path of every chunk
+after the first (called at 728, 783, 830 and 939), and both branches of its first `if` remove the previous chunk's
+tokens from the base session's KV memory.  **`SlotKvPages::discard_after()` beside `InkPhotonRun::clear()` on every
+rollover is therefore the counterpart of a stated rule and not an addition to one.**
+
+**2. What the prefix rows are, after a drop, and where they come from.**  `apply_parent()` after the truncation does
+this and in this order (657-714):
+
+1. `hierarchy.condition(coarse.hidden())` - **`prefix` rows of `width` floats**, built from the encoder session's
+   current hidden row (673).  The encoder is not truncated: `coarse` keeps every chunk's latents
+   (`coarse.step(summarize(…))` at 780 and 826), so the prefix of chunk *n+1* is built over chunk 1..*n*.  The base
+   session loses the tokens; the encoder loses nothing.
+2. A non-zero test over every row (`non_zero_prefix`, 674-678) - an all-zero prefix is **not** pre-filled and the
+   chunk then starts from the tokens alone.  This is the same rule this tree's `inject_rows()` already has: an empty
+   context keeps the engine's own row.
+3. `local.prefill_latents(prefix_latents, true, use_mtp)` (693), which appends each row with
+   `llama_batch_ext_add_embd(batch, 0, {state.data(), 1, state.size()})` (`convert_unlock.cpp` 832) and so raises the
+   session's position by `prefix`.  **The prefix rows are positions of the base model's sequence** - they are not a
+   side buffer - which is what makes step 4 below a position question and not a storage question.
+4. Then, as ordinary tokens, in this order: the turn prefix (698), the user header (700-702), the records `recall`
+   recovered (704-707), the instruction copy (708-711), and last the tokens still in flight
+   (`local.append(current…)` at 785, 832, 943).  `cached_tools_len` is the length of the part that stayed warm.
+
+On this tree the same four steps map to: `InkPhotonRun::rebuild()` (the `prefix` values), `inject_rows()` (the non-zero
+rule and the write), the K/V the next `forward_batch()` stores, and `StepBatch::pos` (the positions).  **The order is
+the reference's and is not reordered**: the context is rebuilt from the whole run's latents, then the rows are written
+where the lookup would have written, and only then does the step run.
+
+**3. The token positions after a drop - the RoPE question.**  The reference does **not** continue the position counter
+from where the dropped tokens were.  `Session::attach()` is the one place a position is given to the model
+(`convert_unlock.cpp` 918-924):
+
+```cpp
+    void attach(int index) {
+        // Match llama.cpp text positions for M-RoPE embeddings. Scalar inputs read only p[0].
+        const llama_pos p[4] = {position, position, position, 0};
+        require(index >= 0 && llama_batch_ext_set_pos(batch.get(), index, p),
+                "could not append input to the Inkling batch");
+        ++position;
+    }
+```
+
+and `position` is a session member (`llama_pos position = 0;`, 888) that three functions move:
+
+| function | what it does to `position` | the line |
+|---|---|---|
+| `reset()` | `position = 0` | `convert_unlock.cpp` 661-664 |
+| `attach()` | `++position`, one per row appended | 918-924 |
+| `discard_after(first_rejected)` | `position = first_rejected` | 788-794 |
+
+So the rule is: **the position restarts with the surviving prefix.**  After `discard_after(cached_tools_len)` the
+`prefix` latent rows are attached at `cached_tools_len … cached_tools_len + prefix - 1`, the tokens after them at
+`+ prefix` and on, and the next decode step reads the position from there.  The absolute length of the conversation
+does not enter: the reference's own sequence, as the model sees it, is `[0, keep)` plus what is appended from `keep`
+onwards, and a token that was at position 900 in the previous turn is at a position in the low hundreds after a
+rollover.  M-RoPE reads `p[0]`, `p[1]`, `p[2]` and only `p[3]` is 0, so all three text axes see the same restarted
+counter.
+
+What this tree has to do to match it, and the figure it has to move: `CpuSlot` has no independent position counter.
+The position of a token is `StepBatch::pos[b]` (`ink_batch.h` 797), written by the serve loop from
+`ActiveReq::cur_pos` (`ink_serve.h` 478, 1484, 1520, 1555) and raised there after every step (1248, 1253, 1375,
+1669); `SlotKvPages::seq_len` follows the batch, not the other way round
+(`ink_cpu_backend.cpp` 1126, `sl.kv.seq_len = std::max(sl.kv.seq_len, batch.pos[b] + 1)`).  **A drop that only moved
+`kv.seq_len` would leave the next token at the position the dropped chunk reached**, which is the reference's own
+counter being wrong by `chunk` on every rollover, and it would also make `store_swa`'s `pos % swa_win` and
+`store_global`'s `pos / kKvPageTokens` write rows the attention loop reads as belonging to the new chunk.  So the
+drop has to move three figures together - the K/V length, the position the loop reads next, and the hierarchy's own
+`positions_read()` - and `SlotKvPages::discard_after()` returning `kept`
+(`ink_batch.h` 614-677, `seq_len = kept; return kept;`) is the shape that makes that one call.
+
+**4. The one figure with no counterpart yet: the short-conv state.**  The K/V halves are addressed by position, so a
+drop of `[keep, seq_len)` is complete once `seq_len` moves.  `SlotShortConvState` is not: it is a 3-lag history of the
+last three K and V rows per visit (`ink_batch.h` 752-790, `load_3lag` / `store_3lag`, read at
+`ink_cpu_backend.cpp` 687-713), written in the order the tokens ran and addressed by nothing but that order.  After a
+drop, `h_tmp` still holds the third lag of the last token of the chunk that ended, and the next token's short-conv
+step (`shortconv4_step_f32`, 703) mixes it into its own K and V.  The reference does not have this state - a
+llama.cpp recurrent state is inside `llama_memory`, and `llama_memory_seq_rm` covers it - so **there is no reference
+line to copy**, and the honest reading is that the correct figure is the history as of position `keep - 1`.  Three
+answers are possible and they are not equivalent:
+
+| what the CPU does with `sconv` at a drop | what the next token's K/V is |
+|---|---|
+| leave it (what `kv.seq_len = keep_len` alone does today, `ink_cpu_backend.cpp` 416) | the last three rows of the dropped chunk - a history of tokens the model no longer has |
+| `sconv.reset()` (the `local.reset()` branch's counterpart, 662) | a cold history at position `keep`, which is what `local.reset()` produces for the tokens after the tools |
+| save the state at `keep` on every step and restore it on the drop | the history as of position `keep - 1`, the only one that matches a truncated memory |
+
+The third is the faithful one and it costs a snapshot per step; the second is what the reference's own `else` branch
+produces and is free.  **This is a question for the owner, not a fact**, and it is the only one: the K/V drop, the
+prefix rows and the positions are all settled by the lines above, and this one is not.
 
 ## 7. Who decides what, and what each decision was measured on
 
