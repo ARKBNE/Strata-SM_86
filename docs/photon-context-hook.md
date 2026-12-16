@@ -694,8 +694,99 @@ answers are possible and they are not equivalent:
 | save the state at `keep` on every step and restore it on the drop | the history as of position `keep - 1`, the only one that matches a truncated memory |
 
 The third is the faithful one and it costs a snapshot per step; the second is what the reference's own `else` branch
-produces and is free.  **This is a question for the owner, not a fact**, and it is the only one: the K/V drop, the
-prefix rows and the positions are all settled by the lines above, and this one is not.
+produces and is free.  **This was a question for the owner, not a fact**, and it is the only one: the K/V drop, the
+prefix rows and the positions are all settled by the lines above, and this one was not.  The owner's answer of
+2026-12-16 was to decide it by proxy - *"3（キープ位置のスナップショットに戻す）を第一候補とする … ただし実装前に、3
+つの選択肢について、CPU のテストで … ロールオーバー前後で、同じトークン列を続けたときの hidden / logits が、選択肢ご
+とにどれだけ異なるか"* - with the reference being *"KV を落とした後にプレフィックスから処理し直したときと同じ ShortConv
+の状態になる選択肢"*, and the rule: implement 3 if the measurement puts it closest, otherwise write the figures and
+the reason into "Questions for owner" and wait on that point only.
+
+*The measurement* - [`engine/tests/core/ink_shortconv_rollover_test.cpp`](../engine/tests/core/ink_shortconv_rollover_test.cpp),
+run 1152 positions, `keep = 640`, `chunk = 512`, a continuation of 24 positions, on all four call sites of
+`shortconv4_step_f32` and at the model's own widths (K / V at `kv_dim` 1024 with a `dynamic_taps` [8, 4], the two
+post-layer convs at `hidden` 2304 with none).  Every figure is the distance of the step's own output - the `out` of
+`shortconv4_step_f32`, which is what reaches `store_swa` / `store_global` and then the attention - from the
+reference's, over the whole continuation (`rel_l2 mean`) and at its largest single channel (`max`), with the first
+step - the one whose history the drop touched - printed beside it:
+
+```
+  --- K   kv_dim 1024, n_kv 8, dynamic taps ---
+  leave  rel_l2 mean 1.058e-02 max 3.736e-01  (first step 9.631e-02 / 2.881e-01)
+  reset  rel_l2 mean 4.833e-02 max 1.180e+00  (first step 5.694e-01 / 1.180e+00)
+  snapshot at keep  rel_l2 mean 0.000e+00 max 0.000e+00  (first step 0.000e+00 / 0.000e+00)
+  --- V   kv_dim 1024, n_kv 8, dynamic taps ---
+  leave  rel_l2 mean 1.054e-02 max 3.703e-01  (first step 9.621e-02 / 2.901e-01)
+  reset  rel_l2 mean 4.833e-02 max 1.183e+00  (first step 5.694e-01 / 1.183e+00)
+  snapshot at keep  rel_l2 mean 0.000e+00 max 0.000e+00  (first step 0.000e+00 / 0.000e+00)
+  --- attn hidden 2304, no taps ---
+  leave  rel_l2 mean 9.870e-03 max 3.312e-01  (first step 9.220e-02 / 2.972e-01)
+  reset  rel_l2 mean 4.402e-02 max 1.205e+00  (first step 5.240e-01 / 1.205e+00)
+  snapshot at keep  rel_l2 mean 0.000e+00 max 0.000e+00  (first step 0.000e+00 / 0.000e+00)
+  --- mlp  hidden 2304, no taps ---
+  leave  rel_l2 mean 9.870e-03 max 3.312e-01  (first step 9.220e-02 / 2.972e-01)
+  reset  rel_l2 mean 4.402e-02 max 1.205e+00  (first step 5.240e-01 / 1.205e+00)
+  snapshot at keep  rel_l2 mean 0.000e+00 max 0.000e+00  (first step 0.000e+00 / 0.000e+00)
+  the state: one channel 55296 B; the slot budget prices the four at 1916928 B; a ring of 9 is 17252352 B
+```
+
+Three things follow, and they are measurements of this tree and not readings of the reference.
+
+**The first candidate is the reference, exactly.**  Restoring the state as of position `keep - 1` puts the
+continuation at `0.000e+00` on every channel, at the first step and over all 24 of them.  The reference is not
+"close" to option 3 - it is option 3, bit for bit: a history whose last three rows are the ones the surviving prefix
+wrote is the history the model continues from, and `shortconv4_step_f32`'s `memmove` of rows 1..2 into 0..1
+(`inkling2_loop.cpp` 177-178) is what makes the rest of the continuation identical as well.  So the ordering the
+owner asked for is not a judgement call: **snapshot at keep (3) is closest, leave (1) is 1e-2 away on average and
+reset (2) is 5x further again.**
+
+**The other two are ordered the same way on all four channels.**  `leave` keeps the three rows of the chunk that
+ended, which is a history of tokens the model no longer has, and it costs about `1e-2` of relative distance over a
+24-position continuation - rising to `3.7e-01` on one channel of the first step.  `reset` throws the whole history
+away and costs five times that, `4.8e-02` on the K/V channels and `4.4e-02` on the two post-layer ones, with a single
+channel of the first step off by `1.2`.  The two cold readings differ from each other by a factor of five, so the
+choice between them is not marginal even though both are small: `leave` is the smaller error and `reset` is the
+larger one on every channel measured, and the gap does not depend on the channel's width or on whether the step
+takes dynamic taps.
+
+**What it costs, and what is already paid for it.**  Option 3 needs the state as of `keep - 1` at the moment of the
+drop, so it needs a snapshot per position - which is not a new mechanism on this tree:
+`snapshot_slot()` / `rollback_slot()` (`ink_cpu_backend.cpp` 401-430) already copy `sconv` into `sconv_snaps` and
+restore it by `keep_len - snap_seq_len`, and the per-position write already happens inside the four short-conv steps
+through `recording_snaps` (737-743, 750-756, 850-856, 1100-1106).  The prices the test prints are the slot's own:
+one slot's state is `1916928 B` - the figure `estimate_slot_bytes()` already counts (`ink_batch.h` 177-190,
+`sconv_bytes`) - and a ring of nine of them is `17252352 B`, which is what `sconv_snaps` of nine already is for the
+speculative path.  A rollover that also restores from that ring costs the copy of one state (`1916928 B`, 3.83 MB)
+per chunk and no new allocation, because the ring is sized at `alloc_slot()` and not per event.
+
+The consequence, stated once: **option 3 is implemented**, and §6.4 item 4's table keeps its third row as the reading
+the measurement chose.  What the measurement does NOT settle - and the docs say so wherever the figure is quoted - is
+the hidden row and the logits row: those need `trunk_f32_` and a model file, and this test measures the short-conv
+step's own output on four channels of the model's widths.  The ordering of the three is measured; that a hidden /
+logits figure would carry the same ordering is inference from the fact that all four channels feed the same
+`store_*` / attention path.
+
+*The implementation.*  [`ink_cpu_backend.cpp`](../engine/src/inkling2/ink_cpu_backend.cpp) `forward_batch()`'s
+rollover block takes the drop and the rollback as one event: `sl.kv.discard_after(cut)` and then
+`restore_shortconv_at_cut(sl, cut)`, which reads `sconv_snaps[cut - snap_seq_len]` - the entry
+`snapshot_slot()` / `recording_snaps` already keep, and the same read `rollback_slot()` makes at
+`keep_len - snap_seq_len` (401-430).  Three properties of that call, all of them the reason it is written this way:
+
+- **A slot with no snapshot is left alone, not reset.**  `recording_snaps` is what fills the ring, and it is armed by
+  `snapshot_slot()`, which the serve loop calls for the speculative path.  A slot that never took one has an empty
+  ring, and an empty ring reads as *leave* - the second-best answer - rather than as a zeroed history, which the
+  measurement puts 5x further from the reference than leaving it.  The same guard covers a `cut` further than the
+  ring's nine entries behind `snap_seq_len`, which the speculative ring was never sized for.
+- **The index is derived, not counted.**  `snap_seq_len` is the position the ring's index 0 belongs to and
+  `recording_snaps` writes index `st` from `st = pos - snap_seq_len + 1`, so the state as of position `p - 1` is at
+  `p - snap_seq_len`.  No second counter is introduced for it, which is the mistake the first version of the K/V edge
+  made (item 5 above: a counter has to count the thing the next reader acts on).
+- **`--photon off` reaches neither call.**  Both sit behind `photon_sidecar_given_`, as the K/V drop does.
+
+`photon_sconv_rolled_back_` counts the rollbacks so a run can say how many of them happened, beside
+`photon_rollovers_`.  Verified 2026-12-16: `ink_shortconv_rollover_test` **0 failed**, `ink_photon_adapter_test`
+**0 failed**, `ink_batch_budget_test` **OK**, `ink_photon_sidecar_handover_test` **0 failed**, in the CPU configure
+`build/photon-hier/scratch/cfg-cpu-ink`.
 
 **5. The call site, and what it measured.**  Written 2026-12-16 **after** items 1-4, at the owner's instruction -
 *"ロールオーバーごとに `SlotKvPages::discard_after()` を `InkPhotonRun::clear()` の隣で呼ぶ"*.  Two things had to be
@@ -732,12 +823,83 @@ read 0, and the positions after the drop run contiguously from `kept` for `prefi
 case (i) (`test_rollover_positions()`) checks the same arithmetic from the other side: `kept == keep`, `kv.seq_len ==
 kept`, `kept != next_pos`, and a second rollover whose `second` is neither `kept` nor `pos + chunk`.
 
-*What is still not moved.*  `ActiveReq::cur_pos` (`ink_serve.h` 478) is the serve loop's own counter and the call site
-does not reach it - `forward_batch()` is called with `batch.pos[]` already written from it (1484) and has nothing to
-write back.  Item 3 above is why that matters, and the place that can move it is 作業 4's: the generation loop has to
-take the position the sequence restarted at and push it into the next step, or the RoPE positions of the new chunk
-carry on from the dropped one.  `photon_rollovers_` on `CpuBackend` counts the drops so a run can say how many
-happened; the `SlotShortConvState` of item 4 is left as it stands until the owner answers.
+*What was still not moved, and 作業 4 moved it.*  `ActiveReq::cur_pos` (`ink_serve.h` 490-503) is the serve loop's own
+counter and the call site does not reach it - `forward_batch()` is called with `batch.pos[]` already written from it
+and has nothing to write back.  Item 3 above is why that matters: a chunk rollover leaves `kv.seq_len` at `kept`
+while `cur_pos` would carry on from the dropped chunk, so the RoPE positions of the new chunk run `chunk` ahead of the
+K/V rows they are computed against.  `photon_rollovers_` on `CpuBackend` counts the drops so a run can say how many
+happened.
+
+**6. 作業 4 on the CPU: the loop reads the position back instead of pushing it in.**  Written 2026-12-16, on the
+owner's instruction - *"作業 4（生成ループ、サーバーの run config のキー、`ActiveReq::cur_pos` を動かす側）"*.
+
+*The shape: a read-back, not a second counter.*  `forward_batch()` receives `batch.pos[]`, so no code inside it can
+move `cur_pos`; the only direction available is outwards.  `ActiveReq` therefore carries `last_pos` (`ink_serve.h`
+503), the position the LAST step ran at, and the serve loop fills it after every step from the slot itself:
+
+```cpp
+for (int s = 0; s < P; ++s) {                                   // ink_serve.h 1633-1638
+    if (!reqs[s].active) continue;
+    int seq_len = 0;
+    if (ink_photon_slot_seq_len(&backend, s, seq_len)) reqs[s].last_pos = seq_len;
+}
+```
+
+`ink_photon_slot_seq_len()` (`ink_backend.h` 351-364, `ink_cpu_backend.cpp` 1665-1675) is the third of the free
+functions over `InkBackend` the PHOTON path uses, after `ink_photon_set_sidecar()` and `ink_photon_report()`, for the
+same two reasons: the header's ABI does not move, and a backend with no PHOTON path answers `false` and changes
+nothing.  It returns the slot's own `SlotKvPages::seq_len` - the figure `discard_after()` set on the drop - or
+`false` for a slot that is absent, unallocated, or of another backend.  Reading it back rather than counting a
+correction keeps one number as the source, which is the rule item 5's first paragraph had to learn the hard way.
+
+*The loop over the slots and not over the batch.*  The first draft walked `batch.n_tokens`, which covers only the
+slots that produced a row in this step.  The prefill block needs the figure for a request whose last entry may not
+carry a slot id the loop can trust, so it asks every `reqs[s].active`, and `n_want` - the logit rows - is a subset.
+Two readers use the figure and both are written:
+
+| where | what it did | what it does now (`ink_serve.h`) |
+|---|---|---|
+| the prefill raise, 1644-1653 | `rq.cur_pos = rq.prefill_pos;` after `rq.prefill_pos += prefill_fed[s]` | `rq.cur_pos = (rq.last_pos >= 0) ? rq.last_pos : fed_to;`, and `++photon_repositions_` when the reading is behind what was fed |
+| the decode raise, 1706-1719 | `++rq.cur_pos;` before sampling | `++rq.cur_pos;` first, then `rq.cur_pos = rq.last_pos` when a reading exists |
+
+Both then clear `last_pos` back to `-1`, so a reader that missed a step cannot reuse the previous step's figure.
+`hit_len`'s `rq.cur_pos + 1 >= eff_max_ctx` (1734) and the prefill guard `rq.cur_pos >= eff_max_ctx` (1495) read the
+corrected number, which is what the K/V pages can actually hold.
+
+*Why `--photon off` is byte-identical, and not merely "unaffected".*  `last_pos` starts at `-1` in the member's own
+initialiser, `prepare_req` resets it with the rest of a request's state (1045), and `ink_photon_slot_seq_len()`
+answers `false` on a run with no container, so every run without a PHOTON sidecar keeps `-1` from start to finish and
+takes its own counter.  The shipped lines are `++rq.cur_pos` and `rq.cur_pos = rq.prefill_pos` - the same two lines as
+before the change - and `photon_repositions_` stays `0` rather than "unused".  That is the whole of the opt-in rule:
+no branch is added to the default path, and the counter proves it.
+
+*One line a PHOTON run prints.*  `photon_repositions_` (1167-1170) counts the corrections and the loop prints it once,
+the first time one happens (1773-1783): `[ink-serve] N chunk rollover(s) moved a request's position back onto the
+surviving prefix`.  `photon_repositions_noted_` is the "printed already" guard, so a long run does not repeat it.
+
+*The build, and the rule the C2248 taught.*  The first build of `strata-inkling` stopped on
+`C2248: 'ink2::anonymous-namespace'::CpuBackend::slots_': private` at `ink_cpu_backend.cpp` 1668-1669: the new free
+function reads `cpu.slots_` and is not a friend.  The class carries two `friend` declarations of exactly this shape
+already (1497-1505) and the fix is the third line of the same rule - a free function over `InkBackend` in `namespace
+ink2` has to be named with its `ink2::` qualifier inside the class, or the compiler cannot match the declaration to
+the friend it is granting.  With it, `cmake --build … --target strata-inkling --config Release` prints `BUILD_OK`,
+and `ink_main.cpp` includes `ink_serve.h` (line 20) and calls `run_serve_loop(cfg, mf, *backend)` (1629), so the code
+is on the shipped path of the binary rather than only compiled.
+
+*The server's run-config keys were already written, and 作業 4's half of that is a reading.*  `terminal/setup.py`'s
+`photon_engine_args()` (12281-12292) already emits `--native <base.gguf> --photon <container>`, or `--photon off`, and
+the `install_inkling2` block records `photon_container`, `photon_box`, `photon_base`, `photon_sidecar` and
+`photon_hierarchy` (14516-14525, 14558-14569) with the geometry and the sidecar's SHA-256.  No new key was needed and
+none was added: the rule §5 already states holds - *"the remaining keys are records, not flags"* - and only
+`strata-inkling` takes the flag, `ink_main.cpp` refusing an unknown option.  `terminal/serve/*.py` carries no `photon`
+text at all, which is the same fact from the other side and not a gap.
+
+Verified 2026-12-16 after these edits, in `build/photon-hier/scratch/cfg-cpu-ink`:
+`ink_shortconv_rollover_test` **0 failed**, `ink_photon_adapter_test` **0 failed**, `ink_batch_budget_test` **OK**,
+`ink_photon_sidecar_handover_test` **0 failed**, and `strata-inkling` builds.  The four tests cover the adapter, the
+short-conv roll-back and the budget arithmetic; none of them drives `run_serve_loop()`, so the read-back itself is
+**unconfirmed by a run** - it is compiled, on the path, and its shape is checked by reading, which is what the
+paragraphs above record.
 
 ## 7. Who decides what, and what each decision was measured on
 
