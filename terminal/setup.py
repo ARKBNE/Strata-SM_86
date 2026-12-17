@@ -16167,7 +16167,7 @@ def main() -> int:
                 "the run config records the container - what it is comes from its header, never from its name")
             if a.check:                                # --check reads the header and stops, as it does for every family
                 return photon_plan_only(a, a.model)
-            a._photon_source = a.model
+            a._photon_source = fmt.urls[0]             # the container's own download address, not the page it was found from
             a.model = None
         elif qwen4_family.external_repo(a.model):
             a.family = qwen4_family.FAMILY
@@ -16604,12 +16604,18 @@ def main() -> int:
         answer = ask("Which model?", [*map(str, range(1, len(allf) + 1)), url_slot],
                      str(allf.index(rec_fam) + 1), a.yes,
                      free=free_answer_at)               # a `.photon` address typed here is this screen's own answer, not a mistake
-        typed_photon = ((answer[4:] if answer.startswith("url:") else answer)
-                        if photon_container_url(answer) else None)
+        # ask() hands a typed URL on as "url:<address>": the address is what is read, never the marker in front of it
+        # (photon_container_url("url:https://...") is None, which sent every pasted PHOTON page to the Qwen4 route).
+        # A bare "url" answer asks for the address first, so both doors read the same address the same way.
+        typed = answer[4:] if answer.startswith("url:") else answer
+        if answer == "url":
+            typed = input("  Hugging Face page URL (or hf:owner/repo, #variant to pick one): ").strip()
+            answer = "url:" + typed if typed else "url"
+        typed_photon = typed if photon_container_url(typed) else None
         if typed_photon:                              # an address typed at the model question: read as one
             fmt = photon_format(model_ref(typed_photon), yes=a.yes)
             if fmt is not None:                       # a PHOTON container: it is the model
-                a._photon_source = typed_photon
+                a._photon_source = fmt.urls[0]        # the container's own download address, not the page it was found from
                 a.model = None
             elif answer == "url" or answer.startswith("url:"):
                 a.family = qwen4_family.FAMILY        # an external Qwen4 repository: the "url" answer, by another door
@@ -16621,9 +16627,7 @@ def main() -> int:
                 family = allf[allf.index(rec_fam)]
         elif answer == "url" or answer.startswith("url:"):
             a.family = qwen4_family.FAMILY            # main() already does this for a --model URL; the menu's answer needs the same
-            typed = (answer[4:] if answer.startswith("url:") else
-                     (answer if qwen4_family.external_repo(answer) else
-                      input("  Hugging Face page URL (or hf:owner/repo, #variant to pick one): ").strip()))
+            typed = answer[4:] if answer.startswith("url:") else ""
             if not typed:
                 say("  no address given: answering with the recommended build instead")
                 return install_qwen4(a, a.family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)

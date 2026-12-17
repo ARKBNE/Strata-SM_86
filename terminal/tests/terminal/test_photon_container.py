@@ -15,6 +15,7 @@ import struct
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -631,6 +632,12 @@ def _net(entries=_TREE, sums=_SUMS, status=200):
         if "/api/models/" in url:
             if status != 200:
                 raise urllib.error.HTTPError(url, status, "x", {}, None)
+            # the real tree API: `tree/<rev>/<a FILE>` is a 404 (only a folder is listed), so a test cannot pass by
+            # asking for a file the way the first version of `photon_format()` did (the owner's blob/ run, 2026-12-17)
+            tail = url.split("/tree/", 1)[1].split("/", 1)[1] if url.count("/tree/") and "/" in url.split("/tree/", 1)[1] else ""
+            tail = urllib.parse.unquote(tail).strip("/")
+            if tail and any(e.get("type") == "file" and e.get("path") == tail for e in entries):
+                raise urllib.error.HTTPError(url, 404, "Entry not found", {}, None)
             return _Listing(json.dumps(entries).encode("utf-8"))
         if url.endswith("/" + "SHA256SUMS"):
             return _Listing(sums if sums is not None else b"")
@@ -728,8 +735,7 @@ def _run_main(tmp_path, monkeypatch, argv, *, answer, ask_seen=None, install_see
     def recorded_photon(a, family, *rest, **kw):
         """The real `inkling_photon_install`: the container is read, the run is named after it and `a.model` becomes
         PHOTON_BUILD - and then the `install_inkling2` it hands over to, which is the one recorded above."""
-        src = (S.photon_container_url(getattr(a, "photon", None)) or S.photon_container_url(a.model)
-               or getattr(a, "_photon_source", None))
+        src = getattr(a, "_photon_source", None) or S.photon_container_url(a.model)   # as the real route reads it
         info = S.photon_read(src)
         if info["family"] != family:
             S.fail(f"the container is of {info['family']}, not {family}")
@@ -826,6 +832,15 @@ def _run_main(tmp_path, monkeypatch, argv, *, answer, ask_seen=None, install_see
     # a repository is answered with the container this test boxed, so a `--model <a repository page>` run reads it as
     # one PHOTON file; a path and a `resolve/` address need no listing at all (`photon_format()`'s local branch)
     def _fake_net(req, timeout=None):
+        # only the PHOTON repository holds a container; any other repository (the Qwen4 one a test types) holds GGUF
+        # shards, as the real file list says - the earlier fake answered every repository with a `.photon`, which only
+        # passed while the model question never read a typed address (the owner's --update run, 2026-12-17)
+        url = req.full_url
+        if "/api/models/" in url and "/" + _REPO + "/" not in url:
+            return _Listing(json.dumps([{"type": "file", "path": "model-00001-of-00002.gguf", "size": 4096,
+                                         "lfs": {"oid": "6" * 64, "size": 4096}}]).encode("utf-8"))
+        if "/api/models/" not in url:
+            return _Listing(b"")                       # a SHA256SUMS or a header read: nothing to say here
         return _Listing(json.dumps([{"type": "file", "path": "Inkling2-mini-unlock-PHOTON.photon",
                                      "size": len(raw),
                                      "lfs": {"oid": "5" * 64, "size": len(raw)}}]).encode("utf-8"))
@@ -1288,3 +1303,46 @@ def test_photon_containers_orders_by_name_and_not_by_size(monkeypatch):
     assert S.photon_single_file(files) is None                       # two of them: not the single-file format
     assert S.photon_single_file([files[1]]).name == "photon-single"
     assert S.photon_single_file([files[2]]) is None
+
+
+def test_a_blob_address_is_read_from_its_folder_list_not_from_the_file(monkeypatch):
+    """The tree API answers 404 for a file, so a `blob/` address of the container is found in the list of the folder
+    it sits in, and the SHA256SUMS beside it is read too (the owner's blob/ run of 2026-12-17)."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+
+    seen = _listing(monkeypatch)
+    page = "https://huggingface.co/" + _REPO
+    fmt = S.photon_format(S.model_ref(page + "/blob/main/Inkling2-mini-unlock-PHOTON.photon"))
+    assert fmt is not None, seen
+    assert fmt.urls == (f"{page}/resolve/main/Inkling2-mini-unlock-PHOTON.photon",), fmt.urls
+    assert fmt.sums, "the SHA256SUMS beside the file is read from the same folder list"
+    assert not any(u.endswith("/tree/main/Inkling2-mini-unlock-PHOTON.photon") for u in seen), seen
+
+
+def test_a_repository_page_at_the_model_question_takes_the_photon_route(tmp_path, monkeypatch):
+    """The page URL pasted at the model question (ask() hands it on as "url:<address>") is read as an address and
+    its container is the model: the owner's run after --update went to the Qwen4 route because the "url:" marker was
+    read as part of the address.  The route is handed the container's own download address, not the page."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+    install_seen: list = []
+    handed: list = []
+
+    def stub_install(a, family, *rest, **kw):
+        handed.append((a.model, family))
+        install_seen.append(("install_inkling2", (a, family)))
+        return 0
+
+    _boxed(tmp_path, monkeypatch, "Inkling2-mini-unlock-PHOTON.photon", header=published_header(), data=False)
+    monkeypatch.setattr(S, "_PHOTON_REF_CACHE", {})
+    page = "https://huggingface.co/" + _REPO
+    code, out = _run_main(tmp_path, monkeypatch, ["setup.py"], answer=page,      # as typed; ask() makes it "url:<page>"
+                          install_seen=install_seen, extra={"install_inkling2": stub_install})
+    assert code == 0, out[-3000:]
+    assert [name for name, _ in install_seen] == ["inkling_photon_install", "install_inkling2"], install_seen
+    assert "install_qwen4" not in [name for name, _ in install_seen]
+    assert handed == [(S.PHOTON_BUILD, "inkling-2-mini")], handed
+    assert S._PHOTON["box"] == "Inkling2-mini-unlock-PHOTON.photon", S._PHOTON.get("box")
