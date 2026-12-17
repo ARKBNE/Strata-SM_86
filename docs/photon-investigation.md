@@ -714,7 +714,7 @@ supported-model routes and report only (§3.5.5). What follows is the work on In
     `--native <base.gguf> --photon <container>` (`photon_engine_args()`). The container IS the model for the run, so
     no pinned build list changes; `--check` reads the header only and a `--gguf-dir` of the person's own files gets
     `--photon off` with a warning, because the engine opens a file and not an address. Reachable from the command
-    line (`--photon FILE_OR_URL --family inkling-2-mini`) and from the model question: a `.photon` address or a path
+    line (`--model <a PHOTON container>`; the earlier `--photon FILE_OR_URL` is retired) and from the model question: a `.photon` address or a path
     typed at `"Which model? [1]:"` is read through the same code (`setup.py`'s `free_answer_at` /
     `photon_container_url`, `main()`'s `_photon_source` block), and so is the non-interactive `--model <URL>`.
     Which families may be installed from a container is one list (`setup.py`'s `PHOTON_ROUTE_FAMILIES`), so a new

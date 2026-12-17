@@ -13,6 +13,8 @@ import io
 import json
 import struct
 import sys
+import tempfile
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -304,7 +306,7 @@ def test_the_alignment_matches_the_cpp_reader():
 
 
 def _install_run(tmp_path, monkeypatch, *, asked_vision="no", engine=None):
-    """Drive `install_inkling2` the way `--photon FILE --family inkling-2-mini` does, with every step that needs a
+    """Drive `install_inkling2` the way `--model FILE` of a PHOTON container does, with every step that needs a
     PC, an engine or the network stubbed: returns (the run's args object, {"cfg": the config it wrote}).
 
     `asked_vision` is what the run was asked for (`--vision yes|no|gpu|cpu`): the default run is a `--vision no`, and
@@ -439,7 +441,7 @@ def _plain_fetch(info: dict, folder: Path) -> dict:
 
 
 def test_a_photon_run_config_names_the_container_and_its_base(tmp_path, monkeypatch):
-    """`--photon FILE --family inkling-2-mini`: the run config's `--native` is the container's own base.gguf, the
+    """`--model FILE` of a PHOTON container: the run config's `--native` is the container's own base.gguf, the
     container and the sidecar are recorded beside it, and the switch is a setting of the config and not an argument
     (owner, 2026-12-16, item 1) - decision (i), §3.5.4."""
     if str(ROOT) not in sys.path:
@@ -598,6 +600,75 @@ def test_the_build_entry_carries_the_container_owns_size():
 
 URL = "https://huggingface.co/Kiyo1130/Inkling2-mini-unlock-PHOTON/resolve/main/Inkling2-mini-unlock-PHOTON.photon"
 
+#: The real repository, as the tree API answers it: one container, a sums file, a README and the gitattributes.
+_REPO = "Kiyo1130/Inkling2-mini-unlock-PHOTON"
+_TREE = [
+    {"type": "file", "path": "Inkling2-mini-unlock-PHOTON.photon", "size": 17643048960,
+     "lfs": {"oid": "5" * 64, "size": 17643048960}},
+    {"type": "file", "path": "SHA256SUMS", "size": 101},
+    {"type": "file", "path": "README.md", "size": 2048},
+    {"type": "file", "path": ".gitattributes", "size": 512},
+]
+_SUMS = ("5" * 64 + "  Inkling2-mini-unlock-PHOTON.photon\n").encode("utf-8")
+
+
+class _Listing(io.BytesIO):
+    """A body with the one thing `urlopen`'s answer has and `io.BytesIO` does not: `info()`, for `read_header()`'s
+    `Content-Length` of a `blob/` address (setup.py 1119-1121)."""
+
+    def info(self):
+        return {"Content-Length": "0"}
+
+
+def _net(entries=_TREE, sums=_SUMS, status=200):
+    """`setup.netpolicy.urlopen` as a fake: the tree API and the `resolve/` addresses of `entries` / `sums`.
+
+    The shape `tools/test_setup_model_pins.py` patches with: `netpolicy.urlopen(req, timeout=...)` returns a
+    file-like object and `setup._open_net` is the only thing that opens.  A `resolve/` address of a `.photon` is
+    answered by the published container, so a `photon_read()` on it goes on to the header as it does on the net."""
+    def urlopen(req, timeout=None):
+        url = req.full_url
+        if "/api/models/" in url:
+            if status != 200:
+                raise urllib.error.HTTPError(url, status, "x", {}, None)
+            return _Listing(json.dumps(entries).encode("utf-8"))
+        if url.endswith("/" + "SHA256SUMS"):
+            return _Listing(sums if sums is not None else b"")
+        return _Listing(written(published_header(), b"B" * 4096 + b"H" * 8192))
+    return urlopen
+
+
+def _listing(monkeypatch, entries=_TREE, sums=_SUMS, status=200):
+    """Patch `netpolicy.urlopen` with `_net(...)`, clear this run's file-list cache and return the seen addresses."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+
+    seen: list = []
+
+    def urlopen(req, timeout=None):
+        seen.append(req.full_url)
+        return _net(entries, sums, status)(req, timeout=timeout)
+
+    monkeypatch.setattr(S.netpolicy, "urlopen", urlopen)
+    monkeypatch.setattr(S, "_PHOTON_REF_CACHE", {})
+    monkeypatch.setattr(S, "_PHOTON_YES", False)
+    return seen
+
+
+def _boxed_box(tmp_path, monkeypatch, name="Inkling2-mini-unlock-PHOTON.photon", header=None):
+    """A `.photon` on the disk with `header` (the published one by default) - the local-branch tests' container,
+    read wherever an address is read (the same stubbing `_boxed` does for the routing tests)."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+
+    box = Path(tmp_path) / name
+    box.write_bytes(written(header or published_header(), b"B" * 4096 + b"H" * 8192))
+    monkeypatch.setattr(pc, "read_header", _reader_for(_header_for(Path(tmp_path))))
+    monkeypatch.setattr(S.photon_container, "read_header", _reader_for(_header_for(Path(tmp_path))))
+    return box
+
 
 def _box(tmp_path):
     """A `.photon` on the disk with the published header and the two members the tests use."""
@@ -680,6 +751,7 @@ def _run_main(tmp_path, monkeypatch, argv, *, answer, ask_seen=None, install_see
 
     for name, fn in (("install_inkling2", recorded_inner), ("inkling_photon_install", recorded_photon)):
         monkeypatch.setattr(S, name, fn)
+
     for name in ("check_shards",):                   # the stubs write plain files: the shard check, the size reads,
         monkeypatch.setattr(S, name, lambda *rest, **kw: None)     # the pack's own tool and the engine build are a
     monkeypatch.setattr(S, "verify_sha256", lambda s, *rest, own=False: None)   # test of a route, not of a download,
@@ -751,7 +823,15 @@ def _run_main(tmp_path, monkeypatch, argv, *, answer, ask_seen=None, install_see
     for name, fn in (extra or {}).items():            # a test's own stub, last so it wins
         monkeypatch.setattr(S, name, fn)
     out = io.StringIO()
-    with contextlib.redirect_stdout(out), mock.patch.object(sys, "argv", list(argv)):
+    # a repository is answered with the container this test boxed, so a `--model <a repository page>` run reads it as
+    # one PHOTON file; a path and a `resolve/` address need no listing at all (`photon_format()`'s local branch)
+    def _fake_net(req, timeout=None):
+        return _Listing(json.dumps([{"type": "file", "path": "Inkling2-mini-unlock-PHOTON.photon",
+                                     "size": len(raw),
+                                     "lfs": {"oid": "5" * 64, "size": len(raw)}}]).encode("utf-8"))
+
+    with contextlib.redirect_stdout(out), mock.patch.object(sys, "argv", list(argv)), \
+            mock.patch.object(S.netpolicy, "urlopen", _fake_net):
         code = S.main()
     return code, out.getvalue()
 
@@ -906,15 +986,37 @@ def test_a_photon_at_the_model_question_of_a_run_that_is_not_asked_still_goes_to
 
 
 def test_a_photon_check_reads_the_header_and_stops(tmp_path, monkeypatch):
-    """`--photon FILE --check` and `--photon FILE` on its own are the plan: the members are named, nothing is
-    installed, nothing is downloaded."""
+    """`--model FILE --check` of a PHOTON container is the plan: the members are named, nothing is installed, nothing
+    is downloaded (owner, 2026-12-17: --model is the one door; --photon is retired)."""
     install_seen: list = []
     box = _box(tmp_path)
-    code, out = _run_main(tmp_path, monkeypatch, ["setup.py", "--photon", str(box), "--check"],
+    code, out = _run_main(tmp_path, monkeypatch, ["setup.py", "--model", str(box), "--check"],
                           answer="1", install_seen=install_seen)
     assert code == 0, out
     assert install_seen == [], "a plan installs nothing"
     assert "nothing was downloaded" in out and "hierarchy.gguf" in out, out
+
+
+def test_the_retired_photon_option_names_model_and_stops(tmp_path, monkeypatch):
+    """`--photon` is retired (owner, 2026-12-17): it is never taken as `--model` silently - one line names the
+    `--model` that does it, with the very value typed, the run stops with exit 2, and nothing is read or installed."""
+    install_seen: list = []
+    box = _box(tmp_path)
+    with pytest.raises(SystemExit) as raised:
+        _run_main(tmp_path, monkeypatch, ["setup.py", "--photon", str(box), "--check"],
+                  answer="1", install_seen=install_seen)
+    assert raised.value.code == 2
+    assert install_seen == [], install_seen
+
+
+def test_the_retired_photon_option_is_not_in_the_help():
+    """The help names --model for a PHOTON model and says nothing of --photon."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+    src = Path(S.__file__).read_text(encoding="utf-8")
+    at = src.index('ap.add_argument("--photon"')
+    assert "help=argparse.SUPPRESS" in src[at:at + 200]
 
 
 def _other_family_header() -> dict:
@@ -952,3 +1054,237 @@ def test_a_container_of_another_family_at_model_is_named_too(tmp_path, monkeypat
         assert code == 0, out                      # it does not stop before the question: the run reaches the routing
     assert raised.value.code == 1
     assert install_seen == [], install_seen
+
+
+# ---- stages A-D: a `--model` that is a Hugging Face repository (no network: `_net` is faked) ----
+
+def test_a_repository_page_is_read_as_one_container(monkeypatch):
+    """Stage A + C: the repository page of the real model - one `.photon`, a `SHA256SUMS`, a README and a
+    `.gitattributes` - is one PHOTON container at its own `resolve/` address, of the size and the SHA-256 the
+    repository declares, with the sums line that names it."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+
+    seen = _listing(monkeypatch)
+    fmt = S.photon_format(S.model_ref("https://huggingface.co/" + _REPO))
+    assert fmt is not None
+    assert fmt.urls == (f"https://huggingface.co/{_REPO}/resolve/main/Inkling2-mini-unlock-PHOTON.photon",), fmt.urls
+    assert fmt.size == 17643048960 and fmt.sha256 == "5" * 64
+    assert (fmt.sums[0][1], fmt.sums[0][0]) == ("Inkling2-mini-unlock-PHOTON.photon", "5" * 64), fmt.sums
+    assert any(u.endswith("/api/models/" + _REPO + "/tree/main") for u in seen), seen
+
+
+def test_a_tree_blob_resolve_address_and_hf_all_name_the_same_container(monkeypatch):
+    """Stage A: a `tree/`, a `blob/` and a `resolve/` address (a `?download=true` one included), `hf:<o>/<r>` and
+    `ms:<o>/<r>` all name the repository and the container it holds: `model_ref()` keeps what the address says (a
+    `tree/` page is the repository, a `blob/` / `resolve/` address the file inside it) and `photon_format()` reads
+    them to the same `PhotonFormat`, one `resolve/` address and nothing else.  A `#<path>` keeps the path."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+
+    _listing(monkeypatch)
+    page = "https://huggingface.co/" + _REPO
+    file = "Inkling2-mini-unlock-PHOTON.photon"
+    same = [(r.endpoint, r.repo, r.revision, r.path)
+            for r in (S.model_ref(page + "/blob/main/" + file), S.model_ref(page + "/resolve/main/" + file),
+                      S.model_ref(page + "/resolve/main/" + file + "?download=true"))]
+    assert same == [("https://huggingface.co", _REPO, "main", file)] * 3, same
+    assert S.model_ref("hf:" + _REPO).repo == _REPO and S.model_ref("ms:" + _REPO).repo == _REPO
+    assert S.model_ref(page + "/tree/main").path is None               # a `tree/` page is the repository itself
+    assert S.model_ref("hf:" + _REPO + "#" + file).variant == file
+    assert S.model_ref("hf:" + _REPO + "#" + file).path == file
+    assert S.photon_container_url(page + "/resolve/main/" + file + "?download=true") == \
+        f"https://huggingface.co/{_REPO}/resolve/main/{file}"
+    fmts = [S.photon_format(S.model_ref(a)) for a in
+            (page + "/blob/main/" + file, page + "/resolve/main/" + file,
+             page + "/resolve/main/" + file + "?download=true", "hf:" + _REPO, "ms:" + _REPO)]
+    assert all(f is not None and f.urls == (f"https://huggingface.co/{_REPO}/resolve/main/{file}",) for f in fmts), fmts
+    assert all(f.ref is not None for f in fmts), fmts
+
+
+def test_hf_endpoint_is_the_host_of_a_page_url_and_of_hf(monkeypatch):
+    """Stage A: `HF_ENDPOINT` is the mirror rule the rest of setup follows, so a page URL typed as `hf.co/...` and
+    `hf:` both take the configured endpoint - and a URL of another host keeps that host."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+
+    _listing(monkeypatch)
+    monkeypatch.setenv("HF_ENDPOINT", "https://hf-mirror.com")
+    assert S.model_ref("https://huggingface.co/" + _REPO).endpoint == "https://hf-mirror.com"
+    assert S.model_ref("https://hf.co/" + _REPO).endpoint == "https://hf-mirror.com"
+    assert S.model_ref("hf:" + _REPO).endpoint == "https://hf-mirror.com"
+    assert S.model_ref("https://example.com/" + _REPO).endpoint == "example.com"     # another host keeps its own host name
+    assert S.model_ref("https://example.com/" + _REPO).path is None
+
+
+def test_a_path_on_this_pc_is_a_container_of_its_own(tmp_path, monkeypatch):
+    """Stage A + D: a `.photon` on the disk needs no repository and no file list: the local branch answers, and a
+    `file://` URL is the same file read the same way.  Nothing is opened."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+
+    seen = _listing(monkeypatch)
+    box = _boxed_box(tmp_path, monkeypatch)
+    fmt = S.photon_format(S.model_ref(str(box)))
+    assert fmt is not None and fmt.urls == (str(box),) and fmt.size == box.stat().st_size
+    assert seen == [], seen
+    assert S.photon_container_url(str(box)) == str(box)
+    assert S.photon_container_url(box.as_uri()) == box.as_uri()
+
+
+def test_a_repository_without_a_container_is_the_external_one(monkeypatch):
+    """Stage C: a repository with no `.photon` in it is `None` - `main()`'s cue that it is the external Qwen4
+    repository it already was (no stop, no PHOTON route)."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+
+    _listing(monkeypatch, entries=[{"type": "file", "path": "shard1.gguf", "size": 11868602656, "lfs": {"oid": "a" * 64, "size": 11868602656}},
+                                   {"type": "file", "path": "mmproj.gguf", "size": 902822144, "lfs": {"oid": "c" * 64, "size": 902822144}}])
+    assert S.photon_format(S.model_ref("https://huggingface.co/" + _REPO)) is None
+
+
+def test_a_folder_of_a_repository_reads_its_own_level(monkeypatch):
+    """Stage C: a `#<folder>/<file>` and a folder address are read as one level of the repository - never
+    recursive, and one of several `.photon` files is picked by the path that was named."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+
+    _listing(monkeypatch, entries=[{"type": "directory", "path": "packs/"},
+                                   {"type": "file", "path": "packs/a.photon", "size": 100, "lfs": {"oid": "a" * 64, "size": 100}},
+                                   {"type": "file", "path": "packs/b.photon", "size": 200, "lfs": {"oid": "b" * 64, "size": 200}}],
+             sums=None)
+    fmt = S.photon_format(S.model_ref("hf:" + _REPO + "#packs/b.photon"))
+    assert fmt is not None and fmt.urls == (f"https://huggingface.co/{_REPO}/resolve/main/packs/b.photon",), fmt.urls
+
+
+def test_a_folder_with_several_containers_names_them_and_yes_stops(monkeypatch, capsys):
+    """Stage C + the owner's rule: two `.photon` in one folder are named (name, size, sha256) and a `--yes` run is
+    told and stops with exit 2 - it never picks the first one."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+
+    _listing(monkeypatch, entries=[{"type": "directory", "path": "packs/"},
+                                   {"type": "file", "path": "packs/a.photon", "size": 100, "lfs": {"oid": "a" * 64, "size": 100}},
+                                   {"type": "file", "path": "packs/b.photon", "size": 200, "lfs": {"oid": "b" * 64, "size": 200}}],
+             sums=None)
+    ref = S.model_ref("https://huggingface.co/" + _REPO + "/tree/main/packs")
+    with pytest.raises(SystemExit) as raised:
+        S.photon_format(ref, yes=True)
+    assert raised.value.code == 2
+    out = capsys.readouterr().out
+    assert "packs/a.photon" in out and "packs/b.photon" in out and "2 PHOTON containers" in out
+
+
+def test_a_folder_without_a_container_stops(monkeypatch, capsys):
+    """Stage C: a folder that holds no `.photon` at all is named and stopped - a folder was asked for, and it is not
+    the external repository route."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+
+    _listing(monkeypatch, entries=[{"type": "directory", "path": "packs/"},
+                                   {"type": "file", "path": "packs/model.gguf", "size": 10, "lfs": {"oid": "a" * 64, "size": 10}}],
+             sums=None)
+    with pytest.raises(SystemExit) as raised:
+        S.photon_format(S.model_ref("https://huggingface.co/" + _REPO + "/tree/main/packs"))
+    assert raised.value.code == 1
+    assert "holds no .photon file" in capsys.readouterr().out
+
+
+def test_a_named_file_that_is_not_a_container_is_none(monkeypatch):
+    """Stage C: a `#<path>` on a file that is not a `.photon` is not a container and not the Qwen4 route: `None`, so
+    the caller says what the address is."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+
+    _listing(monkeypatch, entries=[{"type": "file", "path": "README.md", "size": 10},
+                                   {"type": "file", "path": "SHA256SUMS", "size": 101}], sums=None)
+    assert S.photon_format(S.model_ref("hf:" + _REPO + "#README.md")) is None
+
+
+def test_a_private_repository_says_so_in_one_line(monkeypatch, capsys):
+    """Stage B + the owner's rule: a 401 / 403 is a repository that is not public - one plain line, no token value
+    anywhere, and `None` (the caller goes on as the external repository it is)."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+
+    _listing(monkeypatch, status=403)
+    assert S.photon_format(S.model_ref("https://huggingface.co/" + _REPO)) is None
+    out = capsys.readouterr().out
+    assert "private or gated (HTTP 403)" in out and "HF_TOKEN" in out
+    assert "hf_" not in out and "token=" not in out.lower()
+
+
+def test_a_repository_that_is_not_there_is_named(monkeypatch, capsys):
+    """Stage B: a 404 is a repository (or a revision) that is not there - one plain line naming the revision."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+
+    _listing(monkeypatch, status=404)
+    assert S.photon_format(S.model_ref("https://huggingface.co/" + _REPO)) is None
+    assert "no repository at revision main" in capsys.readouterr().out
+
+
+def test_a_repository_without_sums_is_checked_against_the_header(monkeypatch, capsys):
+    """Stage D: no `SHA256SUMS` in the repository is not a failure and is said once: the container is checked
+    against the SHA-256 the header declares (the members' own hashes)."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+
+    _listing(monkeypatch, sums=None)
+    fmt = S.photon_format(S.model_ref("https://huggingface.co/" + _REPO))
+    assert fmt is not None and fmt.sums == ()
+    _boxed_box(Path(tempfile.mkdtemp(prefix="strata-photon-sums-")), monkeypatch)
+    S.photon_read(f"https://huggingface.co/{_REPO}/resolve/main/Inkling2-mini-unlock-PHOTON.photon")
+    assert "SHA256SUMS: the repository names none" in capsys.readouterr().out
+
+
+def test_a_repository_with_sums_is_checked_whole_after_the_download(tmp_path, monkeypatch):
+    """Stage D: a repository that publishes a `SHA256SUMS` has its container hashed against that line before any
+    member is cut out of it - through `verify_sha256()`, so the 17.6 GB hash shows progress and is skipped when it is
+    already whole (the finish mark).  No line for the file, and no format at all, hash nothing."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+
+    _listing(monkeypatch)
+    checked: list = []
+    monkeypatch.setattr(S, "verify_sha256", lambda path, size, sha, **kw: checked.append((str(path), size, sha)))
+    box = tmp_path / "Inkling2-mini-unlock-PHOTON.photon"
+    box.write_bytes(b"B" * 64)
+    fmt = S.photon_format(S.model_ref("https://huggingface.co/" + _REPO))
+    assert fmt is not None
+    S.photon_verify_box({"format": fmt}, box, 17643048960)
+    assert checked == [(str(box), 17643048960, "5" * 64)], checked
+    checked.clear()
+    S.photon_verify_box({"format": fmt}, tmp_path / "other.photon", 10)
+    assert checked == [], checked
+    checked.clear()
+    S.photon_verify_box({"format": None}, box, 10)
+    assert checked == [], checked
+
+
+def test_photon_containers_orders_by_name_and_not_by_size(monkeypatch):
+    """Stage C: `photon_containers()` is the order `photon_pick()` reads - the file's own name and nothing else: an
+    LFS pointer's `sha256` does not sort it, a directory and another file are not containers."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+
+    files = [S.RepoFile("z.photon", 10, "z" * 64, "file"), S.RepoFile("a.photon", 20, "a" * 64, "file"),
+             S.RepoFile("notes.md", 5, "", "file"), S.RepoFile("packs", 0, "", "directory")]
+    assert [f.path for f in S.photon_containers(files)] == ["a.photon", "z.photon"]
+    assert S.photon_single_file(files) is None                       # two of them: not the single-file format
+    assert S.photon_single_file([files[1]]).name == "photon-single"
+    assert S.photon_single_file([files[2]]) is None

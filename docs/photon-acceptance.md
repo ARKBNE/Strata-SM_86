@@ -34,7 +34,7 @@ server start, and PHOTON is on. The non-interactive `--model <URL>` gives the sa
 ([`setup.py`](../terminal/setup.py)'s `_photon_source` block, `photon_fetch()`, `photon_engine_args()`). The start-up
 log carries `PHOTON: on / chunk=… / sidecar=…`, and the OpenAI-compatible API returns tokens.
 
-- Today: the route exists and is reachable (`--photon FILE_OR_URL --family …`, `--model <URL>`, the model screen).
+- Today: the route exists and is reachable (`--model <URL>` and the model screen; the earlier `--photon FILE_OR_URL` is retired).
   The log line is the **not applied** form until the hierarchy runs.
 - Missing: the hierarchy itself, and a card run — the 16.4 GiB container has never been downloaded on this PC.
 

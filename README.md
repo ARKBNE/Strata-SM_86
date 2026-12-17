@@ -72,10 +72,10 @@ which changes no token yet (below):
   all three programs above;
 - the same container layout read in Python
   ([`terminal/strata_control/photon_container.py`](terminal/strata_control/photon_container.py), 25 checks in
-  [`test_photon_container.py`](terminal/tests/terminal/test_photon_container.py)) and a `setup.py --photon FILE_OR_URL`
+  [`test_photon_container.py`](terminal/tests/terminal/test_photon_container.py)) and a `setup.py --model <a PHOTON container> --check`
   that reads a container's header — the model, the sidecar, the family its `runtime.source` names, the hierarchy's
   chunk / prefix / tail (`setup.py`'s `photon_read()`);
-- and the install route that goes with it: `--photon FILE_OR_URL --family inkling-2-mini` reads the header, checks the
+- and the install route that goes with it: `--model <a PHOTON container>` (a file, a download address or its Hugging Face repository; `--photon` is retired) reads the header, checks the
   family it names against the container's own `runtime.source.architecture`, cuts both members out into the model
   folder with the SHA-256 each one declares (`photon_fetch()`), and writes a run config whose engine line is
   `--native <the container's base.gguf> --photon <the container on the disk>` — the container IS the model, so no
@@ -153,7 +153,7 @@ work and claims no clock, and the per-run figure of condition E reads **"not mea
 
 **The order this work is going in** (the owner's): (1) `setup.py` reads a `.photon`, downloads it, checks each
 member's SHA-256, saves the members and records the sidecar's path — **done** on the command line
-(`--photon FILE_OR_URL --family …`; no menu yet, and no PHOTON run has been started on this PC: nothing below §3.5.4
+(`--model <a PHOTON container>` or the model question; no menu entry of its own, and no PHOTON run has been started on this PC: nothing below §3.5.4
 of the plan has a card to run on); (2) the shared hierarchy arithmetic in [`engine/src/photon/`](engine/src/photon),
 matching the reference in the three cases above — **done**:
 [`photon_hiergen.cpp`](engine/src/photon/photon_hiergen.cpp) agrees with

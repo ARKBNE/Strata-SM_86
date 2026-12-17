@@ -97,15 +97,15 @@ echo  Section 1 of docs\photon-manual-verification.md is what ran above.  Sectio
 echo  16.4 GiB container and - for 2.2 to 2.6 - the server on 11072 stopped, and is run one item at a time by hand.
 echo.
 set "GO="
-set /p GO="  Download the 16.4 GiB container and start the model now?  (y = START-HERE.bat --setup --family inkling-2-mini --photon <url> --yes)  "
+set /p GO="  Download the 16.4 GiB container and start the model now?  (y = START-HERE.bat --setup --model <url> --yes)  "
 set "RC=0"
 if /i not "!GO!"=="y" goto done
 echo.
 echo  The address is the one docs\photon-investigation.md 2.5 publishes:
-echo    https://huggingface.co/Kiyo1130/Inkling2-mini-unlock-PHOTON/resolve/main/Inkling2-mini-unlock-PHOTON.photon
+echo    https://huggingface.co/Kiyo1130/Inkling2-mini-unlock-PHOTON
 echo  A different address: answer at the setup run's own model question instead.
 echo.
-call "%ROOT%\START-HERE.bat" --setup --family inkling-2-mini --photon "https://huggingface.co/Kiyo1130/Inkling2-mini-unlock-PHOTON/resolve/main/Inkling2-mini-unlock-PHOTON.photon" --yes
+call "%ROOT%\START-HERE.bat" --setup --model "https://huggingface.co/Kiyo1130/Inkling2-mini-unlock-PHOTON" --yes
 set "RC=%ERRORLEVEL%"
 
 :done

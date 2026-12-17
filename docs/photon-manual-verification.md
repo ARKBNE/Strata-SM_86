@@ -376,14 +376,14 @@ two drives the install writes to is the config's `--gguf-dir`, not this page's t
 
 ```bat
 cd /d <run folder>
-START-HERE.bat --setup --family inkling-2-mini --photon <the .photon download address> --yes
+START-HERE.bat --setup --model https://huggingface.co/Kiyo1130/Inkling2-mini-unlock-PHOTON --no-start --yes
 ```
 
 or non-interactive, the same code:
 
 ```bat
 cd /d <run folder>\terminal
-python -X utf8 setup.py --family inkling-2-mini --photon <the .photon download address> --yes
+python -X utf8 setup.py --model https://huggingface.co/Kiyo1130/Inkling2-mini-unlock-PHOTON --no-start --yes
 ```
 
 The published address is
@@ -391,7 +391,7 @@ The published address is
 ([`docs/photon-investigation.md`](photon-investigation.md) §2.5). To read the header before downloading anything:
 
 ```bat
-python -X utf8 setup.py --photon <the .photon download address> --check
+python -X utf8 setup.py --model https://huggingface.co/Kiyo1130/Inkling2-mini-unlock-PHOTON --check
 ```
 
 **Expected, and the criterion.**

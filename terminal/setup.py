@@ -66,6 +66,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 
 from strata_control import acquisition
@@ -1132,14 +1133,16 @@ def warn(msg):
     event("warning", message=str(msg))
 
 
-def fail(msg, hint=None, **detail):
-    """Stop setup with exit code 1. ``detail``: machine fields of the --output jsonl error event (kind="no_space" with free_bytes / needed_bytes)."""
+def fail(msg, hint=None, code=1, **detail):
+    """Stop setup with `code` (1 by default; a stop a person can act on by typing an answer - several containers, a
+    name that is not a container - is 2, as `main()`'s own usage stops are).  ``detail``: machine fields of the
+    --output jsonl error event (kind="no_space" with free_bytes / needed_bytes)."""
     say(f"\n  [X]  {msg}")
     if hint:
         say(f"       {hint}")
     say("\nSetup stopped. Fix the item above and run it again - everything already done is kept and skipped.")
-    event("error", message=str(msg), hint=hint, exit_code=1, **detail)
-    sys.exit(1)
+    event("error", message=str(msg), hint=hint, exit_code=int(code), **detail)
+    sys.exit(int(code))
 
 
 def flush_typed_ahead() -> None:
@@ -12350,23 +12353,346 @@ def qwen4_ext_base(model: str | None) -> str:
     return f"{hf_endpoint()}/{repo}/resolve/main" if repo else ""
 
 
-# ---- PHOTON containers (a `.photon` URL, or `hf:owner/repo` whose resolve URL ends in one) ----
-#: The per-run record of a container this setup read: {"url", "header", "family", "members": {role: Path}} and, once
-#: it is being installed, "folder" and "paths" (photon_fetch), "tag"/"box" (the run's own name,
+# ---- PHOTON containers (a Hugging Face repository, a download address, or a `.photon` on this PC) ----
+#: The per-run record of a container this setup read: {"url", "source", "header", "family", "members": {role: Path}}
+#: and, once it is being installed, "folder" and "paths" (photon_fetch), "tag"/"box" (the run's own name,
 #: inkling_photon_install) and "file" - the container on this PC (photon_fetch), which is what the run config's
 #: `"photon"` switch is decided from (`photon_switch_value`: a file on the disk is "auto", anything else "off").
-#: Written by photon_read(), read by photon_fetch() and by `install_inkling2`, which records the container in the run
-#: config's own `"photon"` key (PHOTON_KEY) and names its base member as `--native` (docs §3.5.4, decision (i)): the
-#: engine's `--photon` flag is added by the launcher at start time, never written into the config.
+#: Written by photon_read(), which reads the container as an address first (model_ref(), repo_listing()), so the
+#: format's own record (`photon_format()` -> `_PHOTON["format"]`: the download addresses, the size, the SHA-256 and
+#: where the header is read from) travels in it - and read by photon_fetch() and by `install_inkling2`, which records
+#: the container in the run config's own `"photon"` key (PHOTON_KEY) and names its base member as `--native`
+#: (docs §3.5.4, decision (i)): the engine's `--photon` flag is added by the launcher at start time, never written
+#: into the config.  `url` is always the plain `<endpoint>/<repo>/resolve/<rev>/<path>` of the container: a
+#: `?download` query of a pasted address is dropped, so a run config's `photon_container` keeps one shape.
+#: `"format"` is the `PhotonFormat` this run read the container as (`photon_format()`): the download address the
+#: members come from, the size and the SHA-256 `photon_fetch()` checks the whole file against, and - when the
+#: repository publishes one - the `SHA256SUMS` entries it names.  Nothing of it is a family: the family is the
+#: container's own header (`photon_container.family_of`).
 _PHOTON: dict = {}
 
 
+@dataclass(frozen=True)
+class ModelRef:
+    """One word - `--model`, `--photon`, or the answer at the model question - read as an address.
+
+    `kind` is `"local"` (a path on this PC, `file://` included) or `"hf"` (a Hugging Face repository, or a mirror's).
+    Only `kind == "hf"` carries `endpoint` / `repo` / `revision`, and `path` is None for a repository page.  Nothing
+    here says whether a container is there: `photon_format()` reads the file list and decides (stage A)."""
+
+    kind: str                 # "local" | "hf"
+    text: str                 # the string as it was typed, trimmed (what the lines show)
+    endpoint: str = ""        # kind "hf": https://host, or HF_ENDPOINT's mirror
+    repo: str = ""            # kind "hf": "owner/repo"
+    revision: str = ""        # kind "hf": "main" when the address names no revision
+    path: str | None = None   # a path inside the repository (no query, no fragment); None = the repository itself
+    variant: str | None = None  # `#<...>`: a Qwen4 variant, or the `#<path>` of a `hf:` address
+
+
+@dataclass(frozen=True)
+class RepoFile:
+    """One entry of a repository's file list, as `GET /api/models/<repo>/tree/<rev>` answers it.
+
+    `sha256` is the tree API's `lfs.oid` (lower-case hex) and `""` for a file that is not an LFS pointer.  A folder
+    entry keeps its own trailing `/`, and `kind` is the API's own `"file" | "directory" | "symlink"`."""
+
+    path: str                 # the path inside the repository, "/" separated
+    size: int                 # bytes
+    sha256: str               # the LFS object id, or "" when the file declares none
+    kind: str                 # "file" | "directory" | "symlink" | ... (the tree API's own type)
+
+
+@dataclass(frozen=True)
+class PhotonFormat:
+    """What one of `PHOTON_FORMATS` found: the container, as an install takes it.
+
+    A part fills exactly these fields - `name` identifies it in `decisions.md`, `files` / `listing` are the repository
+    entries it read, `urls` are the addresses `photon_fetch()` downloads from (one here), `size` / `sha256` what the
+    whole file is checked against and `header_path` is where the header is read from.  The family is never part of it:
+    it is a reading of the container's own header (`photon_container.family_of`)."""
+
+    name: str
+    files: tuple
+    urls: tuple
+    size: int
+    sha256: str
+    header_path: str
+    listing: tuple
+    sums: tuple                    # the `SHA256SUMS` lines that name this container: [(sha256, path), ...]
+    ref: "ModelRef | None" = None  # the address this format was read from (`photon_format()` sets it)
+
+
+#: The file list of this run, by `ModelRef` (`repo_listing()` reads it once, as `_EXT_LISTING` does for the Qwen4
+#: external repositories).
+_PHOTON_REF_CACHE: dict = {}
+
+#: `--yes` of the run `photon_format()` reads for (a container of several is named, not picked): set by `main()`
+#: before it reaches `photon_read()`, read by it.  A `--yes` run stops instead of asking, as `fail()` does.
+_PHOTON_YES = False
+
+#: The SHA-256 sums file a repository may publish beside a container, and what it holds (`<sha256>  <path>`).
+SHA256SUMS_FILE = "SHA256SUMS"
+
+
+def model_ref(text: str | None) -> "ModelRef | None":
+    """One word of `--model` / `--photon` / the model question as (endpoint, repo, revision, path), or None.
+
+    The shapes read: a repository page URL, a `tree/`, `blob/` or `resolve/` address (a `?download=true` query of a
+    pasted one is dropped, and the address is rebuilt from `endpoint / repo / resolve / revision / path`), `hf:<owner>
+    /<repo>` (ModelScope's `ms:` as well, which serves the same file) with an optional `#<path>`, and a path on this PC
+    (`file://` included).  `hf:` and `huggingface.co` are the mirror's names: `HF_ENDPOINT` is the host of both, as
+    everywhere else in setup; a URL of any other host keeps that host.  A build name, an empty string and a word that
+    is not an address at all are None - nothing is judged here: whether a container is in the repository is
+    `photon_format()`'s question."""
+    t = str(text or "").strip()
+    if not t:
+        return None
+    if t.startswith(("hf:", "ms:")):
+        m = re.match(r"^(hf|ms):([^/#]+/[^/#:]+)(?:[#/](.*))?$", t)
+        if m is None:
+            return None
+        tail = (m.group(3) or "").strip()
+        return ModelRef(kind="hf", text=t, endpoint=hf_endpoint(), repo=m.group(2),
+                        revision="main", path=tail or None, variant=tail or None)
+    if re.match(r"^[A-Za-z][A-Za-z0-9+.\-]*://", t):
+        parts = urllib.parse.urlsplit(t)
+        host, path, frag = parts.netloc.lower(), parts.path, parts.fragment
+        if host and re.fullmatch(r"(?:www\.)?(?:hf\.co|huggingface\.co)", host):
+            host = hf_endpoint()                               # the configured mirror serves these two host names
+        seg = [s for s in path.split("/") if s]
+        if host and len(seg) >= 2 and "." not in seg[0]:       # <host>/<owner>/<repo>[/<tree|blob|resolve>/...]
+            repo = "/".join(seg[:2])
+            rest = seg[2:]
+            revision, inner = "main", []
+            if rest and rest[0] in ("tree", "blob", "resolve"):
+                revision = urllib.parse.unquote(rest[1]) if len(rest) > 1 else "main"
+                inner = rest[2:]
+            elif rest:
+                revision, inner = "main", rest                  # <owner>/<repo>/<path...>: the revision is the default
+            # a `?download=true` query is never part of an address: urlsplit kept it out of `path`
+            clean = [urllib.parse.unquote(s) for s in inner if s]
+            return ModelRef(kind="hf", text=t, endpoint=host, repo=repo, revision=revision,
+                            path="/".join(clean) or None, variant=frag or None)
+        if path and re.search(r"\.photon$", path, re.I):       # a download address of a container on any host: read as the address it is
+            return ModelRef(kind="local", text=t, path=t)
+    if (t.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:[\\/]", t) or t.startswith(("./", "../", ".\\", "..\\", "~"))
+            or re.search(r"\.photon$", t, re.I)):              # a path on this PC (a `.photon` name on its own is one too)
+        return ModelRef(kind="local", text=t, path=t)
+    return None
+
+
 def photon_container_url(s: str | None) -> str | None:
-    """The address of a `.photon` container in a `--model` string: a path or `file://` URL ending in `.photon`, or an
-    https://.../*.photon download address.  None for anything else (a build name, a repository page URL, a plain
-    Hugging Face repository)."""
-    t = str(s or "").strip()
-    return t if t.lower().endswith(".photon") else None
+    """The address of a PHOTON container in a `--model` string: the address `model_ref()` read, rebuilt without a query
+    (a `?download=true` of a pasted `resolve/` URL is not part of an address), or the word as typed when it is a local
+    `.photon`.  None for a build name and for an address that is neither a container nor a repository.
+
+    The six call sites of `main()` keep this name and this shape - `photon_format()` reads the network, so no answer of
+    the argument parser may depend on it - and whether the repository really holds a container is decided later."""
+    ref = model_ref(s)
+    if ref is None:
+        return None
+    if ref.kind == "local":
+        return ref.path
+    return f"{ref.endpoint}/{ref.repo}/resolve/{ref.revision}/{ref.path}" if ref.path else f"{ref.endpoint}/{ref.repo}"
+
+
+def repo_listing(ref: "ModelRef") -> "list[RepoFile] | None":
+    """One Hugging Face repository's file list, as `RepoFile` entries, or None when it cannot be read.
+
+    `GET {endpoint}/api/models/<repo>/tree/<rev>` through `_open_net()`, so `transfer.hf_auth_headers()` (HF_TOKEN of
+    a private or gated repository), `netpolicy` and `acquisition` all apply.  `ref.path` is None for the repository
+    itself and a path for one entry: that file, or - when it names a folder - that folder's own one level, which is
+    what a `#<folder>/<file>` of a `hf:` address is read through.  One level only, never recursive, and the list is
+    kept for this run (`_PHOTON_REF_CACHE`), as `_EXT_LISTING` keeps the Qwen4 one.  A 401 / 403 is a repository that
+    is not public, a 404 one that is not there: both are None and the caller says which in one plain line."""
+    if ref is None or ref.kind != "hf":
+        return None
+    key = (ref.endpoint, ref.repo, ref.revision, ref.path)
+    if key in _PHOTON_REF_CACHE:
+        return _PHOTON_REF_CACHE[key]
+    url = f"{ref.endpoint}/api/models/{ref.repo}/tree/{ref.revision}"
+    if ref.path:
+        url += "/" + urllib.parse.quote(ref.path.strip("/"))
+    try:
+        with _open_net(urllib.request.Request(url, headers={"User-Agent": "strata-setup"})) as r:
+            entries = json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            say(f"  {ref.repo}: private or gated (HTTP {exc.code}): set HF_TOKEN to read it")
+        elif exc.code == 404:
+            say(f"  {ref.repo}" + (f"/{ref.path}: not in the repository at revision {ref.revision}" if ref.path
+                                   else f": no repository at revision {ref.revision}"))
+        else:
+            say(f"  {ref.repo}: the file list answered HTTP {exc.code}")
+        return None
+    except netpolicy.NetFailure as exc:                 # a dead host: the one plain line of every other request
+        net_fail(exc, url)
+        return None
+    except (OSError, ValueError) as exc:                # an answer that is not a JSON list
+        say(f"  {ref.repo}: the file list could not be read ({exc})")
+        return None
+    if not isinstance(entries, list):
+        say(f"  {ref.repo}: the file list is not a list")
+        return None
+    out: list = []
+    for e in entries:
+        if not isinstance(e, dict):
+            continue
+        lfs = e.get("lfs") or {}
+        out.append(RepoFile(path=str(e.get("path") or ""),
+                            kind=str(e.get("type") or ("directory" if str(e.get("path") or "").endswith("/") else "file")),
+                            size=int(lfs.get("size") or e.get("size") or 0),
+                            sha256=str(lfs.get("oid") or "").strip().lower()))
+    _PHOTON_REF_CACHE[key] = out
+    return out
+
+
+def photon_single_file(files: "list[RepoFile]") -> "PhotonFormat | None":
+    """The one-file `.photon` format: a list holding exactly one container file.  None for any other list.
+
+    A part's promise (`PHOTON_FORMATS`): `part(files: list[RepoFile]) -> PhotonFormat | None`, `None` = not mine.
+    Nothing is read here but the list itself - the family is the container's own header
+    (`photon_container.family_of`), never the repository's name, the path or a `#<path>`."""
+    boxes = [f for f in files if f.kind == "file" and f.path.lower().endswith(".photon")]
+    if len(boxes) != 1:
+        return None
+    return photon_format_of(boxes[0], files)
+
+
+def photon_format_of(box: "RepoFile", files: "list[RepoFile]", ref: "ModelRef | None" = None) -> "PhotonFormat":
+    """The `PhotonFormat` of one container file, as `photon_single_file()` and `photon_pick()` hand it over.
+
+    `ref` is the address the container was found at: the container's own address is built from it, and it is kept on
+    the format (`PhotonFormat.ref`) so a caller can rebuild any other address of the same repository."""
+    ref = ref or _PHOTON_FORMAT_REF
+    url = f"{ref.endpoint}/{ref.repo}/resolve/{ref.revision}/{box.path}" if ref else box.path
+    return PhotonFormat(name="photon-single", files=(box,), urls=(url,), size=box.size, sha256=box.sha256,
+                        header_path=url, listing=tuple(files),
+                        sums=tuple((s, p) for s, p in _photon_sums(files, box.path)), ref=ref)
+
+
+def _photon_sums(files: "list[RepoFile]", path: str) -> list:
+    """The `SHA256SUMS` entries that name `path`, read from the repository's own `SHA256SUMS` when it has one.
+
+    The file is one `<sha256>  <path>` per line (the `sha256sum` shape, a `*` for a binary mode read as the same
+    entry).  A repository that publishes none leaves the container to the SHA-256 the header declares: nothing is
+    said about a missing file and nothing is checked twice."""
+    sums = [f for f in files if f.kind == "file" and Path(f.path).name.upper() == SHA256SUMS_FILE]
+    ref = _PHOTON_FORMAT_REF
+    if not sums or ref is None:
+        return []
+    try:
+        with _open_net(urllib.request.Request(f"{ref.endpoint}/{ref.repo}/resolve/{ref.revision}/{sums[0].path}",
+                                              headers={"User-Agent": "strata-setup"})) as r:
+            text = r.read().decode("utf-8", "replace")
+    except (urllib.error.HTTPError, netpolicy.NetFailure, OSError, ValueError):
+        return []
+    out = []
+    for line in text.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2 and re.fullmatch(r"[0-9a-fA-F]{64}", parts[0].strip()):
+            out.append((parts[0].strip().lower(), parts[1].strip().lstrip("*")))
+    return out
+
+
+#: The `ModelRef` `photon_format()` is reading: set by it, read by `photon_format_of()` and `_photon_sums()`, which
+#: take the files and not the address (a part's own promise is `part(files) -> PhotonFormat | None`).
+_PHOTON_FORMAT_REF: "ModelRef | None" = None
+
+#: The format parts, tried in order: `part(files: list[RepoFile]) -> PhotonFormat | None`, `None` = not mine
+#: (`.ai_note/decisions.md`, "Add a PHOTON format part").  Only the one-file `.photon` format is in it: a part that
+#: needs a second request takes it from the listing it was handed.  A Qwen4 PHOTON format joins this list when the
+#: format is known - nothing here knows a family, and the family stays a header reading.
+PHOTON_FORMATS: tuple = (photon_single_file,)
+
+
+def photon_containers(files: "list[RepoFile]") -> "list[RepoFile]":
+    """The entries of a list that can be a container, in file-name order.
+
+    The order is the file's own name and nothing else: whether a file declares a `sha256` (an LFS pointer) says
+    nothing about which one is the model, so it does not sort them."""
+    return sorted((f for f in files if f.kind == "file" and f.path.lower().endswith(".photon")), key=lambda f: f.path)
+
+
+def photon_pick(ref: "ModelRef", files: "list[RepoFile]", *, yes: bool = False) -> "list[RepoFile]":
+    """The container `ref` names, chosen out of `files`.
+
+    One `.photon` is it.  Two or more are named - name, size and the first 12 characters of the declared SHA-256 - and
+    the person picks one: a header is read for the one that was picked and for none of the others.  `yes` names them
+    and stops (`fail`, exit 2): `--yes` takes the recommended answers and the first of several is not one.  An empty
+    list is what a folder with no container holds, and `photon_format()` says what that means."""
+    boxes = photon_containers(files)
+    if len(boxes) == 1:
+        return boxes
+    if not boxes:
+        return []
+    say(f"  {ref.repo}: {len(boxes)} PHOTON containers")
+    for i, f in enumerate(boxes, 1):
+        say(f"  {i}) {f.path}  {f.size:,} bytes" + (f"  sha256 {f.sha256[:12]}" if f.sha256 else "  no sha256 declared"))
+    if yes:
+        fail(f"{ref.repo} holds {len(boxes)} PHOTON containers", code=2,
+             hint="name the one to install: --model <the repository's address>/blob/<rev>/<that file> "
+                  "(a resolve/ address or hf:<owner>/<repo>#<that file> names it as well)")
+    pick = boxes[int(ask("Which PHOTON container?", [str(i) for i in range(1, len(boxes) + 1)], "1", False)) - 1]
+    return [pick]
+
+
+def photon_format(ref: "ModelRef", *, yes: bool = False) -> "PhotonFormat | None":
+    """What `ref` holds, as a `PhotonFormat`, or None when it holds no container in any registered format.
+
+    `ref.path` is read as the person typed it: a folder's own one level (one container: it; several: `photon_pick()`;
+    `--yes`: named and stopped), one file (a `.photon` is the container; any other file is not), or the repository
+    itself (`photon_single_file()` over the whole list).  A folder with no `.photon` in it is not a Qwen4 repository -
+    a folder was asked for - so it is named and stopped.  None means "no container here" and is the caller's cue to go
+    on as the external repository it already handles.  `photon_format()` reads the network, so it is never called from
+    `main()`'s argument parsing (the six `photon_container_url()` call sites stay there)."""
+    global _PHOTON_FORMAT_REF
+    _PHOTON_FORMAT_REF = ref
+    if ref is None:
+        return None
+    if ref.kind == "local":                             # a container on this PC: one file, its own header to read
+        box = Path(str(ref.path)[7:] if str(ref.path).startswith("file://") else str(ref.path))
+        if box.is_file() and re.search(r"\.photon$", box.name, re.I):
+            return PhotonFormat(name="photon-single", files=(RepoFile(box.name, box.stat().st_size, "file", ""),),
+                                urls=(str(ref.path),), size=box.stat().st_size, sha256="", header_path=str(ref.path),
+                                listing=(), sums=())
+        return None
+    if ref.kind != "hf":
+        return None
+    if ref.path is not None:
+        # The tree API lists a FOLDER: `tree/<rev>/<a file>` answers 404, so a named path is looked up in the list of
+        # the folder it sits in (the repository's own level for a file at the top), and a folder is then read by itself.
+        want = ref.path.strip("/")
+        files = repo_listing(ModelRef(kind="hf", text=ref.text, endpoint=ref.endpoint, repo=ref.repo,
+                                      revision=ref.revision, path=want.rsplit("/", 1)[0] if "/" in want else None,
+                                      variant=ref.variant))
+        if files is None:
+            return None
+        named = [f for f in files if f.path.rstrip("/").lower() == want.lower()]
+        if not named:
+            say(f"  {ref.repo}/{want}: not in the repository at revision {ref.revision}")
+        if any(f.kind == "directory" for f in named):                      # a folder: its own one level
+            inside = repo_listing(ModelRef(kind="hf", text=ref.text, endpoint=ref.endpoint, repo=ref.repo,
+                                           revision=ref.revision, path=ref.path.strip("/"), variant=ref.variant)) or []
+            boxes = photon_pick(ref, inside, yes=yes)
+            if not boxes:
+                fail(f"{ref.repo}/{ref.path} holds no .photon file",
+                     "a PHOTON container is one .photon file: name it, or take the repository as a Qwen4 one")
+            return photon_format_of(boxes[0], inside)
+        if not named:
+            return None                                                    # a path the repository does not have: said above
+        named = named[0]
+        if not named.path.lower().endswith(".photon"):
+            return None                                                    # a file that is not a container: the caller's cue
+        return photon_format_of(named, files)          # the folder's list: a SHA256SUMS beside the file is read too
+    files = repo_listing(ref)
+    if files is None:
+        return None
+    for part in PHOTON_FORMATS:
+        found = part(files)
+        if found is not None:
+            return found
+    return None
 
 
 def free_answer_at(typed: str) -> str | None:
@@ -12385,7 +12711,8 @@ def photon_member_url(url: str) -> str:
 
 
 def photon_read(source: str, *, timeout: float = 30.0) -> dict:
-    """Read a `.photon` container's header (two ranged GETs, no model download) and say what it holds.
+    """Read a PHOTON container's header (a file list for a repository, two ranged GETs for the header, nothing
+    downloaded) and say what it holds.
 
     Returns {"url", "header", "family", "members"}; fails with one plain sentence when the address is not a container
     or the header is not readable.  The family comes from the header's own `runtime.source.architecture`
@@ -12393,6 +12720,13 @@ def photon_read(source: str, *, timeout: float = 30.0) -> dict:
     url = photon_container_url(source)
     if not url:
         fail(f"{source} is not a PHOTON container", "a .photon file (a download address or a path) is expected")
+    fmt = photon_format(model_ref(source), yes=_PHOTON_YES)   # the one PHOTON decision of this run (stages A-C)
+    if fmt is not None:
+        url = fmt.urls[0]                                     # the address the format read the container at: one entry
+        say(f"  {fmt.name}: {fmt.files[0].path} ({fmt.size:,} bytes" +
+            (f", sha256 {fmt.sha256[:12]}" if fmt.sha256 else ", no sha256 declared") + ")")
+        say(f"  {SHA256SUMS_FILE}: " + (f"{len(fmt.sums)} file(s) named (the whole container is checked against it after a download)"
+                                        if fmt.sums else "the repository names none (the container is checked against the SHA-256 the header declares)"))
     try:
         header = photon_container.read_header(url, timeout=timeout)
     except photon_container.PhotonHeaderError as exc:
@@ -12417,8 +12751,35 @@ def photon_read(source: str, *, timeout: float = 30.0) -> dict:
             + ", " + str(hierarchy.get("training_steps", "?")) + " training steps")
     _PHOTON.clear()
     _PHOTON.update(url=url, source=source, header=header, family=family,
-                   members={m.name: m for m in (header.base, side) if m is not None})
+                   members={m.name: m for m in (header.base, side) if m is not None},
+                   format=fmt)
     return {"url": url, "header": header, "family": family, "members": _PHOTON["members"]}
+
+
+def photon_box_sha256(sums: "tuple", container: str) -> str:
+    """The SHA-256 a `SHA256SUMS` line names for `container`, or `""` when the repository publishes none.
+
+    The lookup is the path alone: a container is one file and the sums file names it by its own path, so no size, no
+    order and no LFS pointer takes part in the match."""
+    want = str(container).strip().lstrip("/").replace("\\", "/").lower()
+    for sha, path in sums or ():
+        if str(path).strip().lstrip("/").replace("\\", "/").lower() == want:
+            return str(sha)
+    return ""
+
+
+def photon_verify_box(info: dict, box: Path, size: int) -> None:
+    """The whole container against the repository's own `SHA256SUMS`, when that repository publishes one.
+
+    `verify_sha256()` does the work, so a 17.6 GB hash is shown with progress (`HASH_PROGRESS_FROM`) and skipped on
+    the next run by the finish mark, exactly like every other pinned file - and a wrong file is kept as `<name>.bad`
+    and the run stops, before any member is cut out of it.  A repository with no `SHA256SUMS` leaves the container to
+    the member hashes `photon_fetch()` checks below, and nothing is said here."""
+    fmt = (info or {}).get("format")
+    sha = photon_box_sha256(getattr(fmt, "sums", ()), box.name)
+    if not sha:
+        return
+    verify_sha256(Path(box), int(size), sha)
 
 
 def photon_fetch(a, folder: Path, info: dict | None = None, *, download=download) -> dict:
@@ -12470,6 +12831,7 @@ def photon_fetch(a, folder: Path, info: dict | None = None, *, download=download
             # checked one by one below, which is where a wrong byte shows up.
             warn(f"{box.name} is {have:,} bytes, {have - box_end:,} more than the {box_end:,} its member table "
                  "ends at: the extra bytes are past the last member, and the members are checked one by one below")
+        photon_verify_box(info, box, box_end)           # the repository's own SHA256SUMS, when it has one
     else:
         # a file the person already has (a path, a file:// URL): it is read where it is, nothing is copied
         box = Path(url[7:] if url.startswith("file://") else url)
@@ -12478,6 +12840,7 @@ def photon_fetch(a, folder: Path, info: dict | None = None, *, download=download
         if box.parent.resolve() != folder.resolve() and free_gb(folder) * 1e9 < todo:
             fail(f"not enough free disk space in {folder}: the members need {todo:,} bytes, "
                  f"{free_gb(folder):.0f} GB are free", "use --models-dir on a bigger drive")
+        photon_verify_box(info, box, box_end)           # a container on this PC is checked the same way
     out = {"base": None, "sidecar": None, "bytes": todo}
     for row in plan:
         member = row["member"]
@@ -12502,7 +12865,7 @@ def photon_fetch(a, folder: Path, info: dict | None = None, *, download=download
 
 
 def photon_plan_only(a, source: str) -> int:
-    """`--photon FILE_OR_URL`: read the container, say what it holds and where it would go, download nothing.
+    """`--model <a PHOTON container> --check`: read the container, say what it holds and where it would go, download nothing.
 
     The download itself is `photon_fetch()`; this is the "check it first" half of the same work, in the shape of
     `--inspect` (headers only, nothing installed).  Returns 0 when the container is readable and runs on this Strata,
@@ -12513,7 +12876,7 @@ def photon_plan_only(a, source: str) -> int:
     say(f"  {info['family']} would be installed from it; the members go to {folder}:")
     for m in header.members:
         say(f"    {m.name}: {m.size:,} bytes")
-    say("  nothing was downloaded (--photon only reads the header; the members are taken out by an install)")
+    say("  nothing was downloaded (--check only reads the header; the members are taken out by an install)")
     return 0
 
 
@@ -14446,11 +14809,11 @@ def inkling_photon_install(a, family: str, gpu, hip, amd, cuda_tk, multi, port, 
     the start script come from the ordinary steps, the run config's `--native` is that `base.gguf`, and the container
     is recorded in the config's own `"photon"` key (owner, 2026-12-16: a person never writes `--photon`; the switch
     is a setting of the config, and the engine gets its own flag from it at start time).  The container is named by
-    `--photon FILE_OR_URL`, by a `--model` that is itself one, or by the answer at the model question."""
-    src = photon_container_url(getattr(a, "photon", None)) or photon_container_url(a.model) or getattr(a, "_photon_source", None)
+    `--model` (a file, a download address or a Hugging Face repository) or by the answer at the model question."""
+    src = getattr(a, "_photon_source", None) or photon_container_url(a.model)
     if not src:
-        fail(f"{a.model or a.photon} is not a PHOTON container",
-             "a .photon file (a download address or a path) is expected, or --photon FILE_OR_URL")
+        fail(f"{a.model} is not a PHOTON container",
+             "a .photon file, its download address or its Hugging Face repository is expected at --model")
     info = photon_read(src)
     if info["family"] != family:
         fail(f"the container is of {info['family']}, not {family}",
@@ -14458,7 +14821,7 @@ def inkling_photon_install(a, family: str, gpu, hip, amd, cuda_tk, multi, port, 
     if a.check:
         return 0                                       # --check reads the header and stops, as it does for every family
     if a.no_start and not a.setup:
-        say("  an install of it is: START-HERE.bat --setup --family " + family + " --photon " + str(src))
+        say(f'  an install of it is: START-HERE.bat --setup --model "{src}"')
         return 0                                       # --no-start on its own says what would happen and installs nothing
     box = Path(str(src).split("?")[0]).name
     a.model = PHOTON_BUILD
@@ -14639,7 +15002,7 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     if photon:
         base = _PHOTON["members"].get(_PHOTON["header"].base.name)
         if base is None:
-            fail(f"the container has no {_PHOTON['header'].base.name}", "read it again (--photon FILE_OR_URL)")
+            fail(f"the container has no {_PHOTON['header'].base.name}", "read it again (--model <the container's address>)")
         _photon_entry = _photon_build_entry(base)      # the planner and the context rule need a build entry of their own
     elif a.model and a.model not in names and a.model not in fam.get("legacy_models", {}):
         fail(f"{fam['title']} has no {a.model} model file", "choose one of: " + ", ".join(names))
@@ -15519,19 +15882,17 @@ def main() -> int:
                          "ling-3.2-air = inclusionAI Ling-3.2-Air (SQ-96; --tier, --thinking), "
                          "qwen4-35b-a3b = Qwen Qwen4-35B-A3B (Compact / Balanced / Ultra, and the Unsloth GGUF quants UD-Q4_K_XL / UD-IQ4_XS / UD-IQ3_XXS / UD-Q5_K_XL / UD-Q6_K_XL / UD-Q8_K_XL; --ple, --thinking; every build can be chosen)")
     _model_peek = model_alias(_peek("--model")) if _peek("--model") else None
-    _photon_peek = bool(_peek("--photon"))              # a `.photon` container: the gate below lets a container through as a --model
     ap.add_argument("--model", type=model_alias,
+                    help="a build name, a path on this PC, a folder / a file / a `resolve/` download address of a "
+                         "PHOTON container, or a Hugging Face repository (a page URL, hf:owner/repo, an external "
+                         "Qwen4 one).  A PHOTON container is read out of the repository it is in; a Qwen4 repository "
+                         "serves its own GGUF files",
                     choices=(None if (_model_peek and (qwen4_family.external_repo(_model_peek) or photon_container_url(_model_peek)))   # an external repository (a URL or hf:owner/repo), or a PHOTON container: any name, checked in install_qwen4 / inkling_photon_install
                              else list(dict.fromkeys([*MODELS, *(m for f in PREVIEW_FAMILIES.values()
                                                              for m in f["models"]), *(m for f in HY4_FAMILIES.values() for m in f["models"]),
                                                              *(m for f in INKLING_FAMILIES.values() for m in sizes_of_family(f)),
                                                              *(m for f in LING32_FAMILIES.values() for m in f["models"]),
                                                              *(m for f in QWEN4_FAMILIES.values() for m in f["models"])]))))
-    if _model_peek and qwen4_family.external_repo(_model_peek):
-        say(f"  --model {_model_peek}: an external Qwen4-35B-A3B repository (the files are downloaded from it, not from Strata's pinned table)")
-    elif _photon_peek or (_model_peek and photon_container_url(_model_peek)):
-        say("  a PHOTON container is the model: its own base.gguf runs, the HierGen sidecar is read out of it, and the "
-            "run config records the container - nobody writes an engine argument for it")
     ap.add_argument("--context", type=int)
     ap.add_argument("--rope-scaling", choices=["none", "linear", "yarn"],
                     help="the RoPE extension for a context past the model's trained 262144: linear (position "
@@ -15663,12 +16024,10 @@ def main() -> int:
     ap.add_argument("--inspect", nargs="+", metavar=("SOURCE", "VARIANT"),
                     help="what a GGUF is and whether Strata runs it, from its headers only (no download): a file, a "
                          "folder, a URL, ms:owner/repo (ModelScope) or hf:owner/repo, and optionally a variant name")
-    ap.add_argument("--photon", metavar="FILE_OR_URL", default=None,
-                    help="a PHOTON container (.photon): a file, a file:// URL or a download address.  This is a "
-                         "setup question, not an engine argument: with --family (inkling-2-mini) the members are "
-                         "taken out, the model runs from the container's own base.gguf, and the run config records "
-                         "the container, so the start script needs nothing written by hand.  On its own, without "
-                         "--family, its header is only read and what it holds is shown (nothing is downloaded)")
+    # --photon FILE_OR_URL is retired (owner, 2026-12-17): a PHOTON model is named the one way every model is, with
+    # --model (or the address typed at the model question), and its family is read from the container's header.  The
+    # option is kept only to say so; the run config's "photon" key and the engine's own --photon are unchanged.
+    ap.add_argument("--photon", metavar="FILE_OR_URL", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--cuda", choices=["12", "13", "auto"], default=os.environ.get("STRATA_CUDA") or None,
                     help="NVIDIA: the CUDA toolkit of this model's engine. auto (default): CUDA 13, the ready-made "
                          "engine; CUDA 12 (experimental) when a chosen card is older than CUDA 13 supports (Pascal, "
@@ -15794,22 +16153,26 @@ def main() -> int:
         os.environ["STRATA_SOURCE"] = a.source
     if a.prepare_pack:                               # an Intel Arc card: the model's pack, nothing else (no engine, no download of the model)
         return prepare_pack_only(a)
-    if a.photon:                                       # a PHOTON container: read here; installed by the route below
-        if not (a.setup or a.yes or a.check or a.no_start):   # the plan is the answer, as it is for --photon on its own
-            return photon_plan_only(a, a.photon)
-        if a.check:                                    # --check reads the header and stops, as it does for every family
-            return photon_plan_only(a, a.photon)
-        if not (a.family or a.model):                  # nothing to install it as: the plan is the whole answer
-            return photon_plan_only(a, a.photon)
-        if a.family is None and photon_container_url(a.model):    # a `.photon` at --model as well: the family is the container's own
-            a.family = photon_container.family_of(photon_container.read_header(a.model).architecture)
-        if a.family not in INKLING_FAMILIES:           # only Inkling-2-Mini has a PHOTON container today (docs §3.5)
-            fail(f"the family {a.family or 'that was named'} does not have a PHOTON container yet",
-                 "today: --family " + ", ".join(sorted(INKLING_FAMILIES)))
-        a._photon_source = a.photon                    # the family dispatch below hands it to inkling_photon_install
-    elif a.model and photon_container_url(a.model) and not a.family:     # a container at --model on its own
-        a._photon_source = a.model                     # its family is read from the container, below
-        a.model = None
+    if a.photon:                                       # retired (owner, 2026-12-17): --model is the one door for a PHOTON model
+        fail("--photon is retired", code=2,
+             hint=f'use --model "{a.photon}" instead: a PHOTON model is named the way every model is, and its family '
+                  "is read from the container itself")
+    if a.model and photon_container_url(a.model) and not a.family:     # a repository address at --model on its own
+        # read once, here: a container in it takes the PHOTON route and its own family, and a repository with none is
+        # the external Qwen4-35B-A3B repository it already was (install_qwen4 reads it).  A `.photon` download address
+        # and a path on this PC answer without a file list (photon_format()'s local branch)
+        fmt = photon_format(model_ref(a.model), yes=a.yes)
+        if fmt is not None:
+            say("  a PHOTON container is the model: its own base.gguf runs, the HierGen sidecar is read out of it, and "
+                "the run config records the container - what it is comes from its header, never from its name")
+            if a.check:                                # --check reads the header and stops, as it does for every family
+                return photon_plan_only(a, a.model)
+            a._photon_source = a.model
+            a.model = None
+        elif qwen4_family.external_repo(a.model):
+            a.family = qwen4_family.FAMILY
+            say(f"  --model {a.model}: an external Qwen4-35B-A3B repository (no PHOTON container in it; the files are "
+                "downloaded from it, not from Strata's pinned table)")
     if a.inspect:                                      # headers only: nothing is installed
         # strata_inspect.py lives in terminal/tools/ (the 0.2.16 layout move); the top-level tools/ is the repository's
         # own checks and packaging.  Both folders exist, and the wrong one fails with a bare "can't find the file".
@@ -16234,8 +16597,8 @@ def main() -> int:
         allf = fams + rest
         url_slot = "url"                              # the external-repository slot: type a Hugging Face page URL (or hf:owner/repo) instead of a number
         say(f"  -) {cyan}{'Hugging Face URL':20s}{reset} any repository's own Qwen4-35B-A3B GGUF files - answer \"url\" (or type the page URL / hf:owner/repo)")
-        say("  -) a `.photon` download address or a path, typed here as well: a PHOTON container is the model - its "
-            "own base.gguf runs and the HierGen sidecar is read out of it")
+        say("  -) a PHOTON model, typed here as well: its Hugging Face page URL, a file's page, a download address or a "
+            "path - the container is the model, its own base.gguf runs and the HierGen sidecar is read out of it")
         if tier_note(ram, low_ram_vram(gpu)) and rec_fam == "swift":
             say("  " + tier_note(ram, low_ram_vram(gpu)))
         answer = ask("Which model?", [*map(str, range(1, len(allf) + 1)), url_slot],
@@ -16243,9 +16606,19 @@ def main() -> int:
                      free=free_answer_at)               # a `.photon` address typed here is this screen's own answer, not a mistake
         typed_photon = ((answer[4:] if answer.startswith("url:") else answer)
                         if photon_container_url(answer) else None)
-        if typed_photon:                              # a `.photon` typed at the model question: the container is the model
-            a._photon_source = typed_photon
-            a.model = None
+        if typed_photon:                              # an address typed at the model question: read as one
+            fmt = photon_format(model_ref(typed_photon), yes=a.yes)
+            if fmt is not None:                       # a PHOTON container: it is the model
+                a._photon_source = typed_photon
+                a.model = None
+            elif answer == "url" or answer.startswith("url:"):
+                a.family = qwen4_family.FAMILY        # an external Qwen4 repository: the "url" answer, by another door
+                a.model = typed_photon
+                say("  external repository: the files are downloaded from that repository, not from Strata's pinned table")
+                return install_qwen4(a, a.family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
+            else:
+                say(f"  {typed_photon}: no PHOTON container in it, so the recommended build is answered instead")
+                family = allf[allf.index(rec_fam)]
         elif answer == "url" or answer.startswith("url:"):
             a.family = qwen4_family.FAMILY            # main() already does this for a --model URL; the menu's answer needs the same
             typed = (answer[4:] if answer.startswith("url:") else
@@ -16277,7 +16650,7 @@ def main() -> int:
     if family in HY4_FAMILIES:                         # Hy4-Flash: its own engine program (strata-hy4), its own files, its own steps 2-7
         return install_hy4_flash(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
     if family in INKLING_FAMILIES:                     # Inkling-2-Mini: its own engine program (strata-inkling), its own files, its own steps 2-7
-        if getattr(a, "_photon_source", None):         # --photon with a family: the container is the model (docs §3.5.4, decision (i))
+        if getattr(a, "_photon_source", None):         # a PHOTON container named at --model or at the question: the container is the model (docs §3.5.4, decision (i))
             return inkling_photon_install(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
         return install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
     if family in LING32_FAMILIES:                      # Ling-3.2-Air: its own engine program (strata-ling32), one file, the memory tier by the PC, its own steps 2-7
