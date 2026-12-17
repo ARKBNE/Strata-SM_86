@@ -66,12 +66,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
-from dataclasses import dataclass
 from pathlib import Path
 
 from strata_control import acquisition
 from strata_control import tls
 from strata_control import netpolicy
+
 
 tls.install()      # #3722: HTTPS checks the server against the operating system's certificates (what Chrome and curl.exe do)
 from strata_control import atomic
@@ -12370,6 +12370,61 @@ def qwen4_ext_base(model: str | None) -> str:
 #: repository publishes one - the `SHA256SUMS` entries it names.  Nothing of it is a family: the family is the
 #: container's own header (`photon_container.family_of`).
 _PHOTON: dict = {}
+
+
+def dataclass(frozen=True):
+    """A frozen record without `dataclasses`.
+
+    `dataclasses.dataclass` looks its own module up in `sys.modules` while it builds a class.  The `test_setup_*.py`
+    files load this file with `importlib.util.spec_from_file_location` + `exec_module` and never register it, so on
+    Python 3.10 the import stopped with "'NoneType' object has no attribute '__dict__'" at the first `@dataclass`
+    (`ModelRef`).  This keeps what the three records below use: keyword and positional construction, defaults, `==`,
+    `hash`, `repr` and read-only fields.  It reads the fields from `__annotations__`, in the order they are written.
+    """
+    def wrap(cls):
+        fields = list(getattr(cls, "__annotations__", {}))
+        defaults = {k: getattr(cls, k) for k in fields if hasattr(cls, k)}
+
+        def __init__(self, *args, **kwargs):
+            if len(args) > len(fields):
+                raise TypeError(f"{cls.__name__}() takes {len(fields)} positional arguments but {len(args)} were given")
+            values = dict(zip(fields, args))
+            for k, v in kwargs.items():
+                if k not in fields:
+                    raise TypeError(f"{cls.__name__}() got an unexpected keyword argument {k!r}")
+                if k in values:
+                    raise TypeError(f"{cls.__name__}() got multiple values for argument {k!r}")
+                values[k] = v
+            for k in fields:
+                if k not in values:
+                    if k not in defaults:
+                        raise TypeError(f"{cls.__name__}() missing required argument: {k!r}")
+                    values[k] = defaults[k]
+            for k, v in values.items():
+                object.__setattr__(self, k, v)
+
+        def __setattr__(self, name, value):
+            raise AttributeError(f"cannot assign to field {name!r}")
+
+        def __delattr__(self, name):
+            raise AttributeError(f"cannot delete field {name!r}")
+
+        def _key(self):
+            return tuple(getattr(self, k) for k in fields)
+
+        def __eq__(self, other):
+            return other.__class__ is self.__class__ and _key(self) == _key(other)
+
+        def __hash__(self):
+            return hash(_key(self))
+
+        def __repr__(self):
+            return f"{cls.__name__}(" + ", ".join(f"{k}={getattr(self, k)!r}" for k in fields) + ")"
+
+        cls.__init__, cls.__setattr__, cls.__delattr__ = __init__, __setattr__, __delattr__
+        cls.__eq__, cls.__hash__, cls.__repr__ = __eq__, __hash__, __repr__
+        return cls
+    return wrap
 
 
 @dataclass(frozen=True)
