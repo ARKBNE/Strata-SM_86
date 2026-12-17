@@ -1085,6 +1085,8 @@ int main(int argc, char** argv) {
     strata::photon::SidecarTensors photon_sidecar;
     bool photon_sidecar_read = false;
     int photon_retrieval_tokens = 0;      // the container's `retrieval_tokens` (PromptRecall's window), read below
+    int photon_tool_tokens = 0;           // `tool_context_tokens`: the tool declaration kept as original tokens
+    int photon_turn_tokens = 0;           // `active_turn_tokens`: the newest request and call/result pair
     ink2::PhotonVocab photon_vocab;       // the model's vocabulary for PromptRecall, read when the session is on
     bool fast_kernels_flag = false;   // --fast-kernels: the card's opt-in fast kernel set (STRATA_INK_FAST_KERNELS=1)
     int tkl_chunk = 2048;
@@ -1464,6 +1466,8 @@ int main(int argc, char** argv) {
                 photon_sidecar = want;
                 photon_sidecar_read = true;
                 photon_retrieval_tokens = static_cast<int>(pf.hierarchy().retrieval_tokens);
+                photon_tool_tokens = static_cast<int>(pf.hierarchy().tool_context_tokens);
+                photon_turn_tokens = static_cast<int>(pf.hierarchy().active_turn_tokens);
                 printf("  sidecar: width %llu rank %llu chunk %llu prefix %llu, %s\n",
                        (unsigned long long) want.width, (unsigned long long) want.rank,
                        (unsigned long long) want.chunk, (unsigned long long) want.prefix,
@@ -1604,6 +1608,8 @@ int main(int argc, char** argv) {
             if (!photon_vocab.empty()) {
                 cfg.photon_vocab = &photon_vocab;
                 cfg.photon_retrieval = photon_retrieval_tokens;
+                cfg.photon_tool_tokens = photon_tool_tokens;
+                cfg.photon_turn_tokens = photon_turn_tokens;
             }
         }
     }

@@ -636,4 +636,93 @@ private:
     std::vector<Record> records;
 };
 
+
+/// The reference's `photon_tool_prefix` (hiergen_model.h 166-190): the tool declaration of a prompt, original tokens, as
+/// a small fixed prefix of the local session.  The template writes it as `<|message_system|>tool_declare<|content_xml|>`
+/// JSON `<|end_message|>` near the start of the prompt.  This engine has no tokenizer, so the three parts are recognised
+/// by their pieces: `<|message_system|>`, then tokens whose text joins to "tool_declare", then `<|content_xml|>`, all
+/// within the first `kDeclHead` tokens.  The declaration is returned only whole: if no `<|end_message|>` ends it within
+/// `limit` tokens (and before `archived`), nothing is returned, never half a schema.  Empty on a prompt without tools.
+inline std::vector<int32_t> photon_tool_prefix(const PhotonVocab* vocab, const std::vector<int32_t>& prompt, int archived,
+                                               int limit) {
+    if (vocab == nullptr || vocab->empty() || archived <= 0 || limit <= 0) return {};
+    constexpr int kDeclHead = 12;
+    const int32_t sys = vocab->marker("<|message_system|>");
+    const int32_t xml = vocab->marker("<|content_xml|>");
+    const int32_t stop = vocab->marker("<|end_message|>");
+    if (sys < 0 || xml < 0 || stop < 0) return {};
+    const int head_end = std::min<int>(archived, kDeclHead);
+    int first = -1;
+    for (int i = 0; i < head_end; ++i) if (prompt[static_cast<size_t>(i)] == sys) { first = i; break; }
+    if (first < 0) return {};
+    // the name between the two markers
+    std::string name;
+    int content = -1;
+    for (int i = first + 1; i < head_end; ++i) {
+        if (prompt[static_cast<size_t>(i)] == xml) { content = i; break; }
+        name += vocab->piece(prompt[static_cast<size_t>(i)]);
+    }
+    if (content < 0 || name != "tool_declare") return {};
+    const int count = content + 1 - first;
+    const int maximum = std::min(archived, first + std::min(limit, archived - first));
+    if (maximum - first <= count) return {};
+    for (int i = content + 1; i < maximum; ++i)
+        if (prompt[static_cast<size_t>(i)] == stop)
+            return std::vector<int32_t>(prompt.begin() + first, prompt.begin() + i + 1);
+    return {};
+}
+
+/// The reference's `PhotonTurnState` and `photon_turn_state` (hiergen_model.h 192-254): the active request and the newest
+/// complete call/result pair, kept as original framed tokens in a hard budget so compression does not cut them.
+/// `tail` is the local tail the caller chose; `result.tail` may be longer (the whole newest request, or the newest
+/// call+result, when it is at most `chunk / 2`), and `prefix` holds what no longer fits the tail.  The volatile tool
+/// result itself is never invented: it is only copied when it is inside `limit`.
+struct PhotonTurnState {
+    int tail = 0;
+    std::vector<int32_t> prefix;
+};
+
+inline PhotonTurnState photon_turn_state(const PhotonVocab* vocab, const std::vector<int32_t>& prompt, int tail, int chunk,
+                                         int limit) {
+    PhotonTurnState result;
+    result.tail = tail;
+    const int length = static_cast<int>(prompt.size());
+    if (vocab == nullptr || vocab->empty() || limit <= 0 || length <= chunk) return result;
+    const int32_t user = vocab->marker("<|message_user|>");
+    const int32_t model = vocab->marker("<|message_model|>");
+    const int32_t tool = vocab->marker("<|message_tool|>");
+    const int32_t end = vocab->marker("<|end_message|>");
+    if (user < 0 || model < 0 || tool < 0 || end < 0) return result;
+    // newest user message
+    int request_first = -1;
+    for (int i = length - 1; i >= 0; --i) if (prompt[static_cast<size_t>(i)] == user) { request_first = i; break; }
+    if (request_first < 0) return result;
+    // newest tool result after it
+    int tool_first = -1;
+    for (int i = length - 1; i > request_first; --i) if (prompt[static_cast<size_t>(i)] == tool) { tool_first = i; break; }
+    if (tool_first < 0) {
+        // keep the whole latest request when it fits a short local tail
+        const int from_request = length - request_first;
+        if (from_request <= chunk / 2) result.tail = std::max(tail, from_request);
+        return result;
+    }
+    // the model's call that this result answers: the newest model message before the result, but after the request
+    int call_first = tool_first;
+    for (int i = tool_first - 1; i > request_first; --i) if (prompt[static_cast<size_t>(i)] == model) { call_first = i; break; }
+    int tool_end = -1;
+    for (int i = tool_first; i < length; ++i) if (prompt[static_cast<size_t>(i)] == end) { tool_end = i; break; }
+    if (tool_end < 0) return result;
+    const int from_call = length - call_first;
+    if (from_call <= chunk / 2) result.tail = from_call;
+    const int archive_end = length - result.tail;
+    int request_end = -1;
+    for (int i = request_first; i < tool_first; ++i) if (prompt[static_cast<size_t>(i)] == end) { request_end = i; break; }
+    if (request_end >= 0 && request_end < archive_end && request_end + 1 - request_first <= limit / 2)
+        result.prefix.insert(result.prefix.end(), prompt.begin() + request_first, prompt.begin() + request_end + 1);
+    if (call_first < archive_end && tool_end < archive_end &&
+        tool_end + 1 - call_first <= limit - static_cast<int>(result.prefix.size()))
+        result.prefix.insert(result.prefix.end(), prompt.begin() + call_first, prompt.begin() + tool_end + 1);
+    return result;
+}
+
 }  // namespace ink2

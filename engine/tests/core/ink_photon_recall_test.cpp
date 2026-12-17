@@ -113,6 +113,77 @@ int main() {
         check(!s.recall_on() && kinds == "0341", "without a vocabulary: ResetLocal, CoarseRows, ApplyParent, tail - got " + kinds);
     }
 
+
+    // ---- tool declaration and active turn (ink_photon_recall.h: photon_tool_prefix, photon_turn_state) ----
+    // ids: 0 <|message_user|>, 1 <|end_message|>, 2 <|message_model|>, 16 <|message_system|>, 17 <|content_xml|>,
+    //      18 <|message_tool|>, 19 "tool_declare" (one piece), 20 " schema", 21 " call"
+    std::vector<std::string> toks2 = toks;
+    std::vector<int32_t> types2 = types;
+    toks2.push_back("<|message_system|>"); types2.push_back(3);   // 16
+    toks2.push_back("<|content_xml|>");    types2.push_back(3);   // 17
+    toks2.push_back("<|message_tool|>");   types2.push_back(3);   // 18
+    toks2.push_back("tool_declare");       types2.push_back(1);   // 19
+    toks2.push_back("Ġschema");            types2.push_back(1);   // 20
+    toks2.push_back("Ġcall");              types2.push_back(1);   // 21
+    PhotonVocab v2(toks2, types2);
+
+    // a prompt: the declaration first, then a long chat, then the newest request, a call and its result
+    std::vector<int32_t> p2 = {16, 19, 17, 20, 20, 20, 1};          // the declaration, 7 tokens, ends at its <|end_message|>
+    const int decl_len = static_cast<int>(p2.size());
+    for (int line = 0; line < 200; ++line) for (int t : {4, 15, 4, 3}) p2.push_back(t);
+    const int req_first = static_cast<int>(p2.size());
+    for (int t : {0, 10, 11, 12, 5, 6, 13, 1}) p2.push_back(t);     // the newest request, 8 tokens
+    const int call_first = static_cast<int>(p2.size());
+    for (int t : {2, 21, 1}) p2.push_back(t);                      // the model's call, 3 tokens
+    for (int t : {18, 4, 15, 1}) p2.push_back(t);                  // the tool result, 4 tokens
+    const int total2 = static_cast<int>(p2.size());
+
+    {   // 1. the declaration comes back whole
+        const auto tools = photon_tool_prefix(&v2, p2, total2 - 16, 768);
+        check(static_cast<int>(tools.size()) == decl_len && tools.front() == 16 && tools.back() == 1,
+              "photon_tool_prefix returns the declaration whole (" + std::to_string(tools.size()) + " tokens)");
+        // 2. a declaration that does not end inside the budget is not cut in half
+        check(photon_tool_prefix(&v2, p2, total2 - 16, 5).empty(), "a declaration longer than the budget gives nothing");
+        // a prompt without a declaration
+        check(photon_tool_prefix(&v2, prompt, static_cast<int>(prompt.size()) - 16, 768).empty(), "no declaration, no prefix");
+        // without a vocabulary
+        check(photon_tool_prefix(nullptr, p2, total2 - 16, 768).empty(), "no vocabulary, no prefix");
+    }
+    {   // 3. the active turn: the newest request and the newest call+result, as original tokens
+        const int tail = 16;
+        const auto turn = photon_turn_state(&v2, p2, tail, 512 /* chunk */, 384);
+        // the newest call+result is 7 tokens: short, so it becomes the local tail
+        check(turn.tail == total2 - call_first, "the newest call and result are the local tail (" + std::to_string(turn.tail) + ")");
+        check(turn.prefix.size() == static_cast<size_t>(8 /* request */), "only the request is left to keep as a prefix (call+result is in the tail), got " + std::to_string(turn.prefix.size()));
+        check(!turn.prefix.empty() && turn.prefix.front() == 0 && turn.prefix.back() == 1, "the prefix is the request, framed");
+        // a prompt shorter than a chunk is left alone
+        const auto none = photon_turn_state(&v2, prompt, tail, 100000, 384);
+        check(none.tail == tail && none.prefix.empty(), "a prompt not longer than a chunk keeps its tail");
+        // a budget of 0 turns it off
+        const auto off = photon_turn_state(&v2, p2, tail, 512, 0);
+        check(off.tail == tail && off.prefix.empty(), "a turn budget of 0 changes nothing");
+    }
+    {   // 4. through the session: tools, parent rows, turn prefix, and the recall and the rolling tail are off
+        PhotonSession s(h, &v2, 32, 768, 384);
+        const auto steps = s.plan_prefill(p2, embed);
+        std::string kinds;
+        for (const auto& st : steps) kinds += std::to_string(static_cast<int>(st.kind));
+        // Kind numbers: ResetLocal 0, LocalTokens 1, LocalRows 2, CoarseRows 3, ApplyParent 4
+        // reference order (hiergen 295-306): reset, [coarse rows], tools, parent rows, turn prefix, [recall], tail
+        check(kinds == "031411" || kinds == "0314" + std::string("11"), "prefill with tools: reset, coarse, tools, parent, turn prefix, tail - got " + kinds);
+        check(s.tool_tokens() == decl_len, "the session keeps the " + std::to_string(decl_len) + "-token declaration");
+        check(s.turn_prefix_tokens() == 8, "the session keeps the 8-token request as the turn prefix");
+        check(s.recalled_now() == 0, "with a declaration the recall is off");
+        check(s.local_len() == decl_len + Pf + 8 + (total2 - call_first), "local_len counts tools + rows + turn prefix + tail");
+    }
+    {   // the same prompt without a vocabulary is the plain tail + rows again
+        PhotonSession s(h);
+        const auto steps = s.plan_prefill(p2, embed);
+        std::string kinds;
+        for (const auto& st : steps) kinds += std::to_string(static_cast<int>(st.kind));
+        check(s.tool_tokens() == 0 && s.turn_prefix_tokens() == 0, "no vocabulary: no declaration, no turn prefix (" + kinds + ")");
+    }
+
     std::printf("%s\n", g_fail ? "SOME CHECKS FAILED" : "all checks passed");
     return g_fail ? 1 : 0;
 }

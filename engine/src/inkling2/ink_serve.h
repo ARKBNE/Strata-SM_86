@@ -557,6 +557,8 @@ struct ServeConfig {
     // vocabulary or 0 turns recall off and the session is the tail + 16 parent rows.
     const PhotonVocab* photon_vocab = nullptr;
     int photon_retrieval = 0;
+    int photon_tool_tokens = 0;     // the container's `tool_context_tokens`: the tool declaration kept as original tokens
+    int photon_turn_tokens = 0;     // the container's `active_turn_tokens`: the newest request and call/result pair
 };
 
 /// Where the prompt checkpoint of `ids` goes: prompt_len - 1 (the end of the prompt; the default), or with tail_role_token >= 0 and a system turn
@@ -684,7 +686,8 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                              photon_hier->chunk(), photon_hier->prefix(), photon_hier->tail(), PhotonSession::note());
                 std::fprintf(stderr, "[ink-serve] PHOTON recall: %s\n",
                              (cfg.photon_vocab && !cfg.photon_vocab->empty() && cfg.photon_retrieval > 0)
-                                 ? ("on, " + std::to_string(cfg.photon_retrieval) + " tokens per window").c_str()
+                                 ? ("on, " + std::to_string(cfg.photon_retrieval) + " tokens per window, tool declaration up to " +
+                                    std::to_string(cfg.photon_tool_tokens) + ", active turn up to " + std::to_string(cfg.photon_turn_tokens)).c_str()
                                  : "off (no vocabulary or retrieval_tokens 0): tail + 16 parent rows only");
             }
         }
@@ -959,7 +962,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         // none of the reuse paths below may read it: no prefix match, no checkpoint, no parking, no file.
         rq.photon = (photon_hier != nullptr && pg.images.empty());
         if (rq.photon) {
-            rq.photon_session = PhotonSession(*photon_hier, cfg.photon_vocab, cfg.photon_retrieval);
+            rq.photon_session = PhotonSession(*photon_hier, cfg.photon_vocab, cfg.photon_retrieval, cfg.photon_tool_tokens, cfg.photon_turn_tokens);
             rq.photon_pos = 0;
             rq.photon_cpos = 0;
             rq.photon_need_prefill = true;
@@ -1301,8 +1304,9 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 std::string ranges;
                 for (const auto& r : rq.photon_session.recalled_ranges())
                     ranges += " [" + std::to_string(r.first) + "," + std::to_string(r.second) + ")";
-                std::fprintf(stderr, "[ink-serve] PHOTON slot %d: prefill %d tokens -> coarse %d rows, recall %d token(s)%s, local %d positions\n",
-                             rq.slot, rq.prompt_len, rq.photon_cpos, rq.photon_session.recalled_now(),
+                std::fprintf(stderr, "[ink-serve] PHOTON slot %d: prefill %d tokens -> coarse %d rows, tools %d + turn %d token(s), recall %d token(s)%s, local %d positions\n",
+                             rq.slot, rq.prompt_len, rq.photon_cpos, rq.photon_session.tool_tokens(),
+                             rq.photon_session.turn_prefix_tokens(), rq.photon_session.recalled_now(),
                              ranges.empty() ? "" : (" from" + ranges).c_str(), rq.photon_pos);
             }
             rq.prefill_pos = rq.prompt_len;
