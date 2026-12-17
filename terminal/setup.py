@@ -12600,7 +12600,7 @@ def _photon_sums(files: "list[RepoFile]", path: str) -> list:
 _PHOTON_FORMAT_REF: "ModelRef | None" = None
 
 #: The format parts, tried in order: `part(files: list[RepoFile]) -> PhotonFormat | None`, `None` = not mine
-#: (`.ai_note/decisions.md`, "Add a PHOTON format part").  Only the one-file `.photon` format is in it: a part that
+#: (a new format is one more function of that shape, added here).  Only the one-file `.photon` format is in it: a part that
 #: needs a second request takes it from the listing it was handed.  A Qwen4 PHOTON format joins this list when the
 #: format is known - nothing here knows a family, and the family stays a header reading.
 PHOTON_FORMATS: tuple = (photon_single_file,)
