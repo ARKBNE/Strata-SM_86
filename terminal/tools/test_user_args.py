@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import sys
 import unittest
 from unittest import mock
@@ -339,16 +340,28 @@ class Qwen4ExternalRepo(unittest.TestCase):
 
     def test_a_url_model_without_a_family_is_taken_as_qwen4(self):
         # main() routes an --model URL with no --family to the Qwen4 path right after parse_args: without it the
-        # "is --model a size of ..." check below refuses the URL. install_qwen4 then reads the repository itself
-        # (qwen4_ext_listing, patched here) and stops when a question has nobody to answer (EOFError) - the install
+        # "is --model a size of ..." check below refuses the URL.  The route now reads the repository first
+        # (photon_format: a PHOTON container is the model), so the file list is faked here - a repository with no
+        # .photon file in it is the external Qwen4 repository it always was. install_qwen4 then reads it again
+        # (qwen4_ext_listing, patched below) and stops when a question has nobody to answer (EOFError) - the install
         # went on into its own steps, which is what the routing bought. The signed feed's look-up (github.com) is
         # not this test's subject and is stubbed away.
-        with mock.patch.object(setup, "qwen4_ext_listing", return_value=dict(self.LISTING)) as listing:
-            with mock.patch.object(setup, "engine_step", return_value=(None, Path("."), {"component": "missing"}, {}, None, "none")):
-                with mock.patch.object(setup, "feed_models_setup", return_value=None):
-                    with mock.patch.object(setup, "input", side_effect=EOFError):
-                        code, out, _cfg, _asked = install(self.ram, self.found,
-                                                          ["--model", "hf:oracomputing/Qwen4-35B-A3B-Ora-GGUF"], answers="")
+        class _Body(io.BytesIO):
+            def info(self):
+                return {"Content-Length": "0"}
+
+        def _fake_net(req, timeout=None):
+            return _Body(json.dumps([{"type": "file", "path": "shard1.gguf", "size": 11868602656, "lfs": {"oid": "a" * 64, "size": 11868602656}},
+                                      {"type": "file", "path": "shard2.gguf", "size": 11520258240, "lfs": {"oid": "b" * 64, "size": 11520258240}},
+                                      {"type": "file", "path": "mmproj.gguf", "size": 902822144, "lfs": {"oid": "c" * 64, "size": 902822144}}]).encode("utf-8"))
+
+        with mock.patch.object(setup.netpolicy, "urlopen", _fake_net):
+            with mock.patch.object(setup, "qwen4_ext_listing", return_value=dict(self.LISTING)) as listing:
+                with mock.patch.object(setup, "engine_step", return_value=(None, Path("."), {"component": "missing"}, {}, None, "none")):
+                    with mock.patch.object(setup, "feed_models_setup", return_value=None):
+                        with mock.patch.object(setup, "input", side_effect=EOFError):
+                            code, out, _cfg, _asked = install(self.ram, self.found,
+                                                              ["--model", "hf:oracomputing/Qwen4-35B-A3B-Ora-GGUF"], answers="")
         self.assertIn("external repository: oracomputing/Qwen4-35B-A3B-Ora-GGUF", out, out)   # install_qwen4 recognised it
         self.assertNotIn("is a size of", out, out)
         self.assertIn("input ended", out, out)                                                # it stopped at a question, not at the routing
