@@ -1084,6 +1084,8 @@ int main(int argc, char** argv) {
     /// adapter is never reached (docs/photon-investigation.md §3.6, "What the output does to the tokens today").
     strata::photon::SidecarTensors photon_sidecar;
     bool photon_sidecar_read = false;
+    int photon_retrieval_tokens = 0;      // the container's `retrieval_tokens` (PromptRecall's window), read below
+    ink2::PhotonVocab photon_vocab;       // the model's vocabulary for PromptRecall, read when the session is on
     bool fast_kernels_flag = false;   // --fast-kernels: the card's opt-in fast kernel set (STRATA_INK_FAST_KERNELS=1)
     int tkl_chunk = 2048;
     int bench_prompt = 64, bench_gen = 32, spec_check_n = 0, ring_check_stride = 0, batch_check_n = 0;
@@ -1461,6 +1463,7 @@ int main(int argc, char** argv) {
                 // after it.  Nothing of it is re-read: the same tensors, the same figures.
                 photon_sidecar = want;
                 photon_sidecar_read = true;
+                photon_retrieval_tokens = static_cast<int>(pf.hierarchy().retrieval_tokens);
                 printf("  sidecar: width %llu rank %llu chunk %llu prefix %llu, %s\n",
                        (unsigned long long) want.width, (unsigned long long) want.rank,
                        (unsigned long long) want.chunk, (unsigned long long) want.prefix,
@@ -1586,6 +1589,22 @@ int main(int argc, char** argv) {
         } else {
             photon_session_on = true;
             cfg.photon = &photon_sidecar;
+            // PromptRecall needs each token's text; this engine gets ids only, so the vocabulary is read from the
+            // model's GGUF here (shard 0 of a split file holds the tokenizer).  A model that is not a GGUF file, or a
+            // read that fails, leaves recall off and says so.
+            const std::string& mp = cfg.model_path;
+            const bool is_gguf = mp.size() >= 5 && (mp.compare(mp.size() - 5, 5, ".gguf") == 0 || mp.compare(mp.size() - 5, 5, ".GGUF") == 0);
+            if (photon_retrieval_tokens > 0 && is_gguf) {
+                const std::string why = ink2::PhotonVocab::read_gguf(mp, photon_vocab);
+                if (!why.empty()) fprintf(stderr, "strata-inkling: PHOTON: recall off - the vocabulary could not be read (%s)\n", why.c_str());
+                else fprintf(stderr, "strata-inkling: PHOTON: vocabulary of %zu tokens read for recall\n", photon_vocab.size());
+            } else if (photon_retrieval_tokens > 0) {
+                fprintf(stderr, "strata-inkling: PHOTON: recall off - the vocabulary is read from a .gguf model only\n");
+            }
+            if (!photon_vocab.empty()) {
+                cfg.photon_vocab = &photon_vocab;
+                cfg.photon_retrieval = photon_retrieval_tokens;
+            }
         }
     }
     const int photon_visible_parallel = cfg.bopts.parallel;

@@ -553,6 +553,10 @@ struct ServeConfig {
     // PHOTON redesign (ink_photon_session.h, `.ai_note/plan-photon-redesign.md`): the sidecar of a run whose
     // STRATA_PHOTON_HIERARCHY=1 switch is on, or null.  Null is the shipped path: nothing below reads it then.
     const strata::photon::SidecarTensors* photon = nullptr;
+    // PHOTON recall (ink_photon_recall.h): the model's vocabulary and the container's `retrieval_tokens`.  An empty
+    // vocabulary or 0 turns recall off and the session is the tail + 16 parent rows.
+    const PhotonVocab* photon_vocab = nullptr;
+    int photon_retrieval = 0;
 };
 
 /// Where the prompt checkpoint of `ids` goes: prompt_len - 1 (the end of the prompt; the default), or with tail_role_token >= 0 and a system turn
@@ -678,6 +682,10 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 std::fprintf(stderr, "[ink-serve] PHOTON hierarchy: ON (experimental, STRATA_PHOTON_HIERARCHY=1) - chunk %d, prefix %d, tail %d; "
                              "%s; prefix reuse, checkpoints, parking and drafting are off for its requests\n",
                              photon_hier->chunk(), photon_hier->prefix(), photon_hier->tail(), PhotonSession::note());
+                std::fprintf(stderr, "[ink-serve] PHOTON recall: %s\n",
+                             (cfg.photon_vocab && !cfg.photon_vocab->empty() && cfg.photon_retrieval > 0)
+                                 ? ("on, " + std::to_string(cfg.photon_retrieval) + " tokens per window").c_str()
+                                 : "off (no vocabulary or retrieval_tokens 0): tail + 16 parent rows only");
             }
         }
     }
@@ -951,7 +959,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         // none of the reuse paths below may read it: no prefix match, no checkpoint, no parking, no file.
         rq.photon = (photon_hier != nullptr && pg.images.empty());
         if (rq.photon) {
-            rq.photon_session = PhotonSession(*photon_hier);
+            rq.photon_session = PhotonSession(*photon_hier, cfg.photon_vocab, cfg.photon_retrieval);
             rq.photon_pos = 0;
             rq.photon_cpos = 0;
             rq.photon_need_prefill = true;
@@ -1289,6 +1297,14 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             rq.photon_need_prefill = false;
             const auto steps = rq.photon_session.plan_prefill(rq.prompt_ids, photon_embed);
             if (!photon_run(rq, steps, true, err)) { proto("ERR fatal GPU error: %s", err.c_str()); return false; }
+            if (rq.photon_session.rollovers() > 0) {
+                std::string ranges;
+                for (const auto& r : rq.photon_session.recalled_ranges())
+                    ranges += " [" + std::to_string(r.first) + "," + std::to_string(r.second) + ")";
+                std::fprintf(stderr, "[ink-serve] PHOTON slot %d: prefill %d tokens -> coarse %d rows, recall %d token(s)%s, local %d positions\n",
+                             rq.slot, rq.prompt_len, rq.photon_cpos, rq.photon_session.recalled_now(),
+                             ranges.empty() ? "" : (" from" + ranges).c_str(), rq.photon_pos);
+            }
             rq.prefill_pos = rq.prompt_len;
             rq.prompt_ms = (now_s() - t0) * 1000.0;
             rq.cur_pos = rq.prompt_len;

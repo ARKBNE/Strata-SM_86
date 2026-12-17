@@ -1193,6 +1193,16 @@ if(STRATA_BUILD_TESTS AND TARGET strata_photon
   add_test(NAME ink_photon_session_test COMMAND ink_photon_session_test)
 endif()
 
+# PromptRecall of the same redesign (ink_photon_recall.h): exact prompt lines copied back after the parent rows.
+if(STRATA_BUILD_TESTS AND TARGET strata_photon
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/ink_photon_recall_test.cpp")
+  enable_testing()
+  add_executable(ink_photon_recall_test tests/core/ink_photon_recall_test.cpp)
+  target_include_directories(ink_photon_recall_test PRIVATE include src/inkling2)
+  target_link_libraries(ink_photon_recall_test PRIVATE strata_photon)
+  add_test(NAME ink_photon_recall_test COMMAND ink_photon_recall_test)
+endif()
+
 # The refusal rule of the same adapter (ink_photon_refusals.h): condition D's five names in the flags this program has,
 # and the engine's hidden size against the sidecar's `width`.  Host only, like the test above; the two are registered
 # together because they answer the same §3.5.5 question (4) and link the same `strata_photon`.

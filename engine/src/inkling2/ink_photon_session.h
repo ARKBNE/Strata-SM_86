@@ -23,6 +23,7 @@
 #include <string>
 #include <vector>
 
+#include "ink_photon_recall.h"
 #include "strata/photon/photon_sidecar.hpp"
 
 namespace ink2 {
@@ -180,13 +181,16 @@ struct PhotonStep {
 };
 
 /// The bookkeeping of one PHOTON conversation: which tokens are archived, which are in flight, when a rollover is.
-/// Mirrors `hiergen()` (256-379) without `PromptRecall`, the tool prefix and the active-turn prefix, which are the
-/// second step of `.ai_note/plan-photon-redesign.md` (Q2): this version keeps the tail and the 16 rows only, and says
-/// so in `note()`.
+/// Mirrors `hiergen()` (256-379) with `PromptRecall` (Q2 of `.ai_note/plan-photon-redesign.md`): after the 16 parent
+/// rows the local slot gets the archived prompt lines that best match the newest user paragraph
+/// (`retrieve_records`), and at a rollover during the answer also the newest instruction line(s) the chunk took away
+/// (`last_instruction_start`).  The tool prefix and the active-turn prefix (`photon_tool_prefix`,
+/// `photon_turn_state`) are not here yet: they only act on a prompt with a tool declaration, and `note()` says so.
 class PhotonSession {
 public:
     PhotonSession() = default;
-    explicit PhotonSession(const PhotonHierarchy& h) : h_(&h) {}
+    explicit PhotonSession(const PhotonHierarchy& h, const PhotonVocab* vocab = nullptr, int retrieval_tokens = 0)
+        : h_(&h), vocab_(vocab), retrieval_(retrieval_tokens) {}
 
     /// The prompt's split, the reference's own (265-277): the last `tail` tokens stay tokens; the rest is archived
     /// in `complete` chunks, the first one short by `partial` when the archive is not a whole number of chunks.
@@ -205,6 +209,10 @@ public:
         // budget is thousands of tokens, past any chunk, so the condition is `complete == 0` here.
         transition_tail_ = (complete_ == 0) ? h_->tail() : 0;
         rolling_tail_ = h_->tail();
+        length_ = length;
+        archived_ = archive;
+        recall_ = PhotonPromptRecall(vocab_, prompt, retrieval_);
+        instruction_start_ = rolling_tail_ ? recall_.last_instruction_start(rolling_tail_) : length;
         steps.push_back({PhotonStep::Kind::ResetLocal, {}, {}, 0});
         if (complete_ > 0) {
             std::vector<float> summaries;
@@ -220,6 +228,7 @@ public:
             steps.push_back({PhotonStep::Kind::CoarseRows, {}, summaries, complete_});
             coarse_len_ += complete_;
             steps.push_back({PhotonStep::Kind::ApplyParent, {}, {}, 0});
+            push_recall(steps, false);
             ++rollovers_;
         }
         current_.assign(prompt.begin() + archive, prompt.end());
@@ -245,8 +254,10 @@ public:
             steps.push_back({PhotonStep::Kind::CoarseRows, {}, s, 1});
             ++coarse_len_;
             current_.erase(current_.begin(), current_.begin() + consumed);
+            archived_ = std::min(length_, archived_ + consumed);
             steps.push_back({PhotonStep::Kind::ResetLocal, {}, {}, 0});
             steps.push_back({PhotonStep::Kind::ApplyParent, {}, {}, 0});
+            push_recall(steps, true);
             ++rollovers_;
             if (!current_.empty()) steps.push_back({PhotonStep::Kind::LocalTokens, current_, {}, static_cast<int>(current_.size())});
         } else {
@@ -264,17 +275,49 @@ public:
         complete_ = 0;
         transition_tail_ = 0;
         rollovers_ = 0;
+        recalled_now_ = 0;
+        recalled_max_ = 0;
     }
 
     int coarse_len() const { return coarse_len_; }
     int rollovers() const { return rollovers_; }
     int in_flight() const { return static_cast<int>(current_.size()); }
     /// The local slot's length right now: `prefix` rows once a parent was applied, plus the tokens in flight.
-    int local_len() const { return (coarse_len_ > 0 ? h_->prefix() : 0) + in_flight(); }
-    static const char* note() { return "PHOTON session: tail + 16 parent rows (no recall / tool / turn prefix yet)"; }
+    int local_len() const { return (coarse_len_ > 0 ? h_->prefix() : 0) + recalled_now_ + in_flight(); }
+    bool recall_on() const { return recall_.on(); }
+    /// Tokens copied back by the last rebuild of L, and the most of any rebuild (the reference's `copied`).
+    int recalled_now() const { return recalled_now_; }
+    int recalled_max() const { return recalled_max_; }
+    const std::vector<std::pair<int, int>>& recalled_ranges() const { return recall_.restored(); }
+    static const char* note() { return "PHOTON session: 16 parent rows + recall + tail (no tool / turn prefix yet)"; }
 
 private:
+    /// The part of the reference's `apply_parent()` after the parent rows (hiergen_model.h 299-307).
+    void push_recall(std::vector<PhotonStep>& steps, bool rollover) {
+        recalled_now_ = 0;
+        const int search_end = rollover ? std::min(archived_, instruction_start_) : archived_;
+        std::vector<int32_t> copy = recall_.retrieve_records(search_end);
+        if (rollover && archived_ > instruction_start_) {
+            const std::vector<int32_t>& p = recall_.tokens();
+            copy.insert(copy.end(), p.begin() + instruction_start_, p.begin() + archived_);
+        }
+        recalled_max_ = std::max(recalled_max_, static_cast<int>(copy.size()));
+        recalled_now_ = static_cast<int>(copy.size());
+        if (!copy.empty()) {
+            const int n = static_cast<int>(copy.size());
+            steps.push_back({PhotonStep::Kind::LocalTokens, std::move(copy), {}, n});
+        }
+    }
+
     const PhotonHierarchy* h_ = nullptr;
+    const PhotonVocab* vocab_ = nullptr;
+    int retrieval_ = 0;
+    PhotonPromptRecall recall_;
+    int length_ = 0;
+    int archived_ = 0;
+    int instruction_start_ = 0;
+    int recalled_now_ = 0;
+    int recalled_max_ = 0;
     std::vector<int32_t> current_;
     int coarse_len_ = 0;
     int complete_ = 0;
