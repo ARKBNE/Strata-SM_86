@@ -337,6 +337,15 @@ if(STRATA_BUILD_TESTS AND EXISTS "${_ink_engine_root}/tests/core/ink_photon_prim
   target_link_libraries(ink_photon_primitives_test PRIVATE strata_inkling_core)
   add_test(NAME ink_photon_primitives_test COMMAND ink_photon_primitives_test)
 endif()
+# PHOTON redesign, step 3: the session steps the serve loop runs (ink_serve.h `photon_step`), against a fake backend.
+# It includes ink_serve.h, so it also checks that the serve loop's PHOTON code compiles in a host-only build.
+if(STRATA_BUILD_TESTS AND EXISTS "${_ink_engine_root}/tests/core/ink_photon_serve_test.cpp")
+  add_executable(ink_photon_serve_test
+    ${_ink_engine_root}/tests/core/ink_photon_serve_test.cpp
+  )
+  target_link_libraries(ink_photon_serve_test PRIVATE strata_inkling_core)
+  add_test(NAME ink_photon_serve_test COMMAND ink_photon_serve_test)
+endif()
 # §6.4 item 4: the three readings of `SlotShortConvState` at a chunk rollover, measured against the state a
 # re-processed prefix leaves (`docs/photon-context-hook.md`).  It links the core for `shortconv4_step_f32` and takes
 # `SlotShortConvState` / `estimate_slot_bytes()` from `ink_batch.h`, so the step measured is the step the backend runs

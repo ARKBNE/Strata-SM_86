@@ -1570,6 +1570,27 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // PHOTON redesign (`.ai_note/plan-photon-redesign.md` 3.8): STRATA_PHOTON_HIERARCHY=1 runs a serve request as the
+    // reference's two sessions.  Inkling only, read once here; the shared `photon_hierarchy_applied()` stays false.  It
+    // needs a sidecar and `--serve`, and a second set of slots for the coarse sessions, so the backend is sized for
+    // twice `--parallel` before it is made.  Off - the default - changes nothing below.
+    bool photon_session_on = false;
+    if (const char* ph = std::getenv("STRATA_PHOTON_HIERARCHY"); ph && ph[0] == '1' && ph[1] == '\0') {
+        if (!photon_sidecar_read) {
+            fprintf(stderr, "strata-inkling: PHOTON: STRATA_PHOTON_HIERARCHY=1 needs --photon <container>: the plain path\n");
+        } else if (!mode_serve) {
+            fprintf(stderr, "strata-inkling: PHOTON: STRATA_PHOTON_HIERARCHY=1 runs in --serve only: the plain path\n");
+        } else if (2 * cfg.bopts.parallel > kMaxParallelSlots) {
+            fprintf(stderr, "strata-inkling: PHOTON: --parallel %d needs %d slots with the coarse sessions (max %d): the plain path\n",
+                    cfg.bopts.parallel, 2 * cfg.bopts.parallel, kMaxParallelSlots);
+        } else {
+            photon_session_on = true;
+            cfg.photon = &photon_sidecar;
+        }
+    }
+    const int photon_visible_parallel = cfg.bopts.parallel;
+    if (photon_session_on) cfg.bopts.parallel = 2 * photon_visible_parallel;
+
     auto backend = make_default_backend(cfg.force_cpu, &cfg.bopts);
 
     // §3.6 item 1 - the sidecar reaches the backend that runs the model.  This is the gap the reading found: the
@@ -1592,7 +1613,11 @@ int main(int argc, char** argv) {
     // 1.1 and 1.2 (`docs/photon-manual-verification.md`) are of that kind: `--photon <bundle> --selfcheck`, whose
     // criterion is the width line and exit 2, both already given by the report block.  They keep exactly their old
     // output, and with it the log those items quote.
-    if (photon_sidecar_read && !mode_info && !mode_export && !mode_selfcheck && !mode_bench && tkl_calib.empty() &&
+    // PHOTON redesign: with the two-session path on, the sidecar is NOT handed to the backend.  The hand-over feeds the
+    // earlier reading (`ink_photon_adapter.h`: `inject_rows()` overwrites token rows and `discard_after()` drops a
+    // chunk's K/V inside `forward_batch()` on the CPU), which would act on the local and coarse slots behind the
+    // session's back.  The session reads the sidecar through `cfg.photon` instead.
+    if (photon_sidecar_read && !photon_session_on && !mode_info && !mode_export && !mode_selfcheck && !mode_bench && tkl_calib.empty() &&
         tgen_in.empty() && tkl_corpus.empty() && kld_ref.empty() && dump_ref.empty() && ring_check_stride <= 0 &&
         batch_check_n <= 0 && spec_check_n <= 0) {
         if (ink_photon_set_sidecar(backend.get(), photon_sidecar)) {
@@ -1626,6 +1651,8 @@ int main(int argc, char** argv) {
     }
 
     if (mode_serve) {
+        // PHOTON redesign: the backend holds 2P slots; the serve loop shows P and keeps P..2P-1 for the coarse sessions
+        if (photon_session_on) cfg.bopts.parallel = photon_visible_parallel;
         const int rc = run_serve_loop(cfg, mf, *backend);
         // QUIT: free the backend here, as the old end of main did, then leave without exit()'s own teardown (leave_after_quit, ink_serve.h)
         backend.reset();
