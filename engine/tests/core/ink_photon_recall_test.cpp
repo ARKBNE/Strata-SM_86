@@ -254,9 +254,13 @@ int main() {
         for (int t : {2, 21, 1}) p5.push_back(t);                          // the newest call
         p5.push_back(18); for (int i = 0; i < 1500; ++i) p5.push_back(15); p5.push_back(1); // its result: 1,502 tokens
         const int pair_len = static_cast<int>(p5.size()) - c_first;
+        const int work_len = static_cast<int>(p5.size()) - (u_first + u_len);   // everything after the request
         const auto turn = photon_turn_state(&v2, p5, 16, 512, 384);
-        check(turn.tail == pair_len, "the newest call and its 1,500-token result are the local tail (" + std::to_string(turn.tail) + " of " +
-                                         std::to_string(pair_len) + ")");
+        // the work since the request (older call, its result, the history between, the newest call+result) is shorter
+        // than kRecentMax, so all of it is the local tail - which includes the newest call and its 1,500-token result
+        check(turn.tail == work_len && turn.tail >= pair_len,
+              "the work since the request, newest call and its 1,500-token result included, is the local tail (" +
+                  std::to_string(turn.tail) + " of " + std::to_string(work_len) + ")");
         check(static_cast<int>(turn.prefix.size()) == u_len,
               "and the user's message is kept whole in front of it (" + std::to_string(turn.prefix.size()) + " of " + std::to_string(u_len) + ")");
         check(!turn.prefix.empty() && turn.prefix.front() == 0 && turn.prefix[1] == 10, "the prefix starts with the request");
@@ -285,6 +289,31 @@ int main() {
         PhotonSession ss(h, &v2, 32, 768, 384);
         ss.plan_prefill(p6, embed);
         check(ss.turn_prefix_tokens() >= first_len, "through the session, too (" + std::to_string(ss.turn_prefix_tokens()) + ")");
+    }
+
+
+    {   // 9. many tool rounds: the recent rounds stay original tokens, up to kRecentMax, behind the request
+        std::vector<int32_t> p7 = {16, 19, 17, 20, 1};
+        p7.push_back(0);
+        for (int t : {10, 11, 12, 5, 6, 13}) p7.push_back(t);
+        for (int i = 0; i < 2500; ++i) p7.push_back(4);
+        p7.push_back(1);
+        const int after_request = static_cast<int>(p7.size());
+        for (int round = 0; round < 60; ++round) {                         // 60 rounds of about 400 tokens: 24,000 tokens
+            for (int t : {2, 21, 1}) p7.push_back(t);
+            p7.push_back(18); for (int i = 0; i < 300; ++i) p7.push_back(15); p7.push_back(1);
+            p7.push_back(0); for (int i = 0; i < 90; ++i) p7.push_back(4); p7.push_back(1);
+        }
+        const int since = static_cast<int>(p7.size()) - after_request;
+        const auto turn = photon_turn_state(&v2, p7, 16, 512, 384);
+        check(turn.tail == kRecentMax, "60 rounds: the newest " + std::to_string(kRecentMax) + " tokens of the work are the local tail (" +
+                                           std::to_string(turn.tail) + ", work " + std::to_string(since) + ")");
+        check(!turn.prefix.empty() && turn.prefix[1] == 10, "and the request is still kept in front");
+        // a short task: all of the work since the request is kept
+        std::vector<int32_t> p8(p7.begin(), p7.begin() + after_request + 3 * 397);
+        const auto shortt = photon_turn_state(&v2, p8, 16, 512, 384);
+        check(shortt.tail == static_cast<int>(p8.size()) - after_request, "3 rounds: all of the work is the local tail (" +
+                                                                             std::to_string(shortt.tail) + ")");
     }
 
     std::printf("%s\n", g_fail ? "SOME CHECKS FAILED" : "all checks passed");

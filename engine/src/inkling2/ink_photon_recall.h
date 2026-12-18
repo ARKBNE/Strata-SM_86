@@ -683,6 +683,8 @@ constexpr int kUserTurnMax = 4096;
 constexpr int kToolResultMax = 6144;
 /// A user message shorter than this is not "the request" for `photon_turn_state` (see there).
 constexpr int kRequestMin = 512;
+/// The most tokens of the work since the request (calls, results, the client's short messages) kept as the local tail.
+constexpr int kRecentMax = 8192;
 
 struct PhotonTurnState {
     int tail = 0;
@@ -750,9 +752,16 @@ inline PhotonTurnState photon_turn_state(const PhotonVocab* vocab, const std::ve
     // result of an agent is often longer (a file, a command's output); it still has to be seen whole, so it is also
     // widened up to `kToolResultMax` (the tail is original tokens, as before).
     if (from_call <= std::max(chunk / 2, kToolResultMax)) result.tail = from_call;
-    const int archive_end = length - result.tail;
     int request_end = -1;
     for (int i = request_first; i < tool_first; ++i) if (prompt[static_cast<size_t>(i)] == end) { request_end = i; break; }
+    // The newest call+result alone is not enough for a task of many tool rounds: the model no longer sees what it already
+    // ran and read, and runs the same listing again and again.  The work since the request is kept as original tokens
+    // too, its newest `kRecentMax` tokens (all of it when it is shorter), so the local tail is the recent rounds.
+    if (request_end >= 0) {
+        const int since_request = length - (request_end + 1);
+        result.tail = std::max(result.tail, std::min(since_request, kRecentMax));
+    }
+    const int archive_end = length - result.tail;
     // The reference keeps the request only when it is at most `limit / 2` (192 tokens).  A user message of an agent
     // client is the request plus a block of environment details, thousands of tokens, and the model must still see the
     // request in the tenth tool round: it is kept whole up to `kUserTurnMax`, as when no tool result follows it.
