@@ -687,7 +687,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 std::fprintf(stderr, "[ink-serve] PHOTON recall: %s\n",
                              (cfg.photon_vocab && !cfg.photon_vocab->empty() && cfg.photon_retrieval > 0)
                                  ? ("on, " + std::to_string(cfg.photon_retrieval) + " tokens per window, tool declaration up to " +
-                                    std::to_string(cfg.photon_tool_tokens) + ", active turn up to " + std::to_string(cfg.photon_turn_tokens)).c_str()
+                                    std::to_string(cfg.photon_tool_tokens > 0 ? std::max(cfg.photon_tool_tokens, PhotonSession::kToolDeclMax) : 0) + ", active turn up to " + std::to_string(cfg.photon_turn_tokens)).c_str()
                                  : "off (no vocabulary or retrieval_tokens 0): tail + 16 parent rows only");
             }
         }

@@ -184,6 +184,33 @@ int main() {
         check(s.tool_tokens() == 0 && s.turn_prefix_tokens() == 0, "no vocabulary: no declaration, no turn prefix (" + kinds + ")");
     }
 
+
+    {   // 5. a declaration longer than the container's 768: kept whole through the session (what Roo's tool list needs)
+        std::vector<int32_t> big = {16, 19, 17};                       // <|message_system|> tool_declare <|content_xml|>
+        for (int i = 0; i < 3000; ++i) big.push_back(20);               // 3000 tokens of schema
+        big.push_back(1);                                               // <|end_message|>
+        const int big_decl = static_cast<int>(big.size());
+        for (int line = 0; line < 300; ++line) for (int t : {4, 15, 4, 3}) big.push_back(t);
+        for (int t : {0, 10, 11, 12, 5, 6, 13, 1}) big.push_back(t);   // the newest request
+        PhotonSession s(h, &v2, 32, 768, 384);
+        const auto steps = s.plan_prefill(big, embed);
+        check(s.tool_tokens() == big_decl, "a 3,005-token declaration is kept whole although the container says 768 (" +
+                                               std::to_string(s.tool_tokens()) + ")");
+        // the container's budget 0 still turns the tool prefix off
+        PhotonSession off(h, &v2, 32, 0, 384);
+        off.plan_prefill(big, embed);
+        check(off.tool_tokens() == 0, "a tool budget of 0 keeps nothing");
+        // a declaration beyond the cap is dropped, never cut
+        std::vector<int32_t> huge = {16, 19, 17};
+        for (int i = 0; i < PhotonSession::kToolDeclMax + 10; ++i) huge.push_back(20);
+        huge.push_back(1);
+        for (int line = 0; line < 300; ++line) for (int t : {4, 15, 4, 3}) huge.push_back(t);
+        PhotonSession over(h, &v2, 32, 768, 384);
+        over.plan_prefill(huge, embed);
+        check(over.tool_tokens() == 0, "a declaration longer than kToolDeclMax is dropped, not cut in half");
+        (void)steps;
+    }
+
     std::printf("%s\n", g_fail ? "SOME CHECKS FAILED" : "all checks passed");
     return g_fail ? 1 : 0;
 }

@@ -188,6 +188,9 @@ struct PhotonStep {
 /// `photon_turn_state`) are not here yet: they only act on a prompt with a tool declaration, and `note()` says so.
 class PhotonSession {
 public:
+    /// The most tokens of a tool declaration the local slot keeps (see `plan_prefill`).
+    static constexpr int kToolDeclMax = 16384;
+
     PhotonSession() = default;
     /// `retrieval_tokens`, `tool_context_tokens` and `active_turn_tokens` are the container's own (`inkling-profile.json`:
     /// 32 / 768 / 384).  Without a vocabulary none of the three acts and the session is the tail + 16 parent rows.
@@ -208,7 +211,12 @@ public:
         const int ordinary_tail = h_->tail() > 0 ? (length < c ? length : h_->tail()) : length % c;
         // hiergen() 267-271: the tool declaration (a fixed prefix) and the active turn (the newest request and the
         // newest call/result pair) are kept as original tokens; the latter may lengthen the local tail.
-        tools_ = photon_tool_prefix(vocab_, prompt, length - ordinary_tail, tool_budget_);
+        // The container's `tool_context_tokens` (768) is the reference's budget for a small declaration.  An agent such as
+        // Roo declares dozens of tools, thousands of tokens: a declaration cut at 768 is dropped whole, and the model
+        // then invents tool names from its training.  So the declaration is kept entire (the local slot is as long as
+        // the context, `alloc_slot(.., max_ctx)`) up to `kToolDeclMax`; a budget of 0 still turns it off.
+        tools_ = photon_tool_prefix(vocab_, prompt, length - ordinary_tail,
+                                    tool_budget_ > 0 ? std::max(tool_budget_, kToolDeclMax) : 0);
         turn_ = photon_turn_state(vocab_, prompt, ordinary_tail, c, tools_.empty() ? 0 : turn_budget_);
         const int tail = turn_.tail;
         const int archive = length - tail;
