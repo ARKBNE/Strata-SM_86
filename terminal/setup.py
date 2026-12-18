@@ -8060,13 +8060,13 @@ def write_config(path: Path, cfg: dict):
 SETUP_KEYS = frozenset({"exe", "args", "cwd", "tokenizer", "model_name", "log", "lib_dirs", "port", "backend", "env",
                         "gpu", "gpus_asked", "gpus_by", "layer_split", "host", "api_key", "draft_vocab", "vision", "args_written", "ui_budget_work_gib", "shape_title", "state_epoch"})
 SETUP_ENV = frozenset({"STRATA_HIPBLASLT_TUNING", "STRATA_ROCBLAS_TUNING", "STRATA_RESIDENT_PIN", "STRATA_NO_ARENA_THP", "STRATA_MMQ_KQ", "STRATA_HC_Q8",
-                       "STRATA_ROUTE_TAIL_SKIP"}) | frozenset(GFX1103_SWITCHES) | frozenset(GFX1150_SWITCHES)   # the "env" entries setup writes (the gfx1103 switches are setup's too: a re-run refreshes them, they do not linger)
+                       "STRATA_ROUTE_TAIL_SKIP", "STRATA_PHOTON_HIERARCHY"}) | frozenset(GFX1103_SWITCHES) | frozenset(GFX1150_SWITCHES)   # the "env" entries setup writes (the gfx1103 switches are setup's too: a re-run refreshes them, they do not linger)
 # 0.1.44 added these three, written for Unsloth's files only (unsloth_default_env).  In any other model's config they are the
 # user's own (STRATA_ROUTE_TAIL_SKIP=0 to turn the tail skip off, STRATA_MMQ_KQ=1 ...): a setup run again keeps them there
 # (0.1.44 dropped them with the rest of SETUP_ENV).
 SETUP_ENV_UNSLOTH = frozenset({"STRATA_MMQ_KQ", "STRATA_HC_Q8", "STRATA_ROUTE_TAIL_SKIP"})
 # The only values setup writes for an entry that people also set by hand. STRATA_RESIDENT_PIN: setup writes "0" (ROCm, resident experts); a "1" is the person's (#6244).
-SETUP_ENV_VALUES = {"STRATA_RESIDENT_PIN": frozenset({"0"})}
+SETUP_ENV_VALUES = {"STRATA_RESIDENT_PIN": frozenset({"0"}), "STRATA_PHOTON_HIERARCHY": frozenset({"1"})}
 SETUP_VISION = frozenset({"exe", "cpu_exe", "mmproj", "model", "gpu", "max_tokens", "threads"})
 
 
@@ -14817,6 +14817,20 @@ def inkling_verify(dst: Path, name: str, own: bool) -> None:
 #: config and the start script are named after the container's file (`strata-<container stem>`).
 PHOTON_BUILD = "PHOTON"
 
+#: The PHOTON container the model menu lists by number (owner, 2026-12-18: "--setup の DL モデル一覧で PHOTON を標準で
+#: 選べるように").  It is the one container this tree was card-checked with (`photon-redesign`, Zoo + Roo on an RTX 3090:
+#: a task file read, a 10-row table built, a file edited, built, tested and committed).  Choosing it is the same as
+#: typing its page at "Which model?": `photon_format()` reads the repository's file list and its SHA256SUMS, and the
+#: container's own header names the family.
+PHOTON_MENU_REPO = "https://huggingface.co/Kiyo1130/Inkling2-mini-unlock-PHOTON"
+PHOTON_MENU_TITLE = "Inkling-2-Mini PHOTON"
+
+#: What a PHOTON install writes into the run config's `"env"`: the engine's two-session path
+#: (`ink_photon_session.h`, read by `ink_main.cpp`).  Without it the engine keeps the container's base model and
+#: runs the plain path - the long-chat behaviour the owner had to switch on by hand on 2026-12-17.  Never
+#: `STRATA_DEBUG`: that is a diagnosis switch, not a setting.
+PHOTON_ENV = {"STRATA_PHOTON_HIERARCHY": "1"}
+
 #: The families whose install route takes a PHOTON container (owner, 2026-12-15: a container is the model, and a new
 #: engine joins this list when its own install route can hand the container to its engine).  A family not in here is
 #: named, not installed (`main()`, the `_photon_source` block), and nothing in the PHOTON code knows a family name:
@@ -15325,6 +15339,8 @@ def install_inkling2(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
         # person's own `--gguf-dir` folder holds no container and is "off"): a setting of the config and not an
         # argument, so nothing of it reaches the engine's command line from here.
         cfg[photon_switch_wanted[0]] = photon_switch_wanted[1]
+        if photon_switch_wanted[1] != "off":          # the two-session path needs the container; "off" runs the plain path
+            cfg["env"] = {**(cfg.get("env") or {}), **PHOTON_ENV}
         cfg["photon_container"] = str(_PHOTON.get("url") or "")
         cfg["photon_box"] = _PHOTON["box"]
         cfg["photon_base"] = str(model_file)
@@ -16650,18 +16666,25 @@ def main() -> int:
             if not u.get("allowed"):
                 say(f"  -) {u['title']:20s} {u['by']} - {u['reason']}")
         allf = fams + rest
+        photon_slot = None                            # the listed PHOTON container: one more number (Inkling-2-Mini's engine runs it)
+        if not hip and any(f in INKLING_FAMILIES for f in allf):
+            photon_slot = str(len(allf) + 1)
+            say(f"  {photon_slot}) {cyan}{PHOTON_MENU_TITLE:20s}{reset} Inkling-2-Mini with the PHOTON long-context hierarchy, "
+                "one 17.6 GB container (base model + HierGen sidecar)   [experimental]")
         url_slot = "url"                              # the external-repository slot: type a Hugging Face page URL (or hf:owner/repo) instead of a number
         say(f"  -) {cyan}{'Hugging Face URL':20s}{reset} any repository's own Qwen4-35B-A3B GGUF files - answer \"url\" (or type the page URL / hf:owner/repo)")
         say("  -) a PHOTON model, typed here as well: its Hugging Face page URL, a file's page, a download address or a "
             "path - the container is the model, its own base.gguf runs and the HierGen sidecar is read out of it")
         if tier_note(ram, low_ram_vram(gpu)) and rec_fam == "swift":
             say("  " + tier_note(ram, low_ram_vram(gpu)))
-        answer = ask("Which model?", [*map(str, range(1, len(allf) + 1)), url_slot],
+        answer = ask("Which model?", [*map(str, range(1, len(allf) + 1)), *([photon_slot] if photon_slot else []), url_slot],
                      str(allf.index(rec_fam) + 1), a.yes,
                      free=free_answer_at)               # a `.photon` address typed here is this screen's own answer, not a mistake
         # ask() hands a typed URL on as "url:<address>": the address is what is read, never the marker in front of it
         # (photon_container_url("url:https://...") is None, which sent every pasted PHOTON page to the Qwen4 route).
         # A bare "url" answer asks for the address first, so both doors read the same address the same way.
+        if photon_slot and answer == photon_slot:     # the listed container: the same route as its page typed here
+            answer = "url:" + PHOTON_MENU_REPO
         typed = answer[4:] if answer.startswith("url:") else answer
         if answer == "url":
             typed = input("  Hugging Face page URL (or hf:owner/repo, #variant to pick one): ").strip()
