@@ -363,6 +363,58 @@ extern bool ink_cpu_backend_photon_report(const InkBackend* b, uint64_t& steps, 
 // and every run without a container on the shipped path: the caller reads `cur_pos` and moves it as it always has.
 extern bool ink_photon_slot_seq_len(const InkBackend* b, int slot, int& seq_len);
 
+// ---- PHOTON redesign (ink_photon_session.h, `.ai_note/plan-photon-redesign.md` 3.2, 2026-12-17) ------------------
+//
+// The two-session design of the reference needs three things of a backend, and two of them are new:
+//   1. feed embedding rows instead of token ids - already there: `StepBatch::img_embed_idx` / `img_embeds`;
+//   2. the output-norm hidden state of the last position a slot ran (`photon_last_hidden`);
+//   3. the normalised embedding of a token, for `summarize()` (`photon_embed_rows`).
+// Free functions recognised by `backend_name()`, like the hand-over above, so the ABI does not move.  The CPU pair is
+// defined in ink_cpu_backend.cpp, the CUDA trio in cuda/ink_cuda_backend.cu (step 4 of the plan).  The CPU backend
+// keeps every slot's last row unconditionally (one 9 KiB copy per step); the card copies it down only while a session
+// asked for it (`ink_photon_keep_hidden(b, true)`), because that copy needs a stream sync per forward.
+extern bool ink_cpu_backend_photon_last_hidden(const InkBackend* b, int slot, std::vector<float>& out);
+extern bool ink_cpu_backend_photon_embed_rows(const InkBackend* b, const int32_t* tokens, int n, float* out);
+#ifdef INKLING_ENABLE_CUDA
+extern bool ink_cuda_backend_photon_last_hidden(const InkBackend* b, int slot, std::vector<float>& out);
+extern bool ink_cuda_backend_photon_embed_rows(const InkBackend* b, const int32_t* tokens, int n, float* out);
+extern bool ink_cuda_backend_photon_keep_hidden(InkBackend* b, bool on);
+#endif
+
+inline bool ink_photon_last_hidden(const InkBackend* b, int slot, std::vector<float>& out) {
+    out.clear();
+    if (b == nullptr) return false;
+    const std::string name = b->backend_name();
+    if (name == "cpu") return ink_cpu_backend_photon_last_hidden(b, slot, out);
+#ifdef INKLING_ENABLE_CUDA
+    if (name.compare(0, 4, "cuda") == 0) return ink_cuda_backend_photon_last_hidden(b, slot, out);
+#endif
+    return false;
+}
+
+inline bool ink_photon_embed_rows(const InkBackend* b, const int32_t* tokens, int n, float* out) {
+    if (b == nullptr) return false;
+    const std::string name = b->backend_name();
+    if (name == "cpu") return ink_cpu_backend_photon_embed_rows(b, tokens, n, out);
+#ifdef INKLING_ENABLE_CUDA
+    if (name.compare(0, 4, "cuda") == 0) return ink_cuda_backend_photon_embed_rows(b, tokens, n, out);
+#endif
+    return false;
+}
+
+/// Ask the backend to keep each slot's last output-norm row from now on.  `true` when the backend does so (the CPU
+/// backend always does, so it answers `true` without a change); `false` for a backend without the primitive.
+inline bool ink_photon_keep_hidden(InkBackend* b, bool on) {
+    if (b == nullptr) return false;
+    const std::string name = b->backend_name();
+    if (name == "cpu") return true;
+#ifdef INKLING_ENABLE_CUDA
+    if (name.compare(0, 4, "cuda") == 0) return ink_cuda_backend_photon_keep_hidden(b, on);
+#endif
+    (void)on;
+    return false;
+}
+
 /// Which of the two backends of this tree is `b`, by `backend_name()` - the interface's own question, so no RTTI.
 ///
 /// `ink_photon_backend_name()` answers the name a PHOTON run's sidecar can be handed to (`"cpu"`, and the three

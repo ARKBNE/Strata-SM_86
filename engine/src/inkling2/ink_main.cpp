@@ -1084,6 +1084,10 @@ int main(int argc, char** argv) {
     /// adapter is never reached (docs/photon-investigation.md §3.6, "What the output does to the tokens today").
     strata::photon::SidecarTensors photon_sidecar;
     bool photon_sidecar_read = false;
+    int photon_retrieval_tokens = 0;      // the container's `retrieval_tokens` (PromptRecall's window), read below
+    int photon_tool_tokens = 0;           // `tool_context_tokens`: the tool declaration kept as original tokens
+    int photon_turn_tokens = 0;           // `active_turn_tokens`: the newest request and call/result pair
+    ink2::PhotonVocab photon_vocab;       // the model's vocabulary for PromptRecall, read when the session is on
     bool fast_kernels_flag = false;   // --fast-kernels: the card's opt-in fast kernel set (STRATA_INK_FAST_KERNELS=1)
     int tkl_chunk = 2048;
     int bench_prompt = 64, bench_gen = 32, spec_check_n = 0, ring_check_stride = 0, batch_check_n = 0;
@@ -1461,6 +1465,9 @@ int main(int argc, char** argv) {
                 // after it.  Nothing of it is re-read: the same tensors, the same figures.
                 photon_sidecar = want;
                 photon_sidecar_read = true;
+                photon_retrieval_tokens = static_cast<int>(pf.hierarchy().retrieval_tokens);
+                photon_tool_tokens = static_cast<int>(pf.hierarchy().tool_context_tokens);
+                photon_turn_tokens = static_cast<int>(pf.hierarchy().active_turn_tokens);
                 printf("  sidecar: width %llu rank %llu chunk %llu prefix %llu, %s\n",
                        (unsigned long long) want.width, (unsigned long long) want.rank,
                        (unsigned long long) want.chunk, (unsigned long long) want.prefix,
@@ -1570,6 +1577,45 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // PHOTON redesign (`.ai_note/plan-photon-redesign.md` 3.8): STRATA_PHOTON_HIERARCHY=1 runs a serve request as the
+    // reference's two sessions.  Inkling only, read once here; the shared `photon_hierarchy_applied()` stays false.  It
+    // needs a sidecar and `--serve`, and a second set of slots for the coarse sessions, so the backend is sized for
+    // twice `--parallel` before it is made.  Off - the default - changes nothing below.
+    bool photon_session_on = false;
+    if (const char* ph = std::getenv("STRATA_PHOTON_HIERARCHY"); ph && ph[0] == '1' && ph[1] == '\0') {
+        if (!photon_sidecar_read) {
+            fprintf(stderr, "strata-inkling: PHOTON: STRATA_PHOTON_HIERARCHY=1 needs --photon <container>: the plain path\n");
+        } else if (!mode_serve) {
+            fprintf(stderr, "strata-inkling: PHOTON: STRATA_PHOTON_HIERARCHY=1 runs in --serve only: the plain path\n");
+        } else if (2 * cfg.bopts.parallel > kMaxParallelSlots) {
+            fprintf(stderr, "strata-inkling: PHOTON: --parallel %d needs %d slots with the coarse sessions (max %d): the plain path\n",
+                    cfg.bopts.parallel, 2 * cfg.bopts.parallel, kMaxParallelSlots);
+        } else {
+            photon_session_on = true;
+            cfg.photon = &photon_sidecar;
+            // PromptRecall needs each token's text; this engine gets ids only, so the vocabulary is read from the
+            // model's GGUF here (shard 0 of a split file holds the tokenizer).  A model that is not a GGUF file, or a
+            // read that fails, leaves recall off and says so.
+            const std::string& mp = cfg.model_path;
+            const bool is_gguf = mp.size() >= 5 && (mp.compare(mp.size() - 5, 5, ".gguf") == 0 || mp.compare(mp.size() - 5, 5, ".GGUF") == 0);
+            if (photon_retrieval_tokens > 0 && is_gguf) {
+                const std::string why = ink2::PhotonVocab::read_gguf(mp, photon_vocab);
+                if (!why.empty()) fprintf(stderr, "strata-inkling: PHOTON: recall off - the vocabulary could not be read (%s)\n", why.c_str());
+                else fprintf(stderr, "strata-inkling: PHOTON: vocabulary of %zu tokens read for recall\n", photon_vocab.size());
+            } else if (photon_retrieval_tokens > 0) {
+                fprintf(stderr, "strata-inkling: PHOTON: recall off - the vocabulary is read from a .gguf model only\n");
+            }
+            if (!photon_vocab.empty()) {
+                cfg.photon_vocab = &photon_vocab;
+                cfg.photon_retrieval = photon_retrieval_tokens;
+                cfg.photon_tool_tokens = photon_tool_tokens;
+                cfg.photon_turn_tokens = photon_turn_tokens;
+            }
+        }
+    }
+    const int photon_visible_parallel = cfg.bopts.parallel;
+    if (photon_session_on) cfg.bopts.parallel = 2 * photon_visible_parallel;
+
     auto backend = make_default_backend(cfg.force_cpu, &cfg.bopts);
 
     // §3.6 item 1 - the sidecar reaches the backend that runs the model.  This is the gap the reading found: the
@@ -1592,7 +1638,11 @@ int main(int argc, char** argv) {
     // 1.1 and 1.2 (`docs/photon-manual-verification.md`) are of that kind: `--photon <bundle> --selfcheck`, whose
     // criterion is the width line and exit 2, both already given by the report block.  They keep exactly their old
     // output, and with it the log those items quote.
-    if (photon_sidecar_read && !mode_info && !mode_export && !mode_selfcheck && !mode_bench && tkl_calib.empty() &&
+    // PHOTON redesign: with the two-session path on, the sidecar is NOT handed to the backend.  The hand-over feeds the
+    // earlier reading (`ink_photon_adapter.h`: `inject_rows()` overwrites token rows and `discard_after()` drops a
+    // chunk's K/V inside `forward_batch()` on the CPU), which would act on the local and coarse slots behind the
+    // session's back.  The session reads the sidecar through `cfg.photon` instead.
+    if (photon_sidecar_read && !photon_session_on && !mode_info && !mode_export && !mode_selfcheck && !mode_bench && tkl_calib.empty() &&
         tgen_in.empty() && tkl_corpus.empty() && kld_ref.empty() && dump_ref.empty() && ring_check_stride <= 0 &&
         batch_check_n <= 0 && spec_check_n <= 0) {
         if (ink_photon_set_sidecar(backend.get(), photon_sidecar)) {
@@ -1626,6 +1676,8 @@ int main(int argc, char** argv) {
     }
 
     if (mode_serve) {
+        // PHOTON redesign: the backend holds 2P slots; the serve loop shows P and keeps P..2P-1 for the coarse sessions
+        if (photon_session_on) cfg.bopts.parallel = photon_visible_parallel;
         const int rc = run_serve_loop(cfg, mf, *backend);
         // QUIT: free the backend here, as the old end of main did, then leave without exit()'s own teardown (leave_after_quit, ink_serve.h)
         backend.reset();

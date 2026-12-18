@@ -122,6 +122,11 @@ struct CpuSlot {
     InkPhotonRun photon_run;
     bool photon_run_built = false;   // whether `photon_run` was ever given the run's own sidecar
 
+    // PHOTON redesign (ink_photon_session.h, 2026-12-17): the output-norm hidden state of the LAST position this slot
+    // ran, the reference's `Session::hidden()` (`llama_get_embeddings_ith(ctx, -1)`, convert_unlock.cpp 484-488).  Kept
+    // for every step - one row, 9 KiB - so the coarse slot of a PHOTON conversation can be read after its rows went in.
+    std::vector<float> last_hidden;
+
     // Prompt-end conversation checkpoint (#6627)
     bool ckpt_valid = false;
     int ckpt_seq_len = 0;
@@ -366,6 +371,7 @@ public:
         // they pooled into leave with the tokens, exactly as `kv.reset()` takes the K/V of the chunk that ran.  A run
         // with no sidecar never built one, so this is a clear of an empty run and nothing else.
         if (slots_[slot].photon_run_built) slots_[slot].photon_run.clear();
+        slots_[slot].last_hidden.clear();
     }
 
     bool save_prompt_checkpoint(int slot, int seq_len) override {
@@ -1197,6 +1203,22 @@ public:
         }
         maybe_tap(c_.n_visits, h_norm);
 
+        // PHOTON redesign: each slot keeps the output-norm row of the last position of this step (the highest `pos`
+        // among its rows), which is what the reference reads after it feeds the coarse session.
+        {
+            std::vector<int> last_b(slots_.size(), -1);
+            for (int b = 0; b < B; ++b) {
+                const int s = batch.slot_ids[b];
+                if (last_b[static_cast<size_t>(s)] < 0 || batch.pos[b] >= batch.pos[last_b[static_cast<size_t>(s)]])
+                    last_b[static_cast<size_t>(s)] = b;
+            }
+            for (size_t s = 0; s < slots_.size(); ++s) {
+                if (last_b[s] < 0) continue;
+                const float* src = h_norm.data() + static_cast<size_t>(last_b[s]) * D;
+                slots_[s].last_hidden.assign(src, src + D);
+            }
+        }
+
         // Update slot seq_len and DSpark context cache
         for (int b = 0; b < B; ++b) {
             auto& sl = slots_[batch.slot_ids[b]];
@@ -1502,6 +1524,8 @@ private:
     friend bool ink2::ink_cpu_backend_set_photon_sidecar(InkBackend*, const strata::photon::SidecarTensors&);
     friend bool ink2::ink_cpu_backend_photon_report(const InkBackend*, uint64_t&, bool&, std::string&);
     friend bool ink2::ink_photon_slot_seq_len(const InkBackend*, int, int&);
+    friend bool ink2::ink_cpu_backend_photon_last_hidden(const InkBackend*, int, std::vector<float>&);
+    friend bool ink2::ink_cpu_backend_photon_embed_rows(const InkBackend*, const int32_t*, int, float*);
 
     const InkModelFile* model_ = nullptr;
     BackendOpts opts_;
@@ -1671,6 +1695,43 @@ bool ink_photon_slot_seq_len(const InkBackend* b, int slot, int& seq_len) {
     const CpuSlot& sl = cpu.slots_[static_cast<size_t>(slot)];
     if (!sl.allocated) return false;
     seq_len = sl.kv.seq_len;
+    return true;
+}
+
+// PHOTON redesign, primitive 2 (`.ai_note/plan-photon-redesign.md` 3.2): the output-norm hidden state of the last
+// position `slot` ran.  `false` for another backend, an unallocated slot, or a slot that has not run a step since its
+// last reset.
+bool ink_cpu_backend_photon_last_hidden(const InkBackend* b, int slot, std::vector<float>& out) {
+    out.clear();
+    if (b == nullptr || std::strcmp(b->backend_name(), "cpu") != 0) return false;
+    const CpuBackend& cpu = static_cast<const CpuBackend&>(*b);
+    if (slot < 0 || slot >= static_cast<int>(cpu.slots_.size())) return false;
+    const CpuSlot& sl = cpu.slots_[static_cast<size_t>(slot)];
+    if (!sl.allocated || sl.last_hidden.empty()) return false;
+    out = sl.last_hidden;
+    return true;
+}
+
+// PHOTON redesign, primitive 3 (Q1 of the plan: the table in RAM).  The normalised embedding of `n` tokens into
+// `out` (n x hidden): the same lookup + `embed_norm` RMSNorm the forward's step 1 runs (forward_batch, "1.
+// Embeddings"), which is the reference's `Weights::normalized_embedding()` (`row * rsqrt(mean(row^2) + eps) * norm`,
+// convert_unlock.cpp 145-151).  The table is the one the backend already holds (`packed_trunk_`), so no second copy
+// lives in RAM.  A token outside the vocabulary is refused rather than read past the table.
+bool ink_cpu_backend_photon_embed_rows(const InkBackend* b, const int32_t* tokens, int n, float* out) {
+    if (b == nullptr || tokens == nullptr || out == nullptr || n <= 0) return false;
+    if (std::strcmp(b->backend_name(), "cpu") != 0) return false;
+    const CpuBackend& cpu = static_cast<const CpuBackend&>(*b);
+    const auto e = cpu.packed_trunk_.find("model.llm.embed.weight");
+    const auto w = cpu.trunk_f32_.find("model.llm.embed_norm.weight");
+    if (e == cpu.packed_trunk_.end() || w == cpu.trunk_f32_.end()) return false;
+    const int D = cpu.c_.hidden;
+    const int rows = static_cast<int>(e->second.info.rows());
+    std::vector<float> raw(static_cast<size_t>(D));
+    for (int i = 0; i < n; ++i) {
+        if (tokens[i] < 0 || tokens[i] >= rows) return false;
+        CpuBackend::decode_packed_row(e->second, tokens[i], raw.data());
+        strata::inkling2::rms_norm_f32(raw.data(), w->second.data(), out + static_cast<size_t>(i) * D, D, cpu.c_.rms_eps);
+    }
     return true;
 }
 

@@ -362,6 +362,9 @@ public:
 
     friend bool ink_cuda_backend_set_photon_sidecar(InkBackend*, const strata::photon::SidecarTensors&);
     friend bool ink_cuda_backend_photon_report(const InkBackend*, uint64_t&, bool&, std::string&);
+    friend bool ink_cuda_backend_photon_last_hidden(const InkBackend*, int, std::vector<float>&);
+    friend bool ink_cuda_backend_photon_embed_rows(const InkBackend*, const int32_t*, int, float*);
+    friend bool ink_cuda_backend_photon_keep_hidden(InkBackend*, bool);
 
     int effective_max_ctx() const override { return initialized_ ? eff_max_ctx_ : 0; }
     int effective_chunk() const override { return initialized_ ? eff_chunk_run_ : 0; }
@@ -1057,6 +1060,7 @@ public:
         if (slot >= 0 && slot < (int)slot_hists_.size()) slot_hists_[slot].clear();
         if (slot == 0) { dspark_slot_ = -1; tree_snap_ready_ = false; pld_hist_.clear(); slot0_hist_.clear(); }
         if (bspec_) bspec_->reset_slot(slot);
+        if (slot < (int)photon_last_hidden_.size()) photon_last_hidden_[(size_t)slot].clear();
     }
 
     // #6627: Save/restore slot's ShortConv (3.83 MB) + 40 SWA KV ring windows (<=160 MiB in host RAM) + DSpark SWA KV
@@ -1806,6 +1810,7 @@ public:
                         ? runner_->forward_seq_allvram_macro(all_toks.data(), p0_all, total_m, slot, want_taps_lm, last_mc, tap_cb)
                         : runner_->forward_seq_layer_major(all_toks.data(), p0_all, total_m, slot, want_taps_lm, last_mc, tap_cb);
                     if (ok_lm && last_mc > 0) {
+                        photon_keep_last_hidden(slot, last_mc - 1);
                         const int base_off = total_m - last_mc;
                         std::vector<int> loc_idx, dst_rows;
                         for (int k = 0; k < last_mc; ++k) {
@@ -1894,6 +1899,7 @@ public:
                 // know what this costs and whether the step's CUDA Graph capture survives it, so both are written into
                 // docs/photon-manual-verification.md and nothing is measured here.
                 photon_run_rows(slot, toks.data(), M, runner_->d_cur);
+                photon_keep_last_hidden(slot, M - 1);
                 runner_->has_img_step = false;
 
                 if (batch.capture_taps && dspark_ && dspark_->ready && !dspark_->multislot_ready && slot == 0 && p0 + M <= dspark_->max_ctx) {
@@ -1969,6 +1975,8 @@ public:
                 const bool pf = runner_->prof_enabled;
                 auto tb0 = std::chrono::steady_clock::now();
                 runner_->forward_batched(dec_toks.data(), dec_slots.data(), dec_pos.data(), B, want_taps);
+                if (photon_keep_hidden_)
+                    for (int k = 0; k < B; ++k) photon_keep_last_hidden(dec_slots[k], k);
                 if (pf) {
                     INK_CK(cudaStreamSynchronize(runner_->st));
                     p_step_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb0).count();
@@ -3017,6 +3025,45 @@ public:
     // Graph capture of the step would survive it (the capture condition is ink_runner.cuh 7390) and how the card's
     // answer compares with the reference (docs/photon-acceptance.md condition C) need a card and are written into
     // docs/photon-manual-verification.md, not measured here.
+    // PHOTON redesign, primitive 2 on the card (`.ai_note/plan-photon-redesign.md` 3.2): keep the output-norm row of
+    // the LAST position a slot ran, because `runner_->d_h_norm` is a scratch buffer the next forward overwrites.
+    // Called right after each forward with the row index of that slot's last position inside `d_h_norm`.  Only when a
+    // PHOTON session asked for it (`photon_keep_hidden_`), so a run without one pays nothing: no copy, no sync.
+    void photon_keep_last_hidden(int slot, int row) {
+        if (!photon_keep_hidden_ || slot < 0 || row < 0) return;
+        if ((int)photon_last_hidden_.size() <= slot) photon_last_hidden_.resize((size_t)slot + 1);
+        auto& dst = photon_last_hidden_[(size_t)slot];
+        dst.resize((size_t)strata::ink::kInkHidden);
+        INK_CK(cudaMemcpyAsync(dst.data(), runner_->d_h_norm + (size_t)row * strata::ink::kInkHidden,
+                               (size_t)strata::ink::kInkHidden * sizeof(float), cudaMemcpyDeviceToHost, runner_->st));
+        INK_CK(cudaStreamSynchronize(runner_->st));
+    }
+
+    // PHOTON redesign, primitive 3 on the card: the normalised embedding of `n` tokens, through the engine's own embed
+    // kernel (`k_ink_embed_norm`: lookup + `embed_norm` RMSNorm, the same rows step 1 of every forward writes) into a
+    // buffer of its own, so a forward's `d_cur` is never touched.  Chunks of `kPhotonEmbedChunk` tokens; the device
+    // buffers are allocated on first use and freed in `cleanup()`.
+    bool photon_embed_rows(const int32_t* tokens, int n, float* out) {
+        if (!initialized_ || tokens == nullptr || out == nullptr || n <= 0) return false;
+        constexpr int kPhotonEmbedChunk = 512;
+        const size_t D = (size_t)strata::ink::kInkHidden;
+        if (!d_photon_tok_) INK_CK(cudaMalloc(&d_photon_tok_, (size_t)kPhotonEmbedChunk * sizeof(int32_t)));
+        if (!d_photon_emb_) INK_CK(cudaMalloc(&d_photon_emb_, (size_t)kPhotonEmbedChunk * D * sizeof(float)));
+        const auto& ei = model_.tinfo("model.llm.embed.weight");
+        const int vocab_rows = (int)ei.rows();
+        for (int i = 0; i < n; ++i) if (tokens[i] < 0 || tokens[i] >= vocab_rows) return false;
+        for (int off = 0; off < n; off += kPhotonEmbedChunk) {
+            const int m = std::min(kPhotonEmbedChunk, n - off);
+            INK_CK(cudaMemcpyAsync(d_photon_tok_, tokens + off, (size_t)m * sizeof(int32_t), cudaMemcpyHostToDevice, runner_->st));
+            strata::ink::k_ink_embed_norm<<<m, 256, 0, runner_->st>>>(
+                model_.embed_ptr(), ei.fmt, (const float*)model_.trunk_ptr("model.llm.embed_norm.weight"),
+                d_photon_tok_, nullptr, nullptr, d_photon_emb_, m, strata::ink::kInkHidden);
+            INK_CK(cudaMemcpyAsync(out + (size_t)off * D, d_photon_emb_, (size_t)m * D * sizeof(float), cudaMemcpyDeviceToHost, runner_->st));
+        }
+        INK_CK(cudaStreamSynchronize(runner_->st));
+        return true;
+    }
+
     void photon_run_rows(int slot, const int32_t* toks, int M, const float* rows) {
         if (!photon_sidecar_given_ || M <= 0 || toks == nullptr || rows == nullptr) return;
         if (photon_rows_.size() < (size_t)M * strata::ink::kInkHidden)
@@ -3053,6 +3100,8 @@ private:
         if (d_sconv_snap_) { cudaFree(d_sconv_snap_); d_sconv_snap_ = nullptr; }
         if (d_test_steal_) { cudaFree(d_test_steal_); d_test_steal_ = nullptr; }
         if (d_h_sel_)      { cudaFree(d_h_sel_); d_h_sel_ = nullptr; }
+        if (d_photon_tok_) { cudaFree(d_photon_tok_); d_photon_tok_ = nullptr; }
+        if (d_photon_emb_) { cudaFree(d_photon_emb_); d_photon_emb_ = nullptr; }
         if (d_sel_idx_)    { cudaFree(d_sel_idx_); d_sel_idx_ = nullptr; }
         if (h_logits_pin_) { cudaFreeHost(h_logits_pin_); h_logits_pin_ = nullptr; h_logits_cap_ = 0; }
         topk_.free_all();
@@ -3190,6 +3239,11 @@ private:
     uint64_t photon_steps_ = 0;       // how many forwards asked it
     std::vector<float> photon_rows_;  // the rows that were copied down (pageable: nothing of the card overlaps with it)
     std::vector<uint64_t> photon_ids_;   // the same chunk's tokens, widened for the shared arithmetic
+    // PHOTON redesign: the last output-norm row per slot (host copies), filled only while a session asks for it
+    bool photon_keep_hidden_ = false;
+    int32_t* d_photon_tok_ = nullptr;    // photon_embed_rows' own token and row buffers (never `d_cur`)
+    float*   d_photon_emb_ = nullptr;
+    std::vector<std::vector<float>> photon_last_hidden_;
 
     std::vector<std::vector<int32_t>> slot_hists_;
     int    c64_gov_steps_    = 0;
@@ -3236,6 +3290,35 @@ bool ink_cuda_backend_photon_report(const InkBackend* b, uint64_t& steps, bool& 
     applied = cu.photon_applied_;
     why = cu.photon_last_why_;
     return true;
+}
+
+// PHOTON redesign (ink_backend.h "PHOTON redesign"): the card's pair of the CPU primitives, plus the switch that
+// makes the backend keep each slot's last output-norm row (off by default, so a run without a session pays nothing).
+bool ink_cuda_backend_photon_keep_hidden(InkBackend* b, bool on) {
+    if (b == nullptr) return false;
+    const std::string name = b->backend_name();
+    if (name.compare(0, 4, "cuda") != 0) return false;
+    static_cast<InkCudaBackend&>(*b).photon_keep_hidden_ = on;
+    return true;
+}
+
+bool ink_cuda_backend_photon_last_hidden(const InkBackend* b, int slot, std::vector<float>& out) {
+    out.clear();
+    if (b == nullptr) return false;
+    const std::string name = b->backend_name();
+    if (name.compare(0, 4, "cuda") != 0) return false;
+    const InkCudaBackend& cu = static_cast<const InkCudaBackend&>(*b);
+    if (slot < 0 || slot >= (int)cu.photon_last_hidden_.size() || cu.photon_last_hidden_[(size_t)slot].empty()) return false;
+    out = cu.photon_last_hidden_[(size_t)slot];
+    return true;
+}
+
+bool ink_cuda_backend_photon_embed_rows(const InkBackend* b, const int32_t* tokens, int n, float* out) {
+    if (b == nullptr) return false;
+    const std::string name = b->backend_name();
+    if (name.compare(0, 4, "cuda") != 0) return false;
+    // the buffers are the backend's own scratch, so the call is logically const for the caller
+    return const_cast<InkCudaBackend&>(static_cast<const InkCudaBackend&>(*b)).photon_embed_rows(tokens, n, out);
 }
 
 bool ink_cuda_q8f_supported(int gpu_index) {

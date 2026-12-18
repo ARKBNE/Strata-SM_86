@@ -29,6 +29,7 @@
 #include "ink_conv_disk.h"
 #include "ink_gov.h"
 #include "ink_manifest.h"
+#include "ink_photon_session.h"
 #include "ink_pic_reuse.h"
 #include "ink_vision.h"
 #include "ink_vision_policy.h"
@@ -501,6 +502,14 @@ struct ActiveReq {
     // without a PHOTON path answers `false` and this stays -1, so the shipped path reads its own counter and nothing
     // else (`prepare_req` resets it to -1 with the rest of the request's state).
     int last_pos = -1;
+    // PHOTON redesign: the request runs as the reference's two sessions (`run_photon_step` below) and not through the
+    // batched prefill / decode of this loop.  `photon_pos` is the local slot's next position (it restarts at every
+    // rollover) and `photon_cpos` the coarse slot's.
+    bool photon = false;
+    PhotonSession photon_session;
+    int photon_pos = 0;
+    int photon_cpos = 0;
+    bool photon_need_prefill = false;
     bool shared_pending = false;
     bool ckpt_pending = false;                // true while prefilling up to ckpt_at to save the prompt checkpoint
     int ckpt_at = 0;                          // where that checkpoint is taken: prompt_len - 1, or one token before the trailing level turn (--tail-role-token)
@@ -541,6 +550,15 @@ struct ServeConfig {
     std::string conv_cache_dir;
     int64_t conv_cache_bytes = 0;
     std::string version = "0.1.74";
+    // PHOTON redesign (ink_photon_session.h, `.ai_note/plan-photon-redesign.md`): the sidecar of a run whose
+    // STRATA_PHOTON_HIERARCHY=1 switch is on, or null.  Null is the shipped path: nothing below reads it then.
+    const strata::photon::SidecarTensors* photon = nullptr;
+    // PHOTON recall (ink_photon_recall.h): the model's vocabulary and the container's `retrieval_tokens`.  An empty
+    // vocabulary or 0 turns recall off and the session is the tail + 16 parent rows.
+    const PhotonVocab* photon_vocab = nullptr;
+    int photon_retrieval = 0;
+    int photon_tool_tokens = 0;     // the container's `tool_context_tokens`: the tool declaration kept as original tokens
+    int photon_turn_tokens = 0;     // the container's `active_turn_tokens`: the newest request and call/result pair
 };
 
 /// Where the prompt checkpoint of `ids` goes: prompt_len - 1 (the end of the prompt; the default), or with tail_role_token >= 0 and a system turn
@@ -642,6 +660,36 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         if (!backend.alloc_slot(s, cfg.bopts.max_ctx, cfg.bopts.kv_dtype, aerr)) {
             proto("ERR alloc_slot %d: %s", s, aerr.c_str());
             return 1;
+        }
+    }
+    // PHOTON redesign: one coarse slot per visible slot, at `P + s`, past what the protocol shows.  ink_main.cpp sized
+    // the backend for 2P slots (`bopts.parallel`), so this is a second set of the same slots and nothing new in the
+    // backend.  `photon_hier` is null on every run without the switch, and then nothing here is reached.
+    const PhotonHierarchy photon_hier_obj = cfg.photon ? PhotonHierarchy(*cfg.photon) : PhotonHierarchy();
+    const PhotonHierarchy* photon_hier = nullptr;
+    if (cfg.photon) {
+        if (!photon_hier_obj.ready()) {
+            std::fprintf(stderr, "[ink-serve] PHOTON: the sidecar cannot run the session (%s): the plain path\n", photon_hier_obj.why().c_str());
+        } else if (!ink_photon_keep_hidden(&backend, true)) {
+            std::fprintf(stderr, "[ink-serve] PHOTON: the %s backend has no last-hidden primitive: the plain path\n", backend.backend_name());
+        } else {
+            bool ok = true;
+            for (int s = 0; s < P && ok; ++s) {
+                std::string aerr;
+                ok = backend.alloc_slot(P + s, cfg.bopts.max_ctx, cfg.bopts.kv_dtype, aerr);
+                if (!ok) std::fprintf(stderr, "[ink-serve] PHOTON: the coarse slot %d could not be allocated (%s): the plain path\n", P + s, aerr.c_str());
+            }
+            if (ok) {
+                photon_hier = &photon_hier_obj;
+                std::fprintf(stderr, "[ink-serve] PHOTON hierarchy: ON (experimental, STRATA_PHOTON_HIERARCHY=1) - chunk %d, prefix %d, tail %d; "
+                             "%s; prefix reuse, checkpoints, parking and drafting are off for its requests\n",
+                             photon_hier->chunk(), photon_hier->prefix(), photon_hier->tail(), PhotonSession::note());
+                std::fprintf(stderr, "[ink-serve] PHOTON recall: %s\n",
+                             (cfg.photon_vocab && !cfg.photon_vocab->empty() && cfg.photon_retrieval > 0)
+                                 ? ("on, " + std::to_string(cfg.photon_retrieval) + " tokens per window, tool declaration up to " +
+                                    std::to_string(cfg.photon_tool_tokens > 0 ? std::max(cfg.photon_tool_tokens, PhotonSession::kToolDeclMax) : 0) + ", active turn up to " + std::to_string(cfg.photon_turn_tokens)).c_str()
+                                 : "off (no vocabulary or retrieval_tokens 0): tail + 16 parent rows only");
+            }
         }
     }
 
@@ -755,6 +803,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     };
     // the slot's conversation (rq.prompt_ckpt_prefix is what its checkpoint covers) goes to host RAM; false: nothing parked (too short, off, no room, the backend cannot)
     auto park_current = [&](ActiveReq& rq) -> bool {
+        if (rq.photon) return false;   // PHOTON redesign: the slot's K/V is the rebuilt local session, not the conversation
         const int n = static_cast<int>(rq.prompt_ckpt_prefix.size());
         if ((park_budget == 0 && !disk_on) || n < kParkMinTokens) return false;
         for (auto& p : parked) if (p.prefix == rq.prompt_ckpt_prefix && pics_match(p.pics, n, rq.ckpt_pics) && pics_match(rq.ckpt_pics, n, p.pics)) { p.used = now_s(); return false; }   // already parked
@@ -908,7 +957,17 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         // A prompt with pictures (STRATA_INK_PIC_REUSE, default on) takes the same test, plus: the pictures inside the resident prefix must be the same pictures
         // (a SHA-256 of the exact pixels and the pad run's position, ink_pic_reuse.h). The shared (pinned) prefix stays text only.
         int reuse = 0;
-        if (pg.images.empty() || pic_reuse) {
+        // PHOTON redesign: a text request on a run with the switch on is a two-session request.  Its slot's K/V is the
+        // local session of the reference, rebuilt at every chunk rollover, so it never matches the conversation text and
+        // none of the reuse paths below may read it: no prefix match, no checkpoint, no parking, no file.
+        rq.photon = (photon_hier != nullptr && pg.images.empty());
+        if (rq.photon) {
+            rq.photon_session = PhotonSession(*photon_hier, cfg.photon_vocab, cfg.photon_retrieval, cfg.photon_tool_tokens, cfg.photon_turn_tokens);
+            rq.photon_pos = 0;
+            rq.photon_cpos = 0;
+            rq.photon_need_prefill = true;
+        }
+        if (!rq.photon && (pg.images.empty() || pic_reuse)) {
             int full_match = 0;
             if (!rq.cached_prefix.empty() && static_cast<int>(rq.cached_prefix.size()) < rq.prompt_len) {
                 const int clen = static_cast<int>(rq.cached_prefix.size());
@@ -1039,7 +1098,16 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             const int at = prompt_ckpt_position(rq.prompt_ids, cfg.tail_role_token);
             if (!inside_picture(rq.prompt_pics, at)) rq.ckpt_at = at;
         }
-        rq.ckpt_pending = (ckpt_ok && !pg.no_ckpt && rq.prompt_len >= 16 && reuse < rq.ckpt_at);
+        rq.ckpt_pending = (ckpt_ok && !pg.no_ckpt && rq.prompt_len >= 16 && reuse < rq.ckpt_at) && !rq.photon;
+        if (rq.photon) {
+            backend.reset_slot(rq.slot);
+            backend.reset_slot(P + rq.slot);
+            rq.cached_prefix.clear();
+            rq.prompt_ckpt_prefix.clear();
+            rq.shared_prefix.clear();
+            rq.shared_pending = false;
+            rq.pin = 0;
+        }
         rq.prefill_pos = reuse;
         rq.cur_pos = reuse;
         rq.last_pos = -1;                     // 作業 4: no reading of the slot's sequence length yet, so the loop reads its own counter
@@ -1155,6 +1223,163 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         return true;
     };
 
+    // ---- PHOTON redesign: one request as the reference's two sessions -------------------------------------------
+    //
+    // `ink_photon_session.h` says WHAT to feed and WHEN; this runs it against the two slots of the request: the local
+    // slot `rq.slot` (L, tokens are sampled from it) and the coarse slot `P + rq.slot` (C).  It follows `hiergen()` of
+    // the reference (`_tmp_audit/upstream/hiergen_model.h` 256-379) step by step:
+    //   ResetLocal  - `local.reset()`                    -> backend.reset_slot(L), L's position back to 0
+    //   CoarseRows  - `coarse.prefill_latents` / `.step` -> embedding rows into C at C's next positions
+    //   ApplyParent - `local.prefill_latents(condition(coarse.hidden()))` -> C's last hidden state, 16 rows into L
+    //   LocalTokens - `local.append` / `.step`           -> tokens into L; the last one's logits are the answer
+    // Rows go through the image-row door of `StepBatch` (`img_embed_idx` / `img_embeds`: "bypasses embed_norm"), which
+    // is what `llama_batch_ext_add_embd` is in the reference.  Returns false on a backend error (`err` set); `lg` gets the
+    // logits row of the last LocalTokens step when `want_logits`.
+    StepBatch photon_batch;
+    std::vector<float> photon_logits;
+    auto photon_feed = [&](int slot, int& pos, const int32_t* toks, const float* rows, int n, bool want_last, std::string& err) -> bool {
+        const int D = c.hidden;
+        for (int off = 0; off < n; off += chunk_sz) {
+            const int m = std::min(chunk_sz, n - off);
+            photon_batch.clear();
+            for (int k = 0; k < m; ++k) {
+                const bool last = want_last && (off + k == n - 1);
+                if (rows) photon_batch.push(slot, pos + k, 0, last, off + k);
+                else photon_batch.push(slot, pos + k, toks[off + k], last);
+            }
+            if (rows) photon_batch.img_embeds = rows;
+            const bool w = photon_batch.count_logits() > 0;
+            if (w) photon_logits.resize(static_cast<size_t>(V));
+            if (!backend.forward_batch(photon_batch, w ? photon_logits.data() : nullptr, nullptr, err)) return false;
+            pos += m;
+            (void)D;
+        }
+        return true;
+    };
+    auto photon_run = [&](ActiveReq& rq, const std::vector<PhotonStep>& steps, bool want_logits, std::string& err) -> bool {
+        const int L = rq.slot, Cs = P + rq.slot;
+        for (size_t i = 0; i < steps.size(); ++i) {
+            const PhotonStep& st = steps[i];
+            const bool last_step = (i + 1 == steps.size());
+            switch (st.kind) {
+            case PhotonStep::Kind::ResetLocal:
+                backend.reset_slot(L);
+                rq.photon_pos = 0;
+                break;
+            case PhotonStep::Kind::CoarseRows:
+                if (!photon_feed(Cs, rq.photon_cpos, nullptr, st.rows.data(), st.count, false, err)) return false;
+                break;
+            case PhotonStep::Kind::ApplyParent: {
+                std::vector<float> hidden;
+                if (!ink_photon_last_hidden(&backend, Cs, hidden)) { err = "PHOTON: the coarse slot has no hidden state"; return false; }
+                const std::vector<float> rows = rq.photon_session.parent_rows(hidden);
+                const int n = static_cast<int>(rows.size()) / c.hidden;
+                if (!photon_feed(L, rq.photon_pos, nullptr, rows.data(), n, want_logits && last_step, err)) return false;
+                break;
+            }
+            case PhotonStep::Kind::LocalRows:
+                if (!photon_feed(L, rq.photon_pos, nullptr, st.rows.data(), st.count, want_logits && last_step, err)) return false;
+                break;
+            case PhotonStep::Kind::LocalTokens:
+                if (!photon_feed(L, rq.photon_pos, st.tokens.data(), nullptr, st.count, want_logits && last_step, err)) return false;
+                break;
+            }
+        }
+        return true;
+    };
+    auto photon_embed = [&](const int32_t* toks, int n, float* out) {
+        if (!ink_photon_embed_rows(&backend, toks, n, out)) std::fill(out, out + static_cast<size_t>(n) * c.hidden, 0.0f);
+    };
+    long photon_rollovers_noted = 0;
+    // One step of a PHOTON request: the prefill on the first call, then one sampled token per call.  Returns false on a
+    // fatal backend error.  The protocol lines (T / BT / DONE) are the ones the plain path writes.
+    auto photon_step = [&](ActiveReq& rq) -> bool {
+        std::string err;
+        const double t0 = now_s();
+        if (rq.photon_need_prefill) {
+            rq.photon_need_prefill = false;
+            const auto steps = rq.photon_session.plan_prefill(rq.prompt_ids, photon_embed);
+            if (!photon_run(rq, steps, true, err)) { proto("ERR fatal GPU error: %s", err.c_str()); return false; }
+            if (rq.photon_session.rollovers() > 0) {
+                std::string ranges;
+                for (const auto& r : rq.photon_session.recalled_ranges())
+                    ranges += " [" + std::to_string(r.first) + "," + std::to_string(r.second) + ")";
+                {   // the first 14 token ids of the prompt: where the tool declaration would sit (a diagnosis for the owner's log)
+                    std::string head;
+                    for (size_t i = 0; i < 14 && i < rq.prompt_ids.size(); ++i) head += " " + std::to_string(rq.prompt_ids[i]);
+                    std::fprintf(stderr, "[ink-serve] PHOTON slot %d: prompt head ids:%s\n", rq.slot, head.c_str());
+                }
+                std::fprintf(stderr, "[ink-serve] PHOTON slot %d: prefill %d tokens -> coarse %d rows, tools %d + turn %d token(s), recall %d token(s)%s, local %d positions\n",
+                             rq.slot, rq.prompt_len, rq.photon_cpos, rq.photon_session.tool_tokens(),
+                             rq.photon_session.turn_prefix_tokens(), rq.photon_session.recalled_now(),
+                             ranges.empty() ? "" : (" from" + ranges).c_str(), rq.photon_pos);
+            }
+            rq.prefill_pos = rq.prompt_len;
+            rq.prompt_ms = (now_s() - t0) * 1000.0;
+            rq.cur_pos = rq.prompt_len;
+            if (rq.is_solo || !rq.admitted) proto("PP %d %d %.1f %.1f", rq.prompt_len, rq.prompt_len, rq.prompt_ms,
+                                                  rq.prompt_ms > 0.0 ? rq.prompt_len * 1000.0 / rq.prompt_ms : 0.0);
+        } else {
+            const auto steps = rq.photon_session.on_token(rq.next_tok, photon_embed);
+            if (!photon_run(rq, steps, true, err)) { proto("ERR fatal GPU error: %s", err.c_str()); return false; }
+            ++rq.cur_pos;
+        }
+        const bool just_finished_prefill = (rq.generated == 0);
+        if (!finite_logits(photon_logits.data(), V)) {
+            backend.reset_slot(rq.slot);
+            backend.reset_slot(P + rq.slot);
+            finish_req(rq, "nonfinite");
+            return true;
+        }
+        if (rq.max_new == 0) { finish_req(rq, "length"); return true; }
+        const int32_t tok = sample_logits(photon_logits.data(), V, rq.s, rq.hist, rq.rng);
+        rq.hist.push_back(tok);
+        rq.gen_ids.push_back(tok);
+        rq.next_tok = tok;
+        ++rq.generated;
+        const bool stop = is_stop_tok(tok);
+        const bool hit_len = (rq.generated >= rq.max_new) || (rq.photon_pos + 1 >= eff_max_ctx);
+        const bool hit_hold = (rq.s.hold_budget > 0 && rq.generated >= rq.s.hold_budget && tok != rq.s.hold_token_id);
+        const bool hit_loop = cfg.anti_loop && detect_repetition_loop(rq.gen_ids);
+        if (just_finished_prefill) rq.decode_t0 = now_s();
+        if (rq.is_solo) {
+            proto("T %d", tok);
+            if (stop) finish_req(rq, "stop");
+            else if (hit_hold) finish_req(rq, "hold");
+            else if (hit_len) finish_req(rq, "length");
+            else if (hit_loop) finish_req(rq, "stop");
+        } else if (rq.is_ext_gen) {
+            proto("T %s %d", rq.req_id.c_str(), tok);
+            if (stop || hit_loop) finish_req(rq, "stop");
+            else if (hit_len) finish_req(rq, "length");
+        } else if (!rq.admitted) {
+            const bool cont = !(stop || hit_len || hit_hold || hit_loop);
+            if (!rq.slot_read) proto("T %d", tok);
+            const char* fin = stop ? "stop" : hit_hold ? "hold" : hit_len ? "length" : hit_loop ? "stop" : "admit";
+            proto("DONE %d %d %.1f 0.0 %s 0 0 %d", rq.slot_read ? 0 : 1, rq.prompt_len, rq.prompt_ms, fin, 0);
+            proto("BADM %d %d", rq.slot, cont ? 1 : 0);
+            if (rq.slot_read) proto("BT %d %d", rq.slot, tok);
+            rq.admitted = true;
+            if (!cont) {
+                if (rq.slot_read) proto("BDONE %d %d %s 0.0 read=%.1f", rq.slot, rq.generated, fin, rq.prompt_ms);
+                rq.active = false;
+            }
+        } else {
+            proto("BT %d %d", rq.slot, tok);
+            if (stop) finish_req(rq, "stop");
+            else if (hit_hold) finish_req(rq, "hold");
+            else if (hit_len) finish_req(rq, "length");
+            else if (hit_loop) finish_req(rq, "stop");
+        }
+        const long rolled = rq.photon_session.rollovers();
+        if (rolled > photon_rollovers_noted) {
+            photon_rollovers_noted = rolled;
+            std::fprintf(stderr, "[ink-serve] PHOTON slot %d: %ld rollover(s), coarse %d rows, local %d positions\n",
+                         rq.slot, rolled, rq.photon_cpos, rq.photon_pos);
+        }
+        return true;
+    };
+
     // Main continuous batching event loop!
     StepBatch batch;
     std::vector<float> merged_img_embeds;
@@ -1205,12 +1430,26 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             if (rq.active && rq.cancelled) finish_req(rq, "cancel");
         }
 
+        // PHOTON redesign: every PHOTON request takes one step of its own here (the prefill, or one token), outside the
+        // batched path below, which then sees only the plain requests.
+        if (photon_hier != nullptr) {
+            bool fatal = false;
+            for (auto& rq : reqs) {
+                if (!rq.active || !rq.photon) continue;
+                if (!photon_step(rq)) { fatal = true; break; }
+            }
+            if (fatal) return 1;
+        }
+
         // Count active slots
         int n_active = 0;
         int sole_slot = -1;
+        int n_photon = 0;
         for (int s = 0; s < P; ++s) {
+            if (reqs[s].active && reqs[s].photon) { ++n_photon; continue; }
             if (reqs[s].active) { ++n_active; sole_slot = s; }
         }
+        if (n_active == 0 && n_photon > 0) continue;   // only PHOTON requests: they were stepped above
         if (n_active == 0) {
             if (quit_requested || in.is_eof()) break;
             continue;
@@ -1405,7 +1644,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             std::vector<int> bs_rem; bs_rem.reserve(n_active);
             for (int s = 0; s < P; ++s) {
                 auto& rq = reqs[s];
-                if (!rq.active) continue;
+                if (!rq.active || rq.photon) continue;
                 if (rq.prefill_pos < rq.prompt_len || !rq.s.greedy() || rq.s.penalties() ||
                     rq.s.hold_budget > 0 || rq.generated + 2 > rq.max_new || rq.cur_pos + 8 >= eff_max_ctx) {
                     all_bspec_ok = false;
@@ -1485,13 +1724,13 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         bool c64_prefill_first = false;
         if (backend.batched_dspark_prefill_first() && n_active >= 2) {
             for (int s = 0; s < P; ++s) {
-                if (reqs[s].active && reqs[s].prefill_pos < reqs[s].prompt_len) { c64_prefill_first = true; break; }
+                if (reqs[s].active && !reqs[s].photon && reqs[s].prefill_pos < reqs[s].prompt_len) { c64_prefill_first = true; break; }
             }
         }
         if (!c64_prefill_first) {
             for (int s = 0; s < P; ++s) {
                 auto& rq = reqs[s];
-                if (!rq.active || rq.prefill_pos < rq.prompt_len) continue;
+                if (!rq.active || rq.photon || rq.prefill_pos < rq.prompt_len) continue;
                 if (rq.cur_pos >= eff_max_ctx) {
                     finish_req(rq, "length");
                     continue;
@@ -1508,7 +1747,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         // Then fill remaining budget with chunked-prefill tokens across prefilling slots (round-robin!)
         if (token_budget > 0) {
             std::vector<int> pf_slots;
-            for (int s = 0; s < P; ++s) if (reqs[s].active && reqs[s].prefill_pos < reqs[s].prompt_len) pf_slots.push_back(s);
+            for (int s = 0; s < P; ++s) if (reqs[s].active && !reqs[s].photon && reqs[s].prefill_pos < reqs[s].prompt_len) pf_slots.push_back(s);
             if (!pf_slots.empty()) {
                 if (c64_prefill_first) {
                     // Whole-slot sequential prefill (1 full forward_seq per slot instead of 64x M=5 -> 15x faster C64 prefill!)
@@ -1632,7 +1871,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         // for a slot that is not allocated, and `last_pos` then keeps -1 - so `--photon off` reads its own counter
         // exactly as it did before this block, which is what condition A-E's byte identity asks for.
         for (int s = 0; s < P; ++s) {
-            if (!reqs[s].active) continue;
+            if (!reqs[s].active || reqs[s].photon) continue;
             int seq_len = 0;
             if (ink_photon_slot_seq_len(&backend, s, seq_len)) reqs[s].last_pos = seq_len;
         }
