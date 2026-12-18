@@ -28,178 +28,99 @@ streams the rest from RAM/SSD — that is the working mode, not an error.
 
 ---
 
-## PHOTON support (work in progress)
+## PHOTON (experimental)
 
 **PHOTON** — *Parallel Hierarchical Operation for TOp-down Networks*
 ([arXiv:2512.20687](https://arxiv.org/abs/2512.20687), Yuma Ichikawa and others, of Fujitsu's Artificial
 Intelligence Research Institute — the arXiv listing names no affiliation; that one is from
-[docs/photon-references.md](docs/photon-references.md) §1) — is a hierarchical
-autoregressive model: a bottom-up encoder compresses tokens into low-rate latent streams, lightweight top-down
-decoders reconstruct the fine-grained token representations in parallel, and recursive generation updates only the
-coarsest latent stream. That description is the paper's abstract, which is what was read of it here.
+[docs/photon-references.md](docs/photon-references.md) §1) — is a hierarchical autoregressive model: a bottom-up
+encoder compresses tokens into low-rate latent streams, lightweight top-down decoders reconstruct the fine-grained
+token representations, and generation updates only the coarsest stream. That description is the paper's abstract.
 
-What this fork implements is **not the paper's model but the PHOTON Rebuilt format**: HierGen inference from a
-hierarchy *sidecar* bolted onto an already trained GGUF model, read from a `.photon` container
-([`docs/photon-references.md`](docs/photon-references.md) §2). The aim is that PHOTON works **without depending on
-one particular model**: the sidecar's read, the geometry (`width`, `rank`, `chunk`, …) and the hierarchy's
-arithmetic live in one shared place, and each engine only has a small adapter where the base model is computed
-([docs/photon-investigation.md](docs/photon-investigation.md) §3.5.5). The work is **incomplete**: the reader is in,
-the hierarchy is not.
+What this fork runs is **not the paper's model but the PHOTON Rebuilt format**: HierGen inference from a hierarchy
+*sidecar* bolted onto an already trained GGUF model, both shipped in one `.photon` container
+([`docs/photon-references.md`](docs/photon-references.md) §2). The engine follows the runtime of
+[kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver):
+two sessions over one model — a **coarse** session reads one summary row per archived 512-token chunk, and a
+**local** session is rebuilt at every chunk switch from the sidecar's 16 parent rows plus the tokens still in flight.
+Tokens are sampled from the local session.
 
-**The models.** The only PHOTON model that has been confirmed so far is **Inkling-2-Mini** — the Kiyo1130 container,
-`architecture: inkling2_loop`, with a **trained** sidecar
-([docs/photon-investigation.md](docs/photon-investigation.md) §2.6) - and it is used here as the **verification
-model**: the acceptance checks A-E are written against it and nothing else. No trained sidecar has been found for
-**Qwen4-35B-A3B**; the `--photon` wiring of that route is kept ready so a PHOTON-capable Qwen4 can be run as soon as
-one exists, and its hierarchy is **not implemented** ("waiting for a trained sidecar").
+### The model
 
-**Where `--photon` stands, per program** — the switch is `off|on|<file>`, default `off`, and in all three it only
-*reports* so far. On the Inkling route a run additionally **hands the sidecar to the backend** that runs the model,
-which changes no token yet (below):
+The one PHOTON model this tree runs is **Inkling-2-Mini PHOTON** —
+[Kiyo1130/Inkling2-mini-unlock-PHOTON](https://huggingface.co/Kiyo1130/Inkling2-mini-unlock-PHOTON), one
+17.6 GB container (the Inkling-2-Mini `base.gguf` and a trained HierGen sidecar). It is a numbered entry of the setup
+menu (see [Setup](#inkling-2-mini-photon)). No trained sidecar has been found for Qwen4-35B-A3B
+([docs/photon-investigation.md](docs/photon-investigation.md) §2.3), so the Qwen4 route reads a container but runs
+the plain path.
 
-| program | `--photon` | route |
+### What the local session keeps as original tokens
+
+The reference keeps only a little of the prompt as text (a 768-token tool declaration, a 192-token request, the
+newest call). That is enough for a short chat, and too little for an agent client such as Roo Code: its first
+request is about 22 000 tokens (an 8 881-token tool declaration, the user's request inside a 2 700-token message of
+environment details), and every tool round adds a call, a result and another short message. With the reference's
+budgets the model saw no tool names, then no request, then no earlier rounds. So the local session keeps, as
+original tokens, in this order:
+
+| What | Up to | Why |
 |---|---|---|
-| [`strata-inkling`](engine/src/inkling2) (Inkling-2-Mini) | wired (`fa59eb4da`) | the **verification** route: the plan, the hook positions and the acceptance conditions are in [docs/photon-investigation.md](docs/photon-investigation.md) §3.5 |
-| [`strata`](engine/src/program/generate.cpp) (GGUF) | wired (`1031ed2ad`) | supported-model route: wired, hierarchy **not implemented** (trained sidecar pending) |
-| [`strata-q4-lite`](engine/src/q4lite) (`.strata` v1.1) | wired (`46a995246`) | supported-model route: wired, hierarchy **not implemented** (trained sidecar pending) |
+| the tool declaration (`<|message_system|>tool_declare`) | 16 384 tokens, whole or not at all | the model calls only tools it can read |
+| the 16 parent rows of the coarse session | — | the summary of everything archived |
+| the request: the newest user message of 512+ tokens | 4 096 tokens, whole | Roo's short per-round messages are not the request |
+| the work since the request (calls, results, the client's messages) | the newest 8 192 tokens | the model sees what it already ran |
+| PromptRecall (no tool declaration only) | 32 tokens per window | lines of an archived prompt that match the question |
 
-**Done** (commits `46a995246`, `a85fdb809`, `b506e70a9`, `f57a909ba`, `44679cb1b`, `1031ed2ad`, `a2349c0f4`,
-`c80c754c9`, `fa59eb4da`):
+The constants are `PhotonSession::kToolDeclMax` ([`ink_photon_session.h`](engine/src/inkling2/ink_photon_session.h))
+and `kUserTurnMax`, `kRequestMin`, `kRecentMax`, `kToolResultMax`
+([`ink_photon_recall.h`](engine/src/inkling2/ink_photon_recall.h)); their checks are in
+[`ink_photon_recall_test`](engine/tests/core/ink_photon_recall_test.cpp). A long agent task therefore keeps a local
+session of about 20 000 positions, and the speed gain over the plain path is smaller than on a long document.
 
-- the `.photon` v1 container reader and the HierGen sidecar checks
-  ([`engine/src/photon/`](engine/src/photon), the shared `strata_photon` target, 25 CPU checks in
-  [`photon_sidecar_test`](engine/tests/photon/photon_sidecar_test.cpp)), and the `--photon off|on|<file>` switch in
-  all three programs above;
-- the same container layout read in Python
-  ([`terminal/strata_control/photon_container.py`](terminal/strata_control/photon_container.py), 25 checks in
-  [`test_photon_container.py`](terminal/tests/terminal/test_photon_container.py)) and a `setup.py --model <a PHOTON container> --check`
-  that reads a container's header — the model, the sidecar, the family its `runtime.source` names, the hierarchy's
-  chunk / prefix / tail (`setup.py`'s `photon_read()`);
-- and the install route that goes with it: `--model <a PHOTON container>` (a file, a download address or its Hugging Face repository; `--photon` is retired) reads the header, checks the
-  family it names against the container's own `runtime.source.architecture`, cuts both members out into the model
-  folder with the SHA-256 each one declares (`photon_fetch()`), and writes a run config whose engine line is
-  `--native <the container's base.gguf> --photon <the container on the disk>` — the container IS the model, so no
-  pinned build list changes and the pinned builds keep their own configs. `--check` still reads the header only, and a
-  `--gguf-dir` of the person's own files is served with `--photon off` and a warning, because the engine opens a file
-  and not an address (`docs/photon-investigation.md` §3.5.4, decision (i));
-- the sidecar's tensor values measured from the real Inkling file, nine tensors, none of them all zero
-  ([`docs/photon-investigation.md`](docs/photon-investigation.md) §2.6,
-  [`tools/photon-sidecar-values.txt`](tools/photon-sidecar-values.txt));
-- a Python reference implementation of the hierarchy and an expected-data generator over a **fixed-seed non-zero
-  random sidecar** ([`engine/tests/photon/photon_hiergen_ref.py`](engine/tests/photon/photon_hiergen_ref.py),
-  `selftest` 3/3). A zero sidecar is not usable as a reference: every projection vanishes, so a transposed axis stays
-  invisible.
+### What was checked, and on what
 
-- and the sidecar now **reaches the backend that runs the model** on the Inkling route: `strata-inkling` keeps the
-  checked tensors of the container and hands them over between `make_default_backend()` and `init()`
-  ([`engine/src/inkling2/ink_main.cpp`](engine/src/inkling2/ink_main.cpp) 1590-1607), through free functions over
-  `InkBackend` recognised by `backend_name()`, so the ABI of [`ink_backend.h`](engine/src/inkling2/ink_backend.h) does
-  not move and no other engine's backend is touched. Measured 2026-12-15: the new
-  [`ink_photon_sidecar_handover_test`](engine/tests/core/ink_photon_sidecar_handover_test.cpp) passes (0 failed) and
-  the CPU and CUDA trees both build.
-- and the container's own `base.gguf` header can be read **without the download**:
-  [`tools/photon_probe.py`](tools/photon_probe.py) walks a member's GGUF header over HTTP range requests and reports
-  the metadata keys and the tensor names, types and shapes. Run against the Kiyo1130 container on 2026-12-15 it read
-  62 metadata keys and 744 tensor infos of a 17 629 760 704-byte `base.gguf` in about fifteen seconds and one
-  windowed request per 16 MiB (`inkling2_loop.context_length` 1 048 576, `attention.head_count` 24 x int32,
-  `rope.dimension_count` 0, 518 F32 + 154 Q8_0 + 40 NVFP4 + 32 BF16 tensors). The tables are
-  [docs/photon-investigation.md](docs/photon-investigation.md) §3.7.
+On an RTX 3090 (sm_86), with the 2026-12-18 engine of branch `photon-redesign`:
 
-**Not done**: Phases B and later — hierarchical prefill, the top-down decoder, the generation loop and the server
-wiring — in every program. The on-card `--photon off` identity test is planned for once the hierarchy runs. What is
-in, on the Inkling route: the shared arithmetic matching the reference (`868dc1bcf`), the one adapter path with its
-CPU call site (`c7315c4c8`), the explicit numbered refusals and the engine-width / sidecar-`width` comparison beside
-the report block (`a4ac939a6`), the same call site on the card (`62d9bb8bb`, built, **not run on a GPU**), and the
-hand-over above. **What is *not* in is the other half of the same fact, and it is the one that shows in the tokens:**
-the hierarchy's output reaches nothing. `hiergen()` produces a `prefix`-long context (`out.ctx`, 16 values on the
-Inkling sidecar) and it is a local of the call — `HiergenOut` has no owner anywhere — while the logits of every step
-are computed from the engine's own embedding rows alone, so a run `--photon` on and a run `--photon off` today
-produce the same text. `photon_hierarchy_applied()` is `false`
-([`photon_sidecar.hpp`](engine/include/strata/photon/photon_sidecar.hpp) 64), and turning it is seven items of work,
-listed with their state in [docs/photon-investigation.md](docs/photon-investigation.md) §3.6. The runs that need a free
-card, a download or port 11072 stopped are written item by item in
-[docs/photon-manual-verification.md](docs/photon-manual-verification.md).
+- a 5 170-token prompt with a code at its start: answered correctly (the plain path too); a two-chunk recall of the
+  code's line, read in 0.5 s instead of 4.1 s;
+- Roo Code (Zoo) with PHOTON on: summarised a task file correctly; built a 10-row table of `terminal/tools`
+  in 7 requests with no loop (the sizes match the disk); edited, built, tested and committed one file.
 
-**What a run says at start-up.** While the hierarchy is not in, a PHOTON run ends its start-up report with one line,
-written by `photon_start_line()` in [`engine/src/photon/photon_sidecar.cpp`](engine/src/photon/photon_sidecar.cpp) and
-printed by all three programs:
+**Not measured yet**: quality against the plain path on long documents, speed on a full agent task, any card other
+than the RTX 3090, and any backend other than CUDA. The CPU checks are `ink_photon_session_test`,
+`ink_photon_serve_test` and `ink_photon_recall_test`; the container reader's are
+[`test_photon_container.py`](terminal/tests/terminal/test_photon_container.py).
 
-```
-PHOTON: sidecar loaded; hierarchy NOT applied yet (decoding runs as a plain GGUF) - chunk 64 prefix 4, sidecar width
-32 rank 16 (trained weights)
-```
+### Turning it on and off
 
-so nobody reads `--photon <file>` as a claim that the hierarchy ran. From the commit where it runs,
-`photon_hierarchy_applied()` (in [`engine/include/strata/photon/photon_sidecar.hpp`](engine/include/strata/photon/photon_sidecar.hpp))
-turns and the same line becomes `PHOTON: on / chunk 64 / sidecar width 32 rank 16 (trained weights)` — the switch and
-the text live in one place, and the sentence is checked by `photon_sidecar_test`. A container without a sidecar member
-has no geometry to report and says so instead.
+The run config's `"photon"` key (`"auto"` for an installed container) hands the container to the engine, and
+`"env": {"STRATA_PHOTON_HIERARCHY": "1"}` turns on the two-session path. A PHOTON install writes both; a person
+writes neither. To run the same container on the plain path, set `"STRATA_PHOTON_HIERARCHY": "0"` — a setup run
+again keeps that `0`. With the switch on, the start-up log says
+`PHOTON hierarchy: ON (experimental, STRATA_PHOTON_HIERARCHY=1)` and, per request,
+`PHOTON slot 0: prefill N tokens -> coarse R rows, tools T + turn U token(s), ...`; when a PHOTON chat goes wrong,
+read `T` and `U` first. Costs to know: the switch allocates a second slot per conversation (about 1.2 GB less free
+VRAM on a 24 GB card), and prefix reuse, checkpoints, parking and drafting are off for PHOTON requests.
 
-**What counts as done** is the condition list A-E of
-[`docs/photon-acceptance.md`](docs/photon-acceptance.md), measured against the Inkling route: the container reaches a
-running server, `--photon off` leaves the greedy token list untouched, the hierarchy matches
-[`photon_hiergen_ref.py`](engine/tests/photon/photon_hiergen_ref.py) within rel_l2 ≤ 1e-5 / max_abs ≤ 1e-4 in three
-sidecar cases, the configuration fits in 24 GB with the unsupported combinations ending in explicit numbered errors,
-and the real model's quality and speed are written down at 8K / 32K / 64K / 128K — a poor result is a measurement, not
-a stop.
-
-**How big the last of those runs is, counted.** Condition E is **eight cells** — the four context lengths x the two
-switches — with **one model load of the 16.42 GiB `base.gguf` per cell**, and **`8 x (4 + N + M)` runs** inside them:
-one decode figure and one prefill figure per cell, `N` document Q&A prompts and `M` needle depths, both sets the
-owner's. One document and one needle, the floor, is **48 runs over 8 loads**. The whole of section 2 of the manual is
-**19 model loads** and that many runs; **not one of them has been timed on this PC**, so the manual's table counts
-work and claims no clock, and the per-run figure of condition E reads **"not measured"** until a cell is run
-([`docs/photon-manual-verification.md`](docs/photon-manual-verification.md) 2 and 2.6).
-
-**The order this work is going in** (the owner's): (1) `setup.py` reads a `.photon`, downloads it, checks each
-member's SHA-256, saves the members and records the sidecar's path — **done** on the command line
-(`--model <a PHOTON container>` or the model question; no menu entry of its own, and no PHOTON run has been started on this PC: nothing below §3.5.4
-of the plan has a card to run on); (2) the shared hierarchy arithmetic in [`engine/src/photon/`](engine/src/photon),
-matching the reference in the three cases above — **done**:
-[`photon_hiergen.cpp`](engine/src/photon/photon_hiergen.cpp) agrees with
-[`photon_hiergen_ref.py`](engine/tests/photon/photon_hiergen_ref.py) inside both tolerances
-(`photon_hiergen_test: 0 failed, 0 skipped` on the Qwen4 shape, the Inkling shape, the real Inkling sidecar and a
-48-token prompt whose last chunk is short, [`photon_hiergen_test.cpp`](engine/tests/photon/photon_hiergen_test.cpp));
-(3) the CUDA hierarchy on the Inkling route — the prefill chunking,
-the top-down decoder and the per-chunk KV, with the geometry read from the sidecar, and the explicit errors for MTP,
-`--drafter`, `--expert-cache`, `--parallel` and `--kv-streaming` — **the next step**; (4) only then PHOTON turned on by
-itself, in the commit where the hierarchy runs and the two checks pass. The automatic activation is deliberately last,
-and it is reading (a) — the run config carries `--photon <container>` and the person never types the flag: with the
-report path alone, `--photon on|<file>` would print that PHOTON is on while doing nothing.
-
-**Quality is unverified.** Nothing has been measured against the plain path yet, because no PHOTON run has been made
-on a card. For the models this repository can see, the sidecars are: the Inkling-2-Mini one **trained** (§2.6, nine
-tensors, none of them all zero), and for Qwen4-35B-A3B none at all — the sidecar of
-[NDTNHT4/Qwen4-35B-A3B-FP8-Abliterated-IQ4_XS-PHOTON](https://huggingface.co/NDTNHT4/Qwen4-35B-A3B-FP8-Abliterated-IQ4_XS-PHOTON)
-was measured here and its five projections are **all zero** with the gate all one, an identity path that cannot show
-a quality difference, so that model cannot be used for verification
-([docs/photon-investigation.md](docs/photon-investigation.md) §2.3).
+The older adapter path (`rebuild()` / `inject_rows()` in `ink_photon_adapter.h`, `photon_hierarchy_applied()`) is
+still in the tree and unused by the two-session path; it is to be removed. Its plan and measurements remain in
+[docs/photon-investigation.md](docs/photon-investigation.md), [docs/photon-acceptance.md](docs/photon-acceptance.md)
+and [docs/photon-manual-verification.md](docs/photon-manual-verification.md).
 
 **One caution from outside**: [photon-scout](https://github.com/kr4ckhe4d/photon-scout), on an AMD R9700, reports a
-bolted-on PHOTON at 0.99x - 1.08x of the plain path below 64K context, 1.42x at 128K, and document Q&A dropping from
-10/10 to 5/10. **Their hardware, their measurement**, not this repository's — and a reason for the decision gate of
-the plan: it measures quality (document Q&A, needle-in-a-haystack) once Phase B is done and **stops before Phase C**
-if HierGen is clearly worse
-([docs/photon-investigation.md](docs/photon-investigation.md) §3.1), rather than measuring speed.
-
-The point of the section is that PHOTON is being attempted without tying it to one model, on a 3090-generation card,
-with the plan, the measurements and the open questions written down rather than implied. The next hands are welcome.
+bolted-on PHOTON at 0.99x - 1.08x of the plain path below 64K context and 1.42x at 128K, with document Q&A dropping
+from 10/10 to 5/10 — their hardware and their measurement, not this repository's.
 
 ### How to help
 
-- **Phases B and up** — the CUDA kernels for the hierarchy. Step B0's reference implementation and its generated
-  expected data are the passing criterion, so a kernel change is checked against numbers, not against a look.
-- **A second PHOTON model** — another container with a **trained** sidecar (any base model) is what would show
-  whether the adapters hold up outside Inkling-2-Mini; a Qwen4 one would also unlock the quality gate there.
-- **A calibrated hierarchy sidecar for Qwen4-35B-A3B** — an offer of one, or a write-up of how to build it, is the
-  single thing that unlocks the quality gate.
-- **A review of the hook design** — the `qwen4exp` path of `generate.cpp`
-  ([docs/photon-investigation.md](docs/photon-investigation.md) §3.4: prefill chunking, session state, KV, the two
-  decode loops) and the Inkling-2-Mini engine `strata-inkling` (§3.5: its parser, `forward_batch`, the per-slot KV
-  and ShortConv state), both read from the code and not from each other.
-- **Where to read**: [docs/photon-investigation.md](docs/photon-investigation.md) (the plan, the measured sidecar,
-  what is verified) and [docs/photon-references.md](docs/photon-references.md) (every source, its licence, and
-  whether any code was taken over).
+- **A second PHOTON model** — another container with a **trained** sidecar (any base model), or one for
+  Qwen4-35B-A3B, would show whether the two-session path holds up outside Inkling-2-Mini.
+- **Measurements** — document Q&A and needle-in-a-haystack at 8K / 32K / 64K / 128K, PHOTON on and off, on any card;
+  the condition list is [docs/photon-acceptance.md](docs/photon-acceptance.md).
+- **Where to read**: [docs/photon-references.md](docs/photon-references.md) (every source, its licence, and whether
+  any code was taken over) and the header comments of
+  [`ink_photon_session.h`](engine/src/inkling2/ink_photon_session.h) and
+  [`ink_photon_recall.h`](engine/src/inkling2/ink_photon_recall.h).
 
 ---
 
@@ -272,6 +193,24 @@ files is refused with one sentence. `--inspect <page URL> [variant]` reads the s
 installing anything. The install's run config, log and start script are named by the repository's
 file-safe key (`qwen4_family.external_key`), never by the `owner/repo` string — a `/` in a file name
 is a folder, and the model would be invisible to its own start.
+
+#### Inkling-2-Mini PHOTON
+
+The model menu (`START-HERE.bat`, or `START-HERE.bat --setup` after a first install) lists
+**Inkling-2-Mini PHOTON** as a numbered entry after the families, on an NVIDIA card. Choosing it installs
+[Kiyo1130/Inkling2-mini-unlock-PHOTON](https://huggingface.co/Kiyo1130/Inkling2-mini-unlock-PHOTON): the
+container's file list and its `SHA256SUMS` are read, the 17.6 GB container is downloaded and checked, its
+`base.gguf` and sidecar are taken out into the model folder, and the run config is written with the PHOTON switches
+of [Turning it on and off](#turning-it-on-and-off). Nothing in the config is edited by hand. The same install from
+the command line, or from a pasted address at the model question:
+
+```bat
+START-HERE.bat --model https://huggingface.co/Kiyo1130/Inkling2-mini-unlock-PHOTON
+```
+
+`--model` takes the repository page, a file's `blob/` or `resolve/` address, `hf:owner/repo[#path]` or a `.photon` on
+the disk. The two-session path needs a `strata-inkling` built from this tree (branch `photon-redesign` until it is
+merged); an engine without it ignores the switch and runs the container's `base.gguf` on the plain path.
 
 ### `START-HERE.bat` arguments
 
@@ -426,11 +365,9 @@ See `docs/MAC.md`.
   second eval, runnable with `node`). They print their own numbers; run them against a serving model.
 - **Project state**: the maintainers keep a shared handoff note for the assistants working here, in their
   own local workspace; it is not part of the repository, and nothing in it is needed to build or run a clone.
-- **PHOTON support is experimental and off by default**: nothing changes unless `--photon` is used. That is checked
-  structurally — the flag is parsed into one option and only a report block reads it, so `off` reaches the code that
-  was there before — and the on-card identity run is still open (see
-  [docs/photon-investigation.md](docs/photon-investigation.md) §3.2), so read it as "by construction", not as a
-  measured equality.
+- **PHOTON is experimental**: it runs only for an installed PHOTON container with `STRATA_PHOTON_HIERARCHY=1`
+  in its run config; every other model, and a container with the switch at `0`, takes the plain path. Its
+  quality against the plain path is not measured (see [PHOTON](#photon-experimental)).
 
 ---
 
