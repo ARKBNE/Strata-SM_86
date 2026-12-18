@@ -66,7 +66,7 @@ static void check(bool ok, const std::string& what) {
 constexpr int kChunk = 512;
 constexpr int kKeep = 640;
 constexpr int kAfter = 24;
-constexpr int kReach = kKeep + kChunk;   // 1152 - the same run `ink_photon_adapter_test` item 11 drops
+constexpr int kReach = kKeep + kChunk;   // 1152
 
 // ---- One channel: one of the four call sites, at the model's own width -------------------------
 struct Channel {

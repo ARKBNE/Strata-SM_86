@@ -5,7 +5,6 @@
 #include "ink_backend.h"
 #include "ink_batch.h"
 #include "ink_manifest.h"
-#include "ink_photon_adapter.h"
 
 #include "ink_cuda.cuh"
 #include "ink_dspark.cuh"
@@ -120,16 +119,6 @@ __global__ void k_ink_arch_probe(int* p) {
 
 namespace ink2 {
 
-// The PHOTON hooks of the CUDA backend, the same pair the CPU backend holds (ink_cpu_backend.cpp 130-131): free
-// functions over `ink_backend.h`'s interface rather than new virtuals, because that header's ABI does not move in this
-// work (owner, 2026-12-15, Step 2), and recognised by `backend_name()` so no RTTI is needed.  The difference from the
-// CPU pair is the cast: this backend reports `"cuda"`, `"cuda-ep2"` or `"cuda-ls"` from one class (319-321), so the
-// name is matched by prefix instead of by equality.
-//
-// The declarations themselves sit in `ink_backend.h` (325-341) next to the CPU pair and to the dispatcher
-// `ink_photon_set_sidecar()`, so `ink_main.cpp` - which owns the container and hands its sidecar over - can call
-// either backend without including this file.  They are defined here, after `InkCudaBackend`.
-
 // ---------------------------------------------------------------------------------------------------------------------------------------------
 // VRAM sizing, in ONE place.
 //   plan_vram_reserve()   before a single expert is placed: the K/V type, and how much of the card is set aside for the K/V, the ShortConv state, the
@@ -152,14 +141,6 @@ struct VramPlanIn {
     bool compact_gguf = false;  // a GGUF with the compact trunk (GSQ-RCO file): on a card of 13 GB or less the prefill chunk is 256 so that every expert fits (the plan with 512 left 212 on the host)
     const strata::ink::Sm120Cfg* sm120 = nullptr;
     const strata::ink::InkRtx5060TiCfg* c5060 = nullptr;
-    // ---- PHOTON (HierGen), 0 on every run without a container ----
-    // `photon_chunks` is the number of chunks the run's prompt pools into, counted before the run by
-    // `ink_photon_chunks()` of `ink_photon_adapter.h` - the count `hiergen()` reaches on its own - and `photon_width`
-    // / `photon_prefix` are the sidecar's own figures.  A sidecar that has none of them, or a run with no container,
-    // leaves all three at 0 and the plan prices the slot exactly as it priced it before.
-    uint64_t photon_chunks = 0;
-    uint64_t photon_width = 0;
-    uint64_t photon_prefix = 0;
 };
 
 struct VramPlan {
@@ -176,12 +157,6 @@ struct VramPlan {
     size_t dspark_pad = 0;
     size_t ws_pad = 0;
     size_t min_reserve_bytes = 0;
-    // ---- The PHOTON (HierGen) part of the reserve (docs/photon-investigation.md §3.6 item 4, 作業 4) ----
-    // 0 on every run without a container: `VramPlanIn::photon_chunks` stays 0 and `plan_vram_reserve()` adds nothing,
-    // which is the whole of what keeps `--photon off` byte-identical.  `estimate_photon_slot_bytes()` of
-    // `ink_batch.h` is the one place that prices it; this plan only says how many slots pay it.
-    size_t photon_bytes_per_slot = 0;   // one slot's latents + its context block, in the run's own K/V type
-    size_t photon_reserve_bytes = 0;    // the above x `in.max_slots`
 };
 
 static VramPlan plan_vram_reserve(const VramPlanIn& in) {
@@ -271,29 +246,7 @@ static VramPlan plan_vram_reserve(const VramPlanIn& in) {
             std::fprintf(stderr, "[InkCUDA] STRATA_INK_KV_FIRST: the %zu-token context does not fit next to at least 1.5 GiB of experts on this card; the shipped placement stays\n", ctx);
         }
     }
-    // ---- The PHOTON (HierGen) part of the reserve (docs/photon-investigation.md §3.6 item 4, 作業 4) ----
-    //
-    // The chunk count a PHOTON run prices comes from the run's own prompt length and the sidecar's `chunk`, counted
-    // before the run by `ink_photon_chunks()` (`ink_photon_adapter.h` 81-85) - the same count `hiergen()` reaches on
-    // its own - and handed in as `in.photon_chunks`.  0 (the usual answer: no container, a prompt of the tail's length,
-    // a sidecar with no geometry) leaves both fields at 0 and the reserve below adds nothing, which is the whole of
-    // what keeps `--photon off` byte-identical.  The latents grow with the chunk count and the context block does not;
-    // both are priced once per slot by `estimate_photon_slot_bytes()` of `ink_batch.h` - the one place that knows the
-    // rule, and the one `ink_batch_budget_test` asserts - and the sum is multiplied by the slot count here, which is
-    // what `min_kv_bytes` already does for the K/V of every slot.  It sits AFTER the K/V type is chosen (the context
-    // block is stored in the run's own type) and BEFORE the reserve is handed to the loader, so the experts are placed
-    // around it.  Nothing of it has been measured on a card: it is a count of rows and of bytes.
-    //
-    // This function is CALLED MORE THAN ONCE per start (`plan_for()` is the residency-first comparison, and the
-    // `--kv-offload auto` block above plans a second time), so the line is not printed here: the reserve the loader is
-    // given is `p.min_reserve_bytes` alone and the caller says once, from the plan it kept, what was held back.
-    if (in_photon_plan(in.photon_chunks, in.photon_width, in.photon_prefix)) {
-        const SlotMemBudget ph = estimate_photon_slot_bytes(in.opts->max_ctx, p.kv_dtype, in.photon_chunks,
-                                                           in.photon_prefix, in.photon_width);
-        p.photon_bytes_per_slot = ph.total_bytes();
-        p.photon_reserve_bytes = p.photon_bytes_per_slot * (size_t)std::max(1, in.max_slots);
-    }
-    p.min_reserve_bytes = p.min_kv_bytes + p.ws_pad + p.photon_reserve_bytes;
+    p.min_reserve_bytes = p.min_kv_bytes + p.ws_pad;
     // DFlash 2 on a card with hybrid experts (not the compact 16 GB mode): hold back what its weights, rings and graphs need, as --vram-reserve-mib 1850 does
     if (in.build_screen && !strata::ink::sm120_cfg(in.gpu_id).fast && strata::ink::InkDFlash2::requested()) p.min_reserve_bytes = std::max<size_t>(p.min_reserve_bytes, (size_t)(1850.0 + strata::ink::df2_big_mib(strata::ink::df2_variant(in.total_vram < (24ull << 30))) - strata::ink::df2_big_mib(strata::ink::Df2Variant{2, 2})) << 20);
     // RTX 50 fast path (the big-card rows, not the 16 GB compact mode, which has its own precheck with the same margin): the start must end with a crash margin free. The reserve above
@@ -360,8 +313,6 @@ public:
         return model_.ls_active ? "cuda-ls" : (model_.ep2_active ? "cuda-ep2" : "cuda");
     }
 
-    friend bool ink_cuda_backend_set_photon_sidecar(InkBackend*, const strata::photon::SidecarTensors&);
-    friend bool ink_cuda_backend_photon_report(const InkBackend*, uint64_t&, bool&, std::string&);
     friend bool ink_cuda_backend_photon_last_hidden(const InkBackend*, int, std::vector<float>&);
     friend bool ink_cuda_backend_photon_embed_rows(const InkBackend*, const int32_t*, int, float*);
     friend bool ink_cuda_backend_photon_keep_hidden(InkBackend*, bool);
@@ -632,33 +583,6 @@ public:
         plan_in.compact_gguf = mf.m.embed_host_tail && !(std::getenv("STRATA_INK_GGUF_CHUNK256") && std::getenv("STRATA_INK_GGUF_CHUNK256")[0] == '0');
         plan_in.sm120 = &strata::ink::sm120_cfg(gpu_id_);
         plan_in.c5060 = &strata::ink::ink_rtx5060ti_cfg(gpu_id_);
-        // ---- PHOTON (HierGen): what the hierarchy will keep on the card, counted BEFORE the experts are placed ----
-        //
-        // The sidecar reaches this backend by `ink_cuda_backend_set_photon_sidecar()` after `make_cuda_backend()` and
-        // before `init()`, so `photon_sidecar_given_` is already true here (ink_main.cpp 1595-1608) and the three
-        // figures below are the sidecar's own - no literal, no second copy of the rule.  The chunk count is the one
-        // `ink_photon_chunks()` counts from `opts.max_ctx`, the count `hiergen()` reaches on its own.
-        //
-        // **The count is of the run's configured context, not of one prompt.**  `init()` sizes the card before any
-        // token is read, so the figure is what a full-length conversation would keep: a prompt of `max_ctx` tokens,
-        // pooled into `(max_ctx - tail) / chunk` chunks.  A short prompt pools fewer, so the plan holds back MORE
-        // than a run will ever use at that prompt length - the safe direction, and the reason no later reallocation
-        // of the K/V is needed when a longer conversation arrives.  A run whose prompt is shorter than the sidecar's
-        // `tail` pools 0 chunks and prices 0; that is the `ink_photon_chunks()` rule and not a special case here.
-        //
-        // Every run without a container - `--photon off`, the absent flag, a container whose `photon.*` keys are
-        // missing - leaves all three at 0 and `plan_vram_reserve()` adds nothing: the reserve, and with it every byte
-        // of the plan, is the shipped one.
-        //
-        // NOT measured on a card, and not run: this is a count of rows and of bytes taken from the sidecar's geometry.
-        if (photon_sidecar_given_ && photon_sidecar_.width != 0 && photon_sidecar_.chunk != 0 &&
-            photon_sidecar_.prefix != 0) {
-            plan_in.photon_chunks = ink_photon_chunks(static_cast<size_t>(opts.max_ctx), photon_sidecar_);
-            plan_in.photon_width = photon_sidecar_.width;
-            plan_in.photon_prefix = photon_sidecar_.prefix;
-        }
-        // The three above are read by `plan_vram_reserve()` through `in_photon_plan()` (`ink_batch.h`), which is also
-        // what `ink_batch_budget_test` asserts, so the rule of "is there PHOTON state to price" is written once.
         // RESIDENCY FIRST (strata/core/ink_draft_rule.hpp): DFlash 2 as the DEFAULT drafter is not loaded when its weights and rings would move the model from full residency to a hybrid
         // load, or cut the expert tier by 10% or more. The two plans (with and without the drafter) are compared against the free VRAM, the trunk and the expert section the loader will see.
         // `--draft on`, STRATA_INK_DFLASH2_FORCE=1 and STRATA_INK_DRAFTER=dflash2 ask for it by name and are never vetoed. The COMPACT path has its own accounting (its precheck) and is skipped.
@@ -764,20 +688,6 @@ public:
         const bool build_screen = plan_in.build_screen;
         size_t min_reserve_bytes = plan.min_reserve_bytes;
         const auto& opt5060 = *plan_in.c5060;
-        // ---- PHOTON (HierGen): the one start-up line of what the hierarchy will hold back (作業 4 Step 2) ----
-        //
-        // Printed here and not inside `plan_vram_reserve()` because that function is called more than once per start
-        // (the residency-first comparison above, the `--kv-offload auto` block) and a line per call would not be a
-        // line: this is the plan the loader is given, so the figure below is the figure the experts were placed around.
-        // `plan.photon_reserve_bytes` is 0 on every run without a container - `--photon off`, the absent flag, a
-        // container whose `photon.*` keys are missing - so nothing prints there, which is the other half of keeping
-        // that path's output byte-identical.  Not a measurement: a count of rows and of bytes from the sidecar.
-        if (plan.photon_reserve_bytes != 0) {
-            std::fprintf(stderr, "[InkCUDA] PHOTON: %.2f MiB held back for the hierarchy (%llu chunk(s) of latents + a %llu-row context block per slot x %d slot(s), %s K/V)\n",
-                         (double)plan.photon_reserve_bytes / 1048576.0,
-                         (unsigned long long)plan_in.photon_chunks, (unsigned long long)plan_in.photon_prefix,
-                         max_slots_, kv_dtype_name(plan.kv_dtype));
-        }
         // The GPU picture reader (ink_vision_policy.h: 24 GB or more, or --vision-reader gpu): its weights and the working buffers of a 1,024-token picture
         // come out of the experts' budget like the KV and the workspace do, so the card is not filled to the last byte before the first picture.
         primary_mem_bytes_ = prop.totalGlobalMem;
@@ -1895,10 +1805,6 @@ public:
                 } else {
                     runner_->forward_seq(toks.data(), p0, M, slot, want_taps);
                 }
-                // PHOTON: the rows of the chunk that just ran (Step 4, `photon_run_rows` below).  A card is needed to
-                // know what this costs and whether the step's CUDA Graph capture survives it, so both are written into
-                // docs/photon-manual-verification.md and nothing is measured here.
-                photon_run_rows(slot, toks.data(), M, runner_->d_cur);
                 photon_keep_last_hidden(slot, M - 1);
                 runner_->has_img_step = false;
 
@@ -3007,24 +2913,6 @@ public:
         return true;
     }
 
-    // PHOTON on the card (docs/photon-investigation.md §3.5.3 "Where the hierarchy actually sits", §3.5.5 question 2,
-    // Step 4 of the owner's plan).  The rows `k_ink_embed_norm` writes into `d_cur` - `[M, kInkHidden]`, the launch at
-    // ink_runner.cuh 6435 and the second one at 6579 - are the same rows `CpuBackend::forward_batch` holds in `cur`
-    // (ink_cpu_backend.cpp 418-431), so the ONE adapter path (`../ink_photon_adapter.h`) is called with them.
-    //
-    // It is a host call, and the call site is where both of its inputs are met: `toks` is the chunk's own host copy of
-    // `StepBatch::token_ids` (run_single_slot_seq 1743-1753) and `rows` are the rows the 48-visit body just wrote into
-    // the card's `d_cur`, the activation workspace (ink_runner.cuh 3004), which every visit overwrites while it runs.
-    // The copy is issued on the forward's own stream, so it is ordered behind that forward, and the stream is
-    // synchronised before the shared arithmetic reads the buffer - the hierarchy runs on host memory.
-    //
-    // Nothing here decides anything.  `ph.out.ctx` is read by the top-down decode of a later stage, so no part of it
-    // reaches the tokens of this step (the same rule as the CPU call site, ink_cpu_backend.cpp 459-461), and
-    // `photon_hierarchy_applied()` (photon_sidecar.hpp 64) is still false, which is what keeps this block out of every
-    // run - `--photon off` included - until that switch moves.  What the copy costs next to a step, whether a CUDA
-    // Graph capture of the step would survive it (the capture condition is ink_runner.cuh 7390) and how the card's
-    // answer compares with the reference (docs/photon-acceptance.md condition C) need a card and are written into
-    // docs/photon-manual-verification.md, not measured here.
     // PHOTON redesign, primitive 2 on the card (`.ai_note/plan-photon-redesign.md` 3.2): keep the output-norm row of
     // the LAST position a slot ran, because `runner_->d_h_norm` is a scratch buffer the next forward overwrites.
     // Called right after each forward with the row index of that slot's last position inside `d_h_norm`.  Only when a
@@ -3062,26 +2950,6 @@ public:
         }
         INK_CK(cudaStreamSynchronize(runner_->st));
         return true;
-    }
-
-    void photon_run_rows(int slot, const int32_t* toks, int M, const float* rows) {
-        if (!photon_sidecar_given_ || M <= 0 || toks == nullptr || rows == nullptr) return;
-        if (photon_rows_.size() < (size_t)M * strata::ink::kInkHidden)
-            photon_rows_.assign((size_t)M * strata::ink::kInkHidden, 0.0f);
-        if (photon_ids_.size() < (size_t)M) photon_ids_.assign((size_t)M, 0ull);
-        // The shared arithmetic takes the tokens as `uint64_t` while the engine carries them as `int32_t` (a vocabulary
-        // of a few hundred thousand, so the widening is exact): the same conversion the CPU call site makes.
-        for (int k = 0; k < M; ++k) photon_ids_[static_cast<size_t>(k)] = static_cast<uint64_t>(toks[k]);
-        INK_CK(cudaMemcpyAsync(photon_rows_.data(), rows, (size_t)M * strata::ink::kInkHidden * sizeof(float),
-                               cudaMemcpyDeviceToHost, runner_->st));
-        INK_CK(cudaStreamSynchronize(runner_->st));
-        const InkPhotonHierarchy ph = ink_photon_hierarchy(
-            photon_sidecar_, static_cast<uint64_t>(strata::ink::kInkHidden), photon_ids_.data(),
-            static_cast<size_t>(M), photon_rows_.data(), static_cast<size_t>(strata::ink::kInkHidden), kInkPhotonTopk);
-        photon_last_why_ = ph.why;
-        photon_applied_ = ph.applied;
-        ++photon_steps_;
-        (void)slot;
     }
 
 private:
@@ -3228,17 +3096,6 @@ private:
     std::vector<int32_t> slot0_hist_;
     int dev_cc_ = 90;             // compute capability of the device (the drafter rule: emulated draft steps below sm_80)
     bool draft_forced_ = false;   // --draft on / STRATA_INK_DFLASH2_FORCE=1: the residency-first rule never vetoes the drafter (strata/core/ink_draft_rule.hpp)
-    // PHOTON (docs/photon-investigation.md §3.5.5 question 1): the sidecar of the container this backend runs over,
-    // given by `ink_cuda_backend_set_photon_sidecar()` after `make_cuda_backend()` and before `init()`, and empty for
-    // every run without one - the same four members the CPU backend holds (ink_cpu_backend.cpp 1356-1360).  The adapter
-    // is the only reader of their tensors: nothing in the backend knows their names or shapes.
-    strata::photon::SidecarTensors photon_sidecar_;
-    bool photon_sidecar_given_ = false;
-    std::string photon_last_why_;     // the last call's answer, for the run's report
-    bool photon_applied_ = false;     // whether the last call ran the hierarchy
-    uint64_t photon_steps_ = 0;       // how many forwards asked it
-    std::vector<float> photon_rows_;  // the rows that were copied down (pageable: nothing of the card overlaps with it)
-    std::vector<uint64_t> photon_ids_;   // the same chunk's tokens, widened for the shared arithmetic
     // PHOTON redesign: the last output-norm row per slot (host copies), filled only while a session asks for it
     bool photon_keep_hidden_ = false;
     int32_t* d_photon_tok_ = nullptr;    // photon_embed_rows' own token and row buffers (never `d_cur`)
@@ -3253,43 +3110,6 @@ private:
 
 std::unique_ptr<InkBackend> make_cuda_backend() {
     return std::make_unique<InkCudaBackend>();
-}
-
-// The PHOTON sidecar of a run, handed to the CUDA backend after `make_cuda_backend()` and before `init()`, exactly as
-// the CPU backend takes it (ink_cpu_backend.cpp 1448-1464).  It is a free function over `ink_backend.h`'s interface and
-// not a new virtual there, because that header's ABI does not move in this work (owner, 2026-12-15, Step 2).
-//
-// The backend is recognised by `backend_name()`, the interface's own question, so no RTTI is needed and a backend of
-// another engine answers false without being touched.  Here that is a prefix and not an equality, because one class
-// reports three names from one flag (`cuda`, `cuda-ep2`, `cuda-ls`: 310-312) and the hierarchy has to reach all three.
-//
-// A sidecar that has not passed `check_sidecar` is still accepted: the adapter's readiness check
-// (`ink_photon_hierarchy_ready`) is where a bad geometry is reported, once, in one sentence.
-bool ink_cuda_backend_set_photon_sidecar(InkBackend* b, const strata::photon::SidecarTensors& sc) {
-    if (b == nullptr) return false;
-    const std::string name = b->backend_name();
-    if (name.compare(0, 4, "cuda") != 0) return false;
-    InkCudaBackend& cu = static_cast<InkCudaBackend&>(*b);
-    cu.photon_sidecar_ = sc;
-    cu.photon_sidecar_given_ = true;
-    return true;
-}
-
-// What the last PHOTON call answered, for a run's report: `steps` how many forwards asked, `applied` whether the last
-// one ran the hierarchy, `why` its sentence.  The same values the backend holds, read through the interface, so a
-// report needs no cast and no knowledge of the tensors.
-bool ink_cuda_backend_photon_report(const InkBackend* b, uint64_t& steps, bool& applied, std::string& why) {
-    steps = 0;
-    applied = false;
-    why.clear();
-    if (b == nullptr) return false;
-    const std::string name = b->backend_name();
-    if (name.compare(0, 4, "cuda") != 0) return false;
-    const InkCudaBackend& cu = static_cast<const InkCudaBackend&>(*b);
-    steps = cu.photon_steps_;
-    applied = cu.photon_applied_;
-    why = cu.photon_last_why_;
-    return true;
 }
 
 // PHOTON redesign (ink_backend.h "PHOTON redesign"): the card's pair of the CPU primitives, plus the switch that

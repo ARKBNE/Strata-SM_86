@@ -665,8 +665,8 @@ int main() {
     //   * a run with a container: the price is the slot's, the reserve is that x the slots.
     //   * a prompt of the tail's length, or a sidecar with no geometry: `estimate_photon_slot_bytes()` returns an
     //     all-zero budget, so the plan adds 0 and every other byte of the reserve stays as the shipped code left it.
-    //   * `--photon off` never reaches the price at all: `photon_sidecar_given_` is false, the plan's three inputs
-    //     stay 0, and the `if` in `plan_vram_reserve()` is not entered - the same 0, from the other side.
+    //   * `--photon off`, or a run with no PHOTON session, never reaches the price at all: the plan's three inputs
+    //     stay 0 and `in_photon_plan()` answers false - the same 0, from the other side.
     //
     // The three figures are read by the plan from the sidecar, so the guard below is written the same way - a
     // conjunction of "the chunks the prompt pools", "the sidecar's width" and "the sidecar's prefix" - and the 0 of a

@@ -1078,10 +1078,9 @@ int main(int argc, char** argv) {
     /// below as before.
     int photon_state = 0;
     std::string photon_file;
-    /// The sidecar of the container above, read and checked inside the `photon_state == 2` block, and handed to the
-    /// backend that runs the model after `make_default_backend()` (§3.6 item 1).  Left empty by every run without a
-    /// container - `--photon off` and the absent flag - so `photon_sidecar_given_` stays false in the backend and the
-    /// adapter is never reached (docs/photon-investigation.md §3.6, "What the output does to the tokens today").
+    /// The sidecar of the container above, read and checked inside the `photon_state == 2` block.  A run with
+    /// `STRATA_PHOTON_HIERARCHY=1` reads it through `cfg.photon` (the two-session path); left empty by every run
+    /// without a container - `--photon off` and the absent flag.
     strata::photon::SidecarTensors photon_sidecar;
     bool photon_sidecar_read = false;
     int photon_retrieval_tokens = 0;      // the container's `retrieval_tokens` (PromptRecall's window), read below
@@ -1617,45 +1616,6 @@ int main(int argc, char** argv) {
     if (photon_session_on) cfg.bopts.parallel = 2 * photon_visible_parallel;
 
     auto backend = make_default_backend(cfg.force_cpu, &cfg.bopts);
-
-    // §3.6 item 1 - the sidecar reaches the backend that runs the model.  This is the gap the reading found: the
-    // container is opened above (the `photon_state == 2` block), its sidecar checked and read, and until now nothing
-    // carried it here, so `photon_sidecar_given_` stayed false in every backend and the adapter was reached only from
-    // `engine/tests/core/ink_photon_adapter_test.cpp`.  The hand-over is `ink_photon_set_sidecar()` (ink_backend.h
-    // 369-377), a free function over `InkBackend` recognised by `backend_name()`, so the ABI of that header does not
-    // move and no backend of another engine is touched.
-    //
-    // **`--photon off` and the absent flag never get here with a sidecar** - `photon_sidecar_read` is false for them,
-    // no setter is called and `photon_sidecar_given_` stays false, which is the whole of what keeps that path
-    // byte-identical.  A run *with* a container hands the tensors over before `init()`, because the backends read them
-    // in `forward_batch()` and their own comments say so ("after `make_*_backend()` and before `init()`").
-    //
-    // What the backend does with them is not decided here: `photon_hierarchy_applied()` is still false
-    // (photon_sidecar.hpp 64), so the adapter answers `off` for every input and no token of this run depends on the
-    // hierarchy yet (§3.6).  The report line below says what the run holds and what the hierarchy answered.
-    // The hand-over is only for a run that actually decodes.  The read-only commands above (1523-1539, `--info`,
-    // `--selfcheck`, the four checks with a corpus, `--bench`) answer before a backend exists, and the manual's items
-    // 1.1 and 1.2 (`docs/photon-manual-verification.md`) are of that kind: `--photon <bundle> --selfcheck`, whose
-    // criterion is the width line and exit 2, both already given by the report block.  They keep exactly their old
-    // output, and with it the log those items quote.
-    // PHOTON redesign: with the two-session path on, the sidecar is NOT handed to the backend.  The hand-over feeds the
-    // earlier reading (`ink_photon_adapter.h`: `inject_rows()` overwrites token rows and `discard_after()` drops a
-    // chunk's K/V inside `forward_batch()` on the CPU), which would act on the local and coarse slots behind the
-    // session's back.  The session reads the sidecar through `cfg.photon` instead.
-    if (photon_sidecar_read && !photon_session_on && !mode_info && !mode_export && !mode_selfcheck && !mode_bench && tkl_calib.empty() &&
-        tgen_in.empty() && tkl_corpus.empty() && kld_ref.empty() && dump_ref.empty() && ring_check_stride <= 0 &&
-        batch_check_n <= 0 && spec_check_n <= 0) {
-        if (ink_photon_set_sidecar(backend.get(), photon_sidecar)) {
-            printf("strata-inkling: PHOTON: sidecar handed to the %s backend (width %llu rank %llu chunk %llu prefix "
-                   "%llu); the hierarchy runs from the commit where photon_hierarchy_applied() turns\n",
-                   backend->backend_name(), (unsigned long long) photon_sidecar.width,
-                   (unsigned long long) photon_sidecar.rank, (unsigned long long) photon_sidecar.chunk,
-                   (unsigned long long) photon_sidecar.prefix);
-        } else {
-            const std::string note = ink_photon_handover_note(backend.get());
-            if (!note.empty()) fprintf(stderr, "strata-inkling: PHOTON: %s\n", note.c_str());
-        }
-    }
 
     if (!backend->init(mf, cfg.bopts, err)) {
         if (mode_serve) proto("ERR init: %s", err.c_str());

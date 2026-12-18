@@ -191,9 +191,9 @@ target_link_libraries(strata-inkling PRIVATE strata_inkling_core)
 # before this add_subdirectory (its call sits higher up in engine/CMakeLists.txt), and the test block below it
 # (`STRATA_BUILD_TESTS AND NOT TARGET strata_photon`) then finds it already declared and does nothing.
 #
-# `strata_inkling_core` links it as well as of this commit: `ink_backend.h` declares the two PHOTON hooks and the
-# dispatcher `ink_photon_set_sidecar()` next to `make_cpu_backend()` (328-399), and `ink_cpu_backend.cpp` - a core
-# translation unit - defines one of them.  The include the header carries is `strata/photon/photon_sidecar.hpp`, so
+# `strata_inkling_core` links it as well as of this commit: `ink_backend.h` declares the PHOTON redesign hooks next to
+# `make_cpu_backend()`, and `ink_cpu_backend.cpp` - a core translation unit - defines them.  The include the header
+# carries is `strata/photon/photon_sidecar.hpp`, so
 # the type is the shared one and no copy of it is made here.
 if(NOT TARGET strata_photon)
   add_library(strata_photon STATIC
@@ -317,16 +317,6 @@ if(EXISTS "${_ink_engine_root}/tests/core/ink_host_simd_test.cpp")
   add_test(NAME ink_host_simd_test COMMAND ink_host_simd_test)
 endif()
 
-# §3.6 item 1: the sidecar of a run reaches the backend that runs it (`ink_photon_set_sidecar()`, ink_backend.h
-# 369-377).  It links the core, because it takes a real `make_cpu_backend()` and asks it for its report - the
-# hand-over of `ink_main.cpp` is what this checks, and it needs no card, no model and no container.
-if(STRATA_BUILD_TESTS AND EXISTS "${_ink_engine_root}/tests/core/ink_photon_sidecar_handover_test.cpp")
-  add_executable(ink_photon_sidecar_handover_test
-    ${_ink_engine_root}/tests/core/ink_photon_sidecar_handover_test.cpp
-  )
-  target_link_libraries(ink_photon_sidecar_handover_test PRIVATE strata_inkling_core)
-  add_test(NAME ink_photon_sidecar_handover_test COMMAND ink_photon_sidecar_handover_test)
-endif()
 # PHOTON redesign (.ai_note/plan-photon-redesign.md 3.2): the two backend primitives - the last hidden state of a
 # slot and the normalised embedding of a token - refuse what they cannot answer.  No model; the loaded-model check
 # is a run of the engine, not a unit test.
