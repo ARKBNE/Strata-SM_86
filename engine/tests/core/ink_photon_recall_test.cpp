@@ -131,7 +131,6 @@ int main() {
     std::vector<int32_t> p2 = {16, 19, 17, 20, 20, 20, 1};          // the declaration, 7 tokens, ends at its <|end_message|>
     const int decl_len = static_cast<int>(p2.size());
     for (int line = 0; line < 200; ++line) for (int t : {4, 15, 4, 3}) p2.push_back(t);
-    const int req_first = static_cast<int>(p2.size());
     for (int t : {0, 10, 11, 12, 5, 6, 13, 1}) p2.push_back(t);     // the newest request, 8 tokens
     const int call_first = static_cast<int>(p2.size());
     for (int t : {2, 21, 1}) p2.push_back(t);                      // the model's call, 3 tokens
