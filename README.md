@@ -79,12 +79,17 @@ session of about 20 000 positions, and the speed gain over the plain path is sma
 
 ### What was checked, and on what
 
-On an RTX 3090 (sm_86), with the 2026-12-18 engine of branch `photon-redesign`:
+**Run on real hardware, not simulated**: every PHOTON commit below was built and tested on an actual RTX 3090
+(sm_86) on 2026-12-18 — CPU and CUDA builds, the CPU test suite, and a live `strata-inkling` server on port 11072 —
+before being committed. Five commits fixed real failures a card run turned up (a tool declaration cut mid-schema, a
+lost request, a lost tool history), each confirmed fixed on the same card before the next one started.
 
 - a 5 170-token prompt with a code at its start: answered correctly (the plain path too); a two-chunk recall of the
   code's line, read in 0.5 s instead of 4.1 s;
 - Roo Code (Zoo) with PHOTON on: summarised a task file correctly; built a 10-row table of `terminal/tools`
-  in 7 requests with no loop (the sizes match the disk); edited, built, tested and committed one file.
+  in 7 requests with no loop (the sizes match the disk); edited, built, tested and committed one file; then, in a
+  second check, built the engine twice, ran its CPU tests, placed the binary, wrote its own notes and pushed to
+  `origin/main` — the whole chain with no loop and no lost step.
 
 **Not measured yet**: quality against the plain path on long documents, speed on a full agent task, any card other
 than the RTX 3090, and any backend other than CUDA. The CPU checks are `ink_photon_session_test`,
