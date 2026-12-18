@@ -457,6 +457,9 @@ def test_a_photon_run_config_names_the_container_and_its_base(tmp_path, monkeypa
     assert args[0] == "--native" and args[1].endswith("base.gguf"), args
     assert "--photon" not in args, "--photon is the config's setting, never an argument a person writes"
     assert cfg["photon"] == "auto", "a container on the disk: the engine decides from it"
+    # owner, 2026-12-18: the two-session path is written by the install, so a fresh clone needs no hand edit
+    assert cfg["env"]["STRATA_PHOTON_HIERARCHY"] == "1", cfg.get("env")
+    assert "STRATA_DEBUG" not in cfg["env"], "the diagnosis switch is never part of an install"
     assert cfg["photon_base"].endswith("base.gguf") and cfg["photon_sidecar"].endswith("hierarchy.gguf")
     assert cfg["photon_box"] == "sample.photon"
     assert cfg["photon_hierarchy"]["chunk_size"] == 512 and cfg["photon_hierarchy"]["prefix_tokens"] == 16
@@ -1346,3 +1349,63 @@ def test_a_repository_page_at_the_model_question_takes_the_photon_route(tmp_path
     assert "install_qwen4" not in [name for name, _ in install_seen]
     assert handed == [(S.PHOTON_BUILD, "inkling-2-mini")], handed
     assert S._PHOTON["box"] == "Inkling2-mini-unlock-PHOTON.photon", S._PHOTON.get("box")
+
+
+def test_the_model_menu_lists_the_photon_container_by_number(tmp_path, monkeypatch):
+    """Owner, 2026-12-18: "--setup の DL モデル一覧で PHOTON を標準で選べるように".  The menu has one numbered line
+    for `PHOTON_MENU_REPO`, after the families, and choosing that number is the same route as typing the container's
+    page: the family comes from its header, and the run goes to the PHOTON installer."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+    from setup import (FAMILIES, HY4_FAMILIES, INKLING_FAMILIES, LING32_FAMILIES, OWN_PATH_FAMILIES,
+                       QWEN4_FAMILIES, menu_families)
+
+    fams = [f for f in menu_families(False) if not FAMILIES[f].get("feed")]
+    rest = [*(f for f in OWN_PATH_FAMILIES if not OWN_PATH_FAMILIES[f].get("feed")),
+            *(f for f in OWN_PATH_FAMILIES if OWN_PATH_FAMILIES[f].get("feed")),
+            *(f for f in HY4_FAMILIES), *(f for f in INKLING_FAMILIES),
+            *(f for f in LING32_FAMILIES), *(f for f in QWEN4_FAMILIES)]
+    photon_number = str(len(fams) + len(rest) + 1)
+
+    # the listed address is the container's page; the boxed container stands in for what that page serves
+    _boxed(tmp_path, monkeypatch, "Inkling2-mini-unlock-PHOTON.photon", header=published_header(), data=False)
+    install_seen: list = []
+    handed: list = []
+
+    def stub_install(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
+        handed.append((a.model, family))
+        install_seen.append(("install_inkling2", (a, family)))
+        return 0
+
+    code, out = _run_main(tmp_path, monkeypatch, ["setup.py"], answer=photon_number,
+                          install_seen=install_seen, extra={"install_inkling2": stub_install})
+    assert code == 0, out[-3000:]
+    assert f"{photon_number}) " in out and S.PHOTON_MENU_TITLE in out, "the menu shows the container as a number"
+    assert [name for name, _ in install_seen] == ["inkling_photon_install", "install_inkling2"], install_seen
+    assert handed == [(S.PHOTON_BUILD, "inkling-2-mini")], handed
+
+
+def test_the_photon_number_is_not_offered_on_an_amd_run():
+    """The listed container is read by the CUDA engine's two-session path; an AMD (HIP) run is not offered it."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+    text = (ROOT / "setup.py").read_text(encoding="utf-8")
+    assert "if not hip and any(f in INKLING_FAMILIES for f in allf):" in text
+    assert S.PHOTON_MENU_REPO.startswith("https://huggingface.co/") and S.PHOTON_ENV == {"STRATA_PHOTON_HIERARCHY": "1"}
+
+
+def test_a_setup_run_again_keeps_a_photon_switch_the_person_turned_off(tmp_path):
+    """`STRATA_PHOTON_HIERARCHY` is setup's own entry: a re-run refreshes it to "1", but a "0" the person wrote is kept
+    (`SETUP_ENV_VALUES`), and a `STRATA_DEBUG` of their own is carried over untouched."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    import setup as S
+    new = {"model_name": "inkling-2-mini-x", "env": dict(S.PHOTON_ENV)}
+    S.carry_over({"env": {"STRATA_PHOTON_HIERARCHY": "0", "STRATA_DEBUG": "1"}}, new)
+    assert new["env"]["STRATA_PHOTON_HIERARCHY"] == "0", new["env"]
+    assert new["env"]["STRATA_DEBUG"] == "1", new["env"]
+    again = {"model_name": "inkling-2-mini-x", "env": dict(S.PHOTON_ENV)}
+    S.carry_over({"env": {"STRATA_PHOTON_HIERARCHY": "1"}}, again)
+    assert again["env"] == {"STRATA_PHOTON_HIERARCHY": "1"}, again["env"]
