@@ -679,6 +679,8 @@ inline std::vector<int32_t> photon_tool_prefix(const PhotonVocab* vocab, const s
 /// result itself is never invented: it is only copied when it is inside `limit`.
 /// The most tokens of the newest user message that `photon_turn_state` keeps whole when no tool result follows it.
 constexpr int kUserTurnMax = 4096;
+/// The most tokens of the newest call+result that `photon_turn_state` makes the local tail.
+constexpr int kToolResultMax = 6144;
 
 struct PhotonTurnState {
     int tail = 0;
@@ -727,14 +729,22 @@ inline PhotonTurnState photon_turn_state(const PhotonVocab* vocab, const std::ve
     for (int i = tool_first; i < length; ++i) if (prompt[static_cast<size_t>(i)] == end) { tool_end = i; break; }
     if (tool_end < 0) return result;
     const int from_call = length - call_first;
-    if (from_call <= chunk / 2) result.tail = from_call;
+    // The reference widens the local tail to the newest call+result only when that is at most `chunk / 2`.  A tool
+    // result of an agent is often longer (a file, a command's output); it still has to be seen whole, so it is also
+    // widened up to `kToolResultMax` (the tail is original tokens, as before).
+    if (from_call <= std::max(chunk / 2, kToolResultMax)) result.tail = from_call;
     const int archive_end = length - result.tail;
     int request_end = -1;
     for (int i = request_first; i < tool_first; ++i) if (prompt[static_cast<size_t>(i)] == end) { request_end = i; break; }
-    if (request_end >= 0 && request_end < archive_end && request_end + 1 - request_first <= limit / 2)
+    // The reference keeps the request only when it is at most `limit / 2` (192 tokens).  A user message of an agent
+    // client is the request plus a block of environment details, thousands of tokens, and the model must still see the
+    // request in the tenth tool round: it is kept whole up to `kUserTurnMax`, as when no tool result follows it.
+    const int request_cap = std::max(limit / 2, kUserTurnMax);
+    if (request_end >= 0 && request_end < archive_end && request_end + 1 - request_first <= request_cap)
         result.prefix.insert(result.prefix.end(), prompt.begin() + request_first, prompt.begin() + request_end + 1);
-    if (call_first < archive_end && tool_end < archive_end &&
-        tool_end + 1 - call_first <= limit - static_cast<int>(result.prefix.size()))
+    // the newest call and result: the reference's own budget (`limit`) on top of the request
+    const int pair_room = limit - (static_cast<int>(result.prefix.size()) > limit / 2 ? limit / 2 : static_cast<int>(result.prefix.size()));
+    if (call_first < archive_end && tool_end < archive_end && tool_end + 1 - call_first <= pair_room)
         result.prefix.insert(result.prefix.end(), prompt.begin() + call_first, prompt.begin() + tool_end + 1);
     return result;
 }

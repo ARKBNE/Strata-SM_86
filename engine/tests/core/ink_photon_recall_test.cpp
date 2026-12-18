@@ -237,6 +237,31 @@ int main() {
         check(ss.turn_prefix_tokens() == user_len, "the session keeps the whole user message (" + std::to_string(ss.turn_prefix_tokens()) + ")");
     }
 
+
+    {   // 7. a tool round of an agent: a long user message, then a call and a long tool result (the tenth round of a task)
+        std::vector<int32_t> p5 = {16, 19, 17, 20, 1};
+        for (int line = 0; line < 300; ++line) for (int t : {4, 15, 4, 3}) p5.push_back(t);   // earlier history
+        const int u_first = static_cast<int>(p5.size());
+        p5.push_back(0);
+        for (int t : {10, 11, 12, 5, 6, 13}) p5.push_back(t);              // the request: 6 tokens
+        for (int i = 0; i < 2500; ++i) p5.push_back(4);                    // environment details
+        p5.push_back(1);
+        const int u_len = static_cast<int>(p5.size()) - u_first;
+        for (int t : {2, 21, 1}) p5.push_back(t);                          // an older call
+        p5.push_back(18); for (int i = 0; i < 40; ++i) p5.push_back(15); p5.push_back(1);   // its result
+        for (int line = 0; line < 100; ++line) for (int t : {4, 15, 4, 3}) p5.push_back(t); // more history in between
+        const int c_first = static_cast<int>(p5.size());
+        for (int t : {2, 21, 1}) p5.push_back(t);                          // the newest call
+        p5.push_back(18); for (int i = 0; i < 1500; ++i) p5.push_back(15); p5.push_back(1); // its result: 1,502 tokens
+        const int pair_len = static_cast<int>(p5.size()) - c_first;
+        const auto turn = photon_turn_state(&v2, p5, 16, 512, 384);
+        check(turn.tail == pair_len, "the newest call and its 1,500-token result are the local tail (" + std::to_string(turn.tail) + " of " +
+                                         std::to_string(pair_len) + ")");
+        check(static_cast<int>(turn.prefix.size()) == u_len,
+              "and the user's message is kept whole in front of it (" + std::to_string(turn.prefix.size()) + " of " + std::to_string(u_len) + ")");
+        check(!turn.prefix.empty() && turn.prefix.front() == 0 && turn.prefix[1] == 10, "the prefix starts with the request");
+    }
+
     std::printf("%s\n", g_fail ? "SOME CHECKS FAILED" : "all checks passed");
     return g_fail ? 1 : 0;
 }
