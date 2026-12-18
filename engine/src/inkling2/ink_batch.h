@@ -210,7 +210,7 @@ inline SlotMemBudget estimate_slot_bytes(int max_ctx, KvDtype kv_dtype, bool wit
 //
 // Two more facts that belong to the plan and not to this header: the per-chunk latents grow with the number of chunks
 // a conversation has pooled, so the figure a planner uses has to come from the run's own prompt length and chunk size
-// (`ink_photon_chunks()` of `ink_photon_adapter.h` counts them from the sidecar), and the context block does not grow
+// (the sidecar's own `chunk` and `tail`), and the context block does not grow
 // with either - it is rebuilt on every rollover.  Both are asserted in
 // [`engine/tests/core/ink_batch_budget_test.cpp`](../../tests/core/ink_batch_budget_test.cpp).
 //
@@ -239,9 +239,9 @@ inline size_t ink_photon_context_bytes(uint64_t ctx_rows, uint64_t width, size_t
 /// Whether a run prices PHOTON state at all: the three figures the card's plan reads, all of them non-zero.
 ///
 /// This is the guard of [`plan_vram_reserve()`](cuda/ink_cuda_backend.cu) in one place, so the rule and the test of it
-/// are the same rule.  The three inputs are the chunk count the run's prompt pools into (`ink_photon_chunks()` of
-/// `ink_photon_adapter.h`), the sidecar's `width` and the sidecar's `prefix`; a run without a container - `--photon
-/// off`, the absent flag, a container whose `photon.*` keys are missing - hands the plan a 0 for each and this answers
+/// are the same rule.  The three inputs are the chunk count the run's prompt pools into, the sidecar's `width` and
+/// the sidecar's `prefix`; a run without a container - `--photon off`, the absent flag, a container whose
+/// `photon.*` keys are missing - hands the plan a 0 for each and this answers
 /// false, which leaves `min_reserve_bytes` the shipped figure.  `--photon on` with a container that has a geometry
 /// answers true even before a token has been read: the plan sizes the card BEFORE the prompt is read, so it prices the
 /// state the run will keep, not the state it has kept.

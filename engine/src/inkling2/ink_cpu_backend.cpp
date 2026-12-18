@@ -6,7 +6,6 @@
 #define INKLING_DEFINE_STBI 1
 #include "ink_backend.h"
 #include "ink_cold_store.hpp"
-#include "ink_photon_adapter.h"
 #include "ink_vision.h"
 #include "strata/core/moe_wave_plan.hpp"
 #include "strata/core/router_lookahead_v2.hpp"
@@ -113,15 +112,6 @@ struct CpuSlot {
     std::vector<uint16_t> dspark_frnn;            // [pos * hidden] BF16
     int dspark_len = 0;
 
-    // The hierarchy's own state of ONE conversation (作業 2, docs/photon-context-hook.md §6.1).  The reference carries
-    // one `coarse` session per conversation and rebuilds `P(prefix)` on every rollover; the half of that this engine
-    // holds is `InkPhotonRun` - the positions read, the latents pooled and the context of the chunk that is running -
-    // and the K/V half is `kv.discard_after()` (ink_batch.h 585-614), the two reaching the same event.  Empty until a
-    // sidecar is given (`photon_sidecar_given_`), and `reset_slot()` / `rollback_slot()` clear it exactly as they
-    // clear `kv` and `sconv`.
-    InkPhotonRun photon_run;
-    bool photon_run_built = false;   // whether `photon_run` was ever given the run's own sidecar
-
     // PHOTON redesign (ink_photon_session.h, 2026-12-17): the output-norm hidden state of the LAST position this slot
     // ran, the reference's `Session::hidden()` (`llama_get_embeddings_ith(ctx, -1)`, convert_unlock.cpp 484-488).  Kept
     // for every step - one row, 9 KiB - so the coarse slot of a PHOTON conversation can be read after its rows went in.
@@ -138,12 +128,11 @@ struct CpuSlot {
     int ckpt_dspark_len = 0;
 };
 
-// The PHOTON hooks of the CPU backend are declared in `ink_backend.h` (328-356), beside the CUDA pair and the
-// dispatcher `ink_photon_set_sidecar()`, and defined at the foot of this file - after `}  // namespace`, so they have
+// The PHOTON redesign hooks of the CPU backend (`photon_last_hidden`, `photon_embed_rows`) are declared in
+// `ink_backend.h`, beside the CUDA pair, and defined at the foot of this file - after `}  // namespace`, so they have
 // external linkage and the dispatcher's call reaches them.  They are free functions rather than new virtuals on
-// `ink_backend.h`, because that header's ABI does not move in this work (owner, 2026-12-15, Step 2); `CpuBackend`
-// names them as friends so they can reach the four members they hold, and `ink_main.cpp` - which owns the container -
-// can call them without including this file.
+// `ink_backend.h`, because that header's ABI does not move; `CpuBackend` names them as friends so they can reach the
+// members they hold, and `ink_main.cpp` - which owns the container - can call them without including this file.
 
 class CpuBackend final : public InkBackend {
 public:
@@ -344,13 +333,6 @@ public:
         sl.dspark_v.assign(dspark_cfg_.n_layers, {});
         sl.dspark_frnn.clear();
         sl.dspark_len = 0;
-        // A slot allocated after the hand-over takes the run's own sidecar (作業 2): `InkPhotonRun` copies it in at
-        // construction, so a container re-read under a running slot cannot change the arithmetic of a chunk already
-        // pooled.  `--photon off` never reaches this with a sidecar, and the run stays the empty one.
-        if (photon_sidecar_given_) {
-            sl.photon_run = InkPhotonRun(photon_sidecar_, static_cast<uint64_t>(c_.hidden));
-            sl.photon_run_built = true;
-        }
         return true;
     }
 
@@ -367,10 +349,6 @@ public:
         slots_[slot].snap_seq_len = -1;
         slots_[slot].dspark_len = 0;
         slots_[slot].ckpt_valid = false;
-        // The hierarchy's half of the same event (作業 2): the positions this conversation had read and the latents
-        // they pooled into leave with the tokens, exactly as `kv.reset()` takes the K/V of the chunk that ran.  A run
-        // with no sidecar never built one, so this is a clear of an empty run and nothing else.
-        if (slots_[slot].photon_run_built) slots_[slot].photon_run.clear();
         slots_[slot].last_hidden.clear();
     }
 
@@ -439,11 +417,6 @@ public:
         auto& sl = slots_[slot];
         sl.kv.seq_len = keep_len;
         sl.dspark_len = std::min(sl.dspark_len, keep_len);
-        // The latents of the positions the draft had read but the accepted prefix does not hold are not this
-        // conversation's (作業 2).  `InkPhotonRun` keeps every position it pooled, so the whole run is rebuilt from
-        // the accepted prefix's own tokens on the next `pool()` - which is what `snapshot_slot()` / `rollback_slot()`
-        // are for on the K/V side, and `keep_len` is where the sequence stops.
-        if (sl.photon_run_built) sl.photon_run.clear();
         if (sl.snap_seq_len >= 0 && keep_len >= sl.snap_seq_len) {
             const int step = keep_len - sl.snap_seq_len;
             if (step >= 0 && step < static_cast<int>(sl.sconv_snaps.size())) {
@@ -486,140 +459,6 @@ public:
                 decode_packed_row(emb_pk, batch.token_ids[b], raw_row.data());
                 rms_norm_f32(raw_row.data(), emb_nw, cur.data() + static_cast<size_t>(b) * D, D, c_.rms_eps);
             }
-        }
-
-        // 1b. PHOTON (docs/photon-investigation.md §3.5.3 "Where the hierarchy actually sits"): `cur` is this
-        // engine's `d_cur` - the rows `k_ink_embed_norm` writes into `[M, kInkHidden]` on the card (cuda/
-        // ink_kernels.cuh 17), the same lookup + embed_norm RMSNorm + image-row bypass as the loop above.  The one
-        // adapter path (`ink_photon_adapter.h`) hands them to the shared hierarchy; `--photon off` and every run
-        // without a sidecar leave `photon_sidecar_given_` false and never enter it, so this block is the whole
-        // difference and the tokens below are computed exactly as before.
-        if (photon_sidecar_given_) {
-            // The shared arithmetic takes the tokens as `uint64_t` (the ids are a vocabulary of a few hundred
-            // thousand, so the widening is exact); `StepBatch::token_ids` is `int32_t` because that is how the rest
-            // of the engine carries them.
-            std::vector<uint64_t> ph_ids(static_cast<size_t>(B));
-            for (int b = 0; b < B; ++b) ph_ids[static_cast<size_t>(b)] = static_cast<uint64_t>(batch.token_ids[b]);
-            const InkPhotonHierarchy ph = ink_photon_hierarchy(
-                photon_sidecar_, static_cast<uint64_t>(D), ph_ids.data(), static_cast<size_t>(B), cur.data(),
-                static_cast<size_t>(D), kInkPhotonTopk);
-            photon_last_why_ = ph.why;
-            photon_applied_ = ph.applied;
-            ++photon_steps_;
-
-            // 作業 2's per-chunk state: the rows of THIS call go into the run of the slot they belong to, and the
-            // run's context is rebuilt from every chunk it now holds.  One call can carry several slots (the batch is
-            // 1..64 requests), so each token goes to its own slot's run and the rows are the ones this step produced -
-            // `cur`, the `d_cur` above, read as produced and not re-derived.  A token of a slot that was never
-            // allocated is dropped, which is the same answer `pool()` gives a call it refuses.
-            //
-            // A slot that pooled a whole chunk is a ROLLOVER, and the two halves of it happen here and nowhere else:
-            // the K/V of the chunk that ended leaves the slot (`kv.discard_after()`, below) and the context of the
-            // chunk that is running is rebuilt from every chunk the run now holds (`rebuild()`).  Both are behind
-            // `photon_sidecar_given_`, so `--photon off` reaches neither, and the drop is the reference's own rule -
-            // `apply_parent(true)` on every chunk after the first, `hiergen_model.h` 657-714, with
-            // `Session::discard_after()` setting `position = first_rejected` beside `llama_memory_seq_rm`
-            // (`convert_unlock.cpp` 788-794).  What the drop has to move with the K/V - the prefix rows, the token
-            // positions, and the one figure the reference has no counterpart for, the short-conv state - is written
-            // out in `docs/photon-context-hook.md` §6.4 BEFORE this call site, and item 4 of it is the open question.
-            std::vector<std::vector<uint64_t>> slot_ids(static_cast<size_t>(B));
-            std::vector<std::vector<float>> slot_rows(static_cast<size_t>(B));
-            for (int b = 0; b < B; ++b) {
-                const int s = batch.slot_ids[b];
-                if (s < 0 || s >= static_cast<int>(slots_.size()) || !slots_[s].allocated) continue;
-                slot_ids[static_cast<size_t>(b)] = {ph_ids[static_cast<size_t>(b)]};
-                slot_rows[static_cast<size_t>(b)].assign(cur.data() + static_cast<size_t>(b) * D,
-                                                         cur.data() + static_cast<size_t>(b) * D + D);
-            }
-            for (int s = 0; s < static_cast<int>(slots_.size()); ++s) {
-                CpuSlot& sl = slots_[static_cast<size_t>(s)];
-                if (!sl.photon_run_built) continue;
-                std::vector<uint64_t> ids;
-                std::vector<float> rows;
-                for (int b = 0; b < B; ++b) {
-                    if (slot_ids[static_cast<size_t>(b)].empty()) continue;
-                    ids.insert(ids.end(), slot_ids[static_cast<size_t>(b)].begin(),
-                               slot_ids[static_cast<size_t>(b)].end());
-                    rows.insert(rows.end(), slot_rows[static_cast<size_t>(b)].begin(),
-                                slot_rows[static_cast<size_t>(b)].end());
-                }
-                if (ids.empty()) continue;
-                if (sl.photon_run.pool(ids.data(), ids.size(), rows.data(), static_cast<size_t>(D)))
-                    sl.photon_run.rebuild();
-                // The K/V half of the same event, beside the hierarchy's own: `InkPhotonRun::clear()` is reached from
-                // `reset_slot()` / `rollback_slot()` (368, 422) and the drop is reached from here, and a run that is
-                // reset drops the whole slot rather than one chunk.
-                //
-                // `keep` is the position the sequence now ends at, `chunk()` the length of the chunk that just ran, and
-                // `chunk_crossed()` answers `true` once per pooled chunk (`ink_photon_adapter.h` 392-410), so a step
-                // inside a chunk - which is every step between two rollovers - drops nothing.  The arithmetic is the
-                // reference's read the other way round: `Session::discard_after(first_rejected)` keeps what is in front
-                // of the cut (`convert_unlock.cpp` 788-794), and `apply_parent()` names its own cut
-                // `local.discard_after(cached_tools_len)` (`hiergen_model.h` 659-660).  A `cut` at or below zero is
-                // `discard_after()`'s own no-op and keeps `seq_len` as it stands, which is the case of a prompt shorter
-                // than a chunk and of the first chunk of a short slot.
-                if (sl.photon_run.chunk_crossed()) {
-                    const int cut = sl.kv.seq_len - static_cast<int>(sl.photon_run.chunk());
-                    ++photon_rollovers_;
-                    // `seq_len` IS the position the sequence now ends at: `discard_after()` returns it
-                    // (`ink_batch.h` 585-587, "Returns the position the sequence now ends at") and sets the member to
-                    // the same figure, so reading it after the call is the reading and not a second counter.  That is
-                    // the reference's own pair - `Session::discard_after()` sets `position = first_rejected` beside
-                    // `llama_memory_seq_rm` (`convert_unlock.cpp` 788-794) and `Session::attach()` - the only place a
-                    // position reaches the model - gives every appended row `{position, position, position, 0}` and
-                    // then does `++position` (918-924).  What the serve loop reads next is `ActiveReq::cur_pos`
-                    // (`ink_serve.h` 478), which is its own counter and is NOT moved here:
-                    // `docs/photon-context-hook.md` §6.4 item 3 names that as the figure a caller has to move, and the
-                    // call site that can move it is 作業 4's.
-                    //
-                    // The one figure with no counterpart in the reference is the short-conv state
-                    // (`SlotShortConvState`, `ink_batch.h` 757-776): a 3-lag history addressed by run order and not by
-                    // position, so the third lag of the chunk that ended is mixed into the next token's K/V by
-                    // `shortconv4_step_f32` (703).  §6.4 item 4 is the reading and item 5's measurement is the answer:
-                    // restoring the state as of `cut - 1` puts a continuation at `0.000e+00` of relative distance from
-                    // the state a re-processed prefix leaves, on all four call sites, against `1e-2` for leaving it and
-                    // `5e-2` for resetting it (`ink_shortconv_rollover_test`).  So the state is rolled back to the
-                    // position the K/V restarts at, and `photon_sconv_snap_` is the copy the drop reads.
-                    //
-                    // The copy is the state `snapshot_slot()` already keeps for the speculative path - one per step,
-                    // into `sconv_snaps`, with `snap_seq_len` naming the position it belongs to (401-411) - so the
-                    // rollback does not invent a second ring: it reads the ring this slot already has at the entry
-                    // whose `snap_seq_len` is the position the K/V restarts at, and `rollback_slot()` (413-430) is
-                    // the same read at the position the serve loop asks for.  `recording_snaps` is what fills those
-                    // entries inside the four short-conv steps (737-743, 750-756, 850-856, 1100-1106), so a slot
-                    // that never took a snapshot has an empty ring and the drop leaves the state alone rather than
-                    // reading a zeroed one.  The read is once per chunk and not once per step, and it costs the copy
-                    // of one state - `1916928 B`, the figure `estimate_slot_bytes()` already prices
-                    // (`ink_batch.h` 177-190).
-                    (void)sl.kv.discard_after(cut);
-                    restore_shortconv_at_cut(sl, cut);
-                    ++photon_sconv_rolled_back_;
-                }
-            }
-
-            // 作業 3, the injection at position (b): the rows the model continues from are the hierarchy's `prefix`-long
-            // rows where a slot has one, and the embed step's own rows where it has not - the first chunk's case, and
-            // the reference's own (`build/photon-ref/hiergen_model.h` 730-732: *"The first chunk has no preceding
-            // context. It starts directly from the original token embeddings."*).  `cur` is written in place, so the
-            // rows below the visits read the context from this step on; a slot with nothing pooled keeps the row the
-            // lookup wrote, which is the byte-identical path and not a special case of it.
-            //
-            // The rows are NOT re-normalised - §5.2 measured a second `rmsnorm` at 8.670e-02 rel_l2 against condition
-            // C's 1e-5, and `ctx` and `embedding_rms * ctx` are bit-identical at `embedding_rms = 1`.
-            std::vector<std::vector<float>> contexts(static_cast<size_t>(slots_.size()));
-            std::vector<int> row_slot(static_cast<size_t>(B), -1);
-            for (int b = 0; b < B; ++b) {
-                const int s = batch.slot_ids[b];
-                if (s < 0 || s >= static_cast<int>(slots_.size()) || !slots_[s].allocated) continue;
-                row_slot[static_cast<size_t>(b)] = s;
-                contexts[static_cast<size_t>(s)] = slots_[static_cast<size_t>(s)].photon_run.ctx();
-            }
-            std::vector<float> injected;
-            InkPhotonRun::inject_rows(row_slot, cur, static_cast<size_t>(D), contexts, injected);
-            if (injected.size() == cur.size()) cur.swap(injected);
-            // `photon_hierarchy_applied()` is still false, which is what keeps `--photon off` - and every run without a
-            // sidecar - byte-identical: this whole block is behind `photon_sidecar_given_` and the switch is the
-            // call site's, 作業 7's flip being the one that moves it.
         }
 
         // Per-token log-position scaling tau
@@ -1521,8 +1360,6 @@ private:
     // function in `ink2` and left the real pair - the one `ink_backend.h` declares - outside the class (measured:
     // `C2248 … private` on all five members below).  The third is 作業 4's, and the same rule reaches it: without the
     // `ink2::` the build answers `C2248 '…CpuBackend::slots_': private` on the two lines that read `slots_`.
-    friend bool ink2::ink_cpu_backend_set_photon_sidecar(InkBackend*, const strata::photon::SidecarTensors&);
-    friend bool ink2::ink_cpu_backend_photon_report(const InkBackend*, uint64_t&, bool&, std::string&);
     friend bool ink2::ink_photon_slot_seq_len(const InkBackend*, int, int&);
     friend bool ink2::ink_cpu_backend_photon_last_hidden(const InkBackend*, int, std::vector<float>&);
     friend bool ink2::ink_cpu_backend_photon_embed_rows(const InkBackend*, const int32_t*, int, float*);
@@ -1534,20 +1371,9 @@ private:
     KvDtype default_kv_dtype_ = KvDtype::FP16;
     bool has_dspark_ = false;
 
-    // PHOTON (docs/photon-investigation.md §3.5.5 question 1): the sidecar of the container this backend runs over,
-    // given by `ink_cpu_backend_set_photon_sidecar()` after `make_cpu_backend()` and before `init()`; empty for every
-    // run without one.  The adapter (`ink_photon_adapter.h`) is the only reader of its tensors - nothing in the
-    // backend knows their names or shapes.
-    strata::photon::SidecarTensors photon_sidecar_;
-    bool photon_sidecar_given_ = false;
-    std::string photon_last_why_;   // the last call's answer, for the run's report
-    bool photon_applied_ = false;   // whether the last call ran the hierarchy
-    uint64_t photon_steps_ = 0;     // how many forwards asked it
-    uint64_t photon_rollovers_ = 0; // how many chunk rollovers dropped a slot's K/V (`forward_batch`, 525-548)
     // The short-conv half of the same event (docs/photon-context-hook.md §6.4 items 4-5).  A drop restores the state
     // as of `cut - 1` out of the slot's own snapshot ring, and this counts how many of them happened, so a run can
     // say whether a conversation reached the case at all.
-    uint64_t photon_sconv_rolled_back_ = 0;
 
     std::unordered_map<std::string, std::vector<float>> trunk_f32_;
     std::unordered_map<std::string, PackedTensor> packed_trunk_;
@@ -1636,50 +1462,6 @@ private:
 };
 
 }  // namespace
-
-// ---- The two PHOTON hooks of `ink_backend.h` (328-356), external linkage -------------------------------------------
-//
-// They sit **after** `}  // namespace` on purpose: an anonymous namespace gives internal linkage, and the dispatcher
-// in `ink_backend.h` would then have called a function of its own translation unit rather than this one's (the link
-// failed on exactly that: `LNK2019 … ink_cpu_backend_set_photon_sidecar`, from `ink_main.cpp.obj`).  `CpuBackend`
-// names both as friends at 1342-1343, which is all a friend needs - no namespace of its own.
-//
-// The sidecar is handed over after `make_cpu_backend()` and before `init()` by `ink_photon_set_sidecar()`; the
-// backend is recognised by `backend_name()`, the interface's own question, so no RTTI is needed and a backend of
-// another engine answers false without being touched.  A sidecar that has not passed `check_sidecar` is still
-// accepted: the adapter's readiness check (`ink_photon_hierarchy_ready`) is where a bad geometry is reported, once,
-// in one sentence.
-bool ink_cpu_backend_set_photon_sidecar(InkBackend* b, const strata::photon::SidecarTensors& sc) {
-    if (b == nullptr) return false;
-    if (std::strcmp(b->backend_name(), "cpu") != 0) return false;
-    CpuBackend& cpu = static_cast<CpuBackend&>(*b);
-    cpu.photon_sidecar_ = sc;
-    cpu.photon_sidecar_given_ = true;
-    // Every slot's run takes this sidecar (作業 2).  A slot allocated before the hand-over keeps the empty run it was
-    // default-constructed with and is rebuilt on its first `alloc_slot()`, which is the order `ink_main.cpp` runs in:
-    // the sidecar is handed over after `make_cpu_backend()` and before `init()`, and `init()` is what fills `slots_`.
-    for (CpuSlot& slot : cpu.slots_) {
-        slot.photon_run = InkPhotonRun(sc, static_cast<uint64_t>(cpu.c_.hidden));
-        slot.photon_run_built = true;
-    }
-    return true;
-}
-
-// What the last PHOTON call answered, for a run's report: `steps` how many forwards asked, `applied` whether the
-// last one ran the hierarchy, `why` its sentence.  The same values the backend holds, read through the interface, so
-// a report needs no cast and no knowledge of the tensors.
-bool ink_cpu_backend_photon_report(const InkBackend* b, uint64_t& steps, bool& applied, std::string& why) {
-    steps = 0;
-    applied = false;
-    why.clear();
-    if (b == nullptr) return false;
-    if (std::strcmp(b->backend_name(), "cpu") != 0) return false;
-    const CpuBackend& cpu = static_cast<const CpuBackend&>(*b);
-    steps = cpu.photon_steps_;
-    applied = cpu.photon_applied_;
-    why = cpu.photon_last_why_;
-    return true;
-}
 
 // 作業 4's question: where does this slot's sequence end.  `SlotKvPages::seq_len` is the figure the drop moved
 // (`discard_after()` returns it and sets it to the same figure, `ink_batch.h` 619-682) and it is the position the

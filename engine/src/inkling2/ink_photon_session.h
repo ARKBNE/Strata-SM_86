@@ -12,9 +12,9 @@
 //
 // This file is the host half of that and nothing else: the two formulas and the bookkeeping of WHEN a rollover is.
 // It does not touch a backend.  The caller (the serve loop) owns two slots, feeds the rows this file returns and hands
-// back the hidden state the coarse slot produced.  `ink_photon_adapter.h`'s `rebuild()` / `inject_rows()` are an
-// earlier reading of the format and are NOT used here: they summed the 16 columns into one row and overwrote the
-// first 16 dimensions of every token, where the reference adds 16 positions.
+// back the hidden state the coarse slot produced.  An earlier reading of the format (removed, 2026-12-18) summed the
+// 16 columns into one row and overwrote the first 16 dimensions of every token; that is NOT used here, where the
+// reference adds 16 positions.
 #pragma once
 
 #include <algorithm>

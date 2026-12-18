@@ -9,7 +9,7 @@
 // keeps meaning `--parallel` - and (c) that the engine's hidden size is compared against the sidecar's `width`
 // through `check_width()`, the comparison nothing else in a run made (§3.5.3).
 //
-// The sidecar is built by hand as `ink_photon_adapter_test` builds it, so the test needs no file, and the model's own
+// The sidecar is built by hand, as `photon_sidecar_test` builds it, so the test needs no file, and the model's own
 // hidden size comes from `InkCfg{}.hidden` so a change of the model moves this test with it.
 #include "../../src/inkling2/ink_manifest.h"
 #include "../../src/inkling2/ink_photon_refusals.h"

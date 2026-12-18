@@ -98,8 +98,8 @@ elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
 endif()
 
 # The shared PHOTON hierarchy (`engine/src/photon/`, the `strata_photon` target) is linked here because the CUDA backend
-# calls it: the one adapter path (`../ink_photon_adapter.h`) takes the rows `k_ink_embed_norm` writes into the card's
-# `d_cur` and hands them to `hiergen()`.  The target exists in every configure (declared in `src/inkling2/CMakeLists.txt`,
+# calls it: the `photon_start_line()` report and the shared sidecar type both come from it.  The target exists in every
+# configure (declared in `src/inkling2/CMakeLists.txt`,
 # and in `engine/CMakeLists.txt` when this subdirectory is not reached).  It sits in this PUBLIC list beside the other
 # link targets: its headers are reached by this file's own `_ink_cuda_inc` (`../../../include`), which is PRIVATE, so
 # nothing of the shared hierarchy lands on another target's include path.
