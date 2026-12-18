@@ -677,6 +677,9 @@ inline std::vector<int32_t> photon_tool_prefix(const PhotonVocab* vocab, const s
 /// `tail` is the local tail the caller chose; `result.tail` may be longer (the whole newest request, or the newest
 /// call+result, when it is at most `chunk / 2`), and `prefix` holds what no longer fits the tail.  The volatile tool
 /// result itself is never invented: it is only copied when it is inside `limit`.
+/// The most tokens of the newest user message that `photon_turn_state` keeps whole when no tool result follows it.
+constexpr int kUserTurnMax = 4096;
+
 struct PhotonTurnState {
     int tail = 0;
     std::vector<int32_t> prefix;
@@ -703,7 +706,18 @@ inline PhotonTurnState photon_turn_state(const PhotonVocab* vocab, const std::ve
     if (tool_first < 0) {
         // keep the whole latest request when it fits a short local tail
         const int from_request = length - request_first;
-        if (from_request <= chunk / 2) result.tail = std::max(tail, from_request);
+        if (from_request <= chunk / 2) {
+            result.tail = std::max(tail, from_request);
+            return result;
+        }
+        // The reference stops here.  An agent client does not fit that: Roo writes the user's words and then a long
+        // block of environment details (the open files, the workspace listing) into the SAME user message, so the
+        // request is thousands of tokens from the end and the rolling tail only shows the end of the block.  The
+        // newest user message is kept whole as the active-turn prefix, up to `kUserTurnMax`, original framed tokens.
+        int request_end = -1;
+        for (int i = request_first; i < length; ++i) if (prompt[static_cast<size_t>(i)] == end) { request_end = i; break; }
+        if (request_end >= 0 && request_end + 1 - request_first <= kUserTurnMax && request_first < length - result.tail)
+            result.prefix.insert(result.prefix.end(), prompt.begin() + request_first, prompt.begin() + request_end + 1);
         return result;
     }
     // the model's call that this result answers: the newest model message before the result, but after the request

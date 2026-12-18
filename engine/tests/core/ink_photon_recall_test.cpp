@@ -211,6 +211,32 @@ int main() {
         (void)steps;
     }
 
+
+    {   // 6. an agent's user message: the request, then thousands of tokens of environment details in the same message
+        std::vector<int32_t> p3 = {16, 19, 17, 20, 1};                    // a small declaration
+        for (int line = 0; line < 200; ++line) for (int t : {4, 15, 4, 3}) p3.push_back(t);   // earlier history
+        const int user_first = static_cast<int>(p3.size());
+        p3.push_back(0);                                                 // <|message_user|>
+        for (int t : {10, 11, 12, 5, 6, 13}) p3.push_back(t);             // the request: 6 tokens
+        for (int i = 0; i < 2500; ++i) p3.push_back(4);                  // environment details: 2,500 tokens
+        p3.push_back(1);                                                 // <|end_message|>
+        const int user_len = static_cast<int>(p3.size()) - user_first;
+        const auto turn = photon_turn_state(&v2, p3, 16, 512, 384);
+        check(static_cast<int>(turn.prefix.size()) == user_len,
+              "the newest user message is kept whole as the turn prefix (" + std::to_string(turn.prefix.size()) + " of " +
+                  std::to_string(user_len) + ")");
+        check(!turn.prefix.empty() && turn.prefix.front() == 0 && turn.prefix[1] == 10, "the prefix starts with the request");
+        // one beyond kUserTurnMax is not kept, never cut
+        std::vector<int32_t> p4 = p3;
+        p4.insert(p4.end() - 1, kUserTurnMax, 4);
+        const auto big = photon_turn_state(&v2, p4, 16, 512, 384);
+        check(big.prefix.empty(), "a user message longer than kUserTurnMax is not kept (not cut in half)");
+        // through the session: tools + rows + the user message, no recall
+        PhotonSession ss(h, &v2, 32, 768, 384);
+        ss.plan_prefill(p3, embed);
+        check(ss.turn_prefix_tokens() == user_len, "the session keeps the whole user message (" + std::to_string(ss.turn_prefix_tokens()) + ")");
+    }
+
     std::printf("%s\n", g_fail ? "SOME CHECKS FAILED" : "all checks passed");
     return g_fail ? 1 : 0;
 }
