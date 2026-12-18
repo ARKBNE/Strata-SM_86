@@ -27,6 +27,7 @@
 #include "ink_backend.h"
 #include "ink_batch.h"
 #include "ink_conv_disk.h"
+#include "ink_engram.h"
 #include "ink_gov.h"
 #include "ink_manifest.h"
 #include "ink_photon_session.h"
@@ -559,6 +560,11 @@ struct ServeConfig {
     int photon_retrieval = 0;
     int photon_tool_tokens = 0;     // the container's `tool_context_tokens`: the tool declaration kept as original tokens
     int photon_turn_tokens = 0;     // the container's `active_turn_tokens`: the newest request and call/result pair
+    // Engramer (ink_engram.h): a frozen suffix-to-logit memory, or null (the shipped path: --engram absent, nothing
+    // below reads it). Independent of PHOTON: applied to the same `lg` buffer sample_logits() reads, after the
+    // backend has written it and before any sampling touches it.
+    const EngramMemory* engram = nullptr;
+    float engram_strength = 1.0f;
 };
 
 /// Where the prompt checkpoint of `ids` goes: prompt_len - 1 (the end of the prompt; the default), or with tail_role_token >= 0 and a system turn
@@ -1960,6 +1966,12 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 finish_req(rq, "length");
                 continue;
             }
+            // Engramer (ink_engram.h): applied to the full-vocabulary logits this request's own history matches
+            // against, right before sampling reads them. Not reached when `use_cand` (candidate-only decode, `lg`
+            // is null then) or when `cfg.engram` is null (the absent `--engram` flag) - the DSpark draft-accept
+            // path above (verify_draft_logits / its own sample_logits call) is a separate, not yet covered, call
+            // site; `--draft off` is the one path this covers end to end today.
+            if (cfg.engram != nullptr && !use_cand) cfg.engram->apply(rq.hist, lg, V, cfg.engram_strength);
             int32_t tok = use_cand
                 ? sample_candidates(cand.val.data() + static_cast<size_t>(wi) * InkBackend::kInkCandidates,
                                     cand.idx.data() + static_cast<size_t>(wi) * InkBackend::kInkCandidates, V, rq.s, rq.rng)
