@@ -1088,6 +1088,11 @@ int main(int argc, char** argv) {
     int photon_turn_tokens = 0;           // `active_turn_tokens`: the newest request and call/result pair
     ink2::PhotonVocab photon_vocab;       // the model's vocabulary for PromptRecall, read when the session is on
     bool fast_kernels_flag = false;   // --fast-kernels: the card's opt-in fast kernel set (STRATA_INK_FAST_KERNELS=1)
+    // Engramer (ink_engram.h): a frozen suffix-to-logit memory, applied just before sampling. Independent of
+    // PHOTON - no shared state, no interaction - because a suffix match reads only the request's own token
+    // history, which every request already carries regardless of any other feature.
+    std::string engram_path;
+    float engram_strength = 1.0f;
     int tkl_chunk = 2048;
     int bench_prompt = 64, bench_gen = 32, spec_check_n = 0, ring_check_stride = 0, batch_check_n = 0;
     float cli_temp = 0.0f;
@@ -1209,6 +1214,10 @@ int main(int argc, char** argv) {
             cfg.bopts.spec_adapt = true;
         } else if (a == "--draft-plain") {
             cfg.bopts.spec_plain = std::atof(next().c_str());
+        } else if (a == "--engram") {
+            engram_path = next();
+        } else if (a == "--engram-strength") {
+            engram_strength = static_cast<float>(std::atof(next().c_str()));
         } else if (a == "--dspark") {
             cfg.bopts.dspark_path = next();
         } else if (a == "--vram-experts-gb") {
@@ -1610,6 +1619,20 @@ int main(int argc, char** argv) {
                 cfg.photon_tool_tokens = photon_tool_tokens;
                 cfg.photon_turn_tokens = photon_turn_tokens;
             }
+        }
+    }
+    // Engramer (ink_engram.h): a frozen suffix-to-logit memory, read once here if --engram was given. Independent
+    // of PHOTON - no shared state - so this runs whether or not photon_session_on is true. Kept alive for the life
+    // of the process (a function-local static, as cfg.photon points at photon_sidecar above): run_serve_loop only
+    // sees it through the pointer cfg.engram carries.
+    static ink2::EngramMemory engram_memory;
+    if (!engram_path.empty()) {
+        const std::string ewhy = ink2::EngramMemory::load(engram_path, mf.m.c.vocab_unpadded, engram_memory);
+        if (!ewhy.empty()) {
+            fprintf(stderr, "strata-inkling: %s\n", ewhy.c_str());
+        } else {
+            cfg.engram = &engram_memory;
+            cfg.engram_strength = engram_strength;
         }
     }
     const int photon_visible_parallel = cfg.bopts.parallel;
