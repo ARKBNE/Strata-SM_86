@@ -1304,6 +1304,11 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 std::string ranges;
                 for (const auto& r : rq.photon_session.recalled_ranges())
                     ranges += " [" + std::to_string(r.first) + "," + std::to_string(r.second) + ")";
+                {   // the first 14 token ids of the prompt: where the tool declaration would sit (a diagnosis for the owner's log)
+                    std::string head;
+                    for (size_t i = 0; i < 14 && i < rq.prompt_ids.size(); ++i) head += " " + std::to_string(rq.prompt_ids[i]);
+                    std::fprintf(stderr, "[ink-serve] PHOTON slot %d: prompt head ids:%s\n", rq.slot, head.c_str());
+                }
                 std::fprintf(stderr, "[ink-serve] PHOTON slot %d: prefill %d tokens -> coarse %d rows, tools %d + turn %d token(s), recall %d token(s)%s, local %d positions\n",
                              rq.slot, rq.prompt_len, rq.photon_cpos, rq.photon_session.tool_tokens(),
                              rq.photon_session.turn_prefix_tokens(), rq.photon_session.recalled_now(),
