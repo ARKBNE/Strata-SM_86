@@ -262,6 +262,31 @@ int main() {
         check(!turn.prefix.empty() && turn.prefix.front() == 0 && turn.prefix[1] == 10, "the prefix starts with the request");
     }
 
+
+    {   // 8. Roo from the second round on: the request is in the FIRST user message, and every tool result is followed by a
+        //    short user message of its own (the environment details).  The newest user message is not the request.
+        std::vector<int32_t> p6 = {16, 19, 17, 20, 1};
+        const int first_user = static_cast<int>(p6.size());
+        p6.push_back(0);
+        for (int t : {10, 11, 12, 5, 6, 13}) p6.push_back(t);             // the request
+        for (int i = 0; i < 2500; ++i) p6.push_back(4);                   // the first message's environment details
+        p6.push_back(1);
+        const int first_len = static_cast<int>(p6.size()) - first_user;
+        for (int round = 0; round < 12; ++round) {                         // twelve rounds of: call, result, short user message
+            for (int t : {2, 21, 1}) p6.push_back(t);
+            p6.push_back(18); for (int i = 0; i < 300; ++i) p6.push_back(15); p6.push_back(1);
+            p6.push_back(0); for (int i = 0; i < 100; ++i) p6.push_back(4); p6.push_back(1);   // 102 tokens: not a request
+        }
+        const auto turn = photon_turn_state(&v2, p6, 16, 512, 384);
+        check(static_cast<int>(turn.prefix.size()) >= first_len && turn.prefix.size() <= static_cast<size_t>(first_len + 512),
+              "round 12: the first user message (the request) is kept in front (" + std::to_string(turn.prefix.size()) + ", message " +
+                  std::to_string(first_len) + ")");
+        check(!turn.prefix.empty() && turn.prefix.front() == 0 && turn.prefix[1] == 10, "and it starts with the request, not with the environment details");
+        PhotonSession ss(h, &v2, 32, 768, 384);
+        ss.plan_prefill(p6, embed);
+        check(ss.turn_prefix_tokens() >= first_len, "through the session, too (" + std::to_string(ss.turn_prefix_tokens()) + ")");
+    }
+
     std::printf("%s\n", g_fail ? "SOME CHECKS FAILED" : "all checks passed");
     return g_fail ? 1 : 0;
 }

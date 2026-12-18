@@ -681,6 +681,8 @@ inline std::vector<int32_t> photon_tool_prefix(const PhotonVocab* vocab, const s
 constexpr int kUserTurnMax = 4096;
 /// The most tokens of the newest call+result that `photon_turn_state` makes the local tail.
 constexpr int kToolResultMax = 6144;
+/// A user message shorter than this is not "the request" for `photon_turn_state` (see there).
+constexpr int kRequestMin = 512;
 
 struct PhotonTurnState {
     int tail = 0;
@@ -698,9 +700,24 @@ inline PhotonTurnState photon_turn_state(const PhotonVocab* vocab, const std::ve
     const int32_t tool = vocab->marker("<|message_tool|>");
     const int32_t end = vocab->marker("<|end_message|>");
     if (user < 0 || model < 0 || tool < 0 || end < 0) return result;
-    // newest user message
+    // The user message that holds the request.  The reference takes the newest one.  An agent client (Roo) sends the
+    // request in the first user message and, from the second round on, a short user message of its own after every tool
+    // result (the environment details: open files, the clock, a hint about the todo list), so the newest user message
+    // is not the request.  A user message is the request when it is not one of those short ones: the newest user
+    // message of at least `kRequestMin` tokens, or the newest one when none is that long (a short chat).
     int request_first = -1;
-    for (int i = length - 1; i >= 0; --i) if (prompt[static_cast<size_t>(i)] == user) { request_first = i; break; }
+    int newest_user = -1;
+    for (int i = length - 1; i >= 0; --i) {
+        if (prompt[static_cast<size_t>(i)] != user) continue;
+        if (newest_user < 0) newest_user = i;
+        int stop = length;
+        for (int j = i + 1; j < length; ++j) {
+            const int32_t id = prompt[static_cast<size_t>(j)];
+            if (id == end) { stop = j + 1; break; }
+        }
+        if (stop - i >= kRequestMin) { request_first = i; break; }
+    }
+    if (request_first < 0) request_first = newest_user;
     if (request_first < 0) return result;
     // newest tool result after it
     int tool_first = -1;
