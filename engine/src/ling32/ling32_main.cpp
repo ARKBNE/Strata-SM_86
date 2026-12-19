@@ -215,6 +215,10 @@ struct RunOpts {
     std::string hidden_jobs;            // --dump-hidden-jobs FILE --out DIR: for every {"id","prompt_ids"[,"cont_ids"]} line the sequence prompt ++ cont: DIR/<id>.hpre.f32 [n][D] (residual after the last layer), .hfin.f32 [n][D] (after the final norm), .ids.i32; no drafter needed
     std::string genjobs;                // --genjobs FILE: {"id","prompt_ids","gen"} per line: greedy / sampled continuation only (no teacher-forced pass), spec on or off
     int logits_rows_opt = -1;           // --logits-rows N: rows of the engine's logits buffer (0 = a whole chunk; -1 = 32 for --serve / --genjobs, which ask for few rows, else a whole chunk: the teacher-forced modes dump every row)
+    // Engramer (ling32_engram.h): --engram FILE / --engram-strength F, read once at --serve start (the plain decode
+    // loop of ling32_serve.hpp applies it; the --spec loop and the batch modes are out of scope, as in inkling2/q36)
+    std::string engram_path;            // --engram FILE: a frozen suffix-to-logit memory (empty: the shipped path)
+    float engram_strength = 1.0f;       // --engram-strength F: the weight the correction is scaled by
     int kv_init_opt = -1;               // --kv-init N: lazy latent KV, initial capacity in rows (0 = reserve the whole context up front; -1 = 16384 in tier B / C, the cache then grows with the conversation and the tier store gives pool slots back); STRATA_L32_LAZY_KV=0 also switches it off
     int kv_plan_rows = 0;               // set by make_plan: the rows make_sizes counts for the latent cache (0 = o.ctx)
     float skip_tau = -1.0f;             // --skip-tau T: dynamic expert skip threshold (< 0: STRATA_L32_SKIP_TAU, default off)
@@ -1091,6 +1095,21 @@ int cmd_run(const RunOpts& o_in) {
             };
         }
 #endif
+        // Engramer (ling32_engram.h): a frozen suffix-to-logit memory, read once here if --engram was given.
+        // Independent of --spec and of the vision encoder - no shared state - so it is set whatever those are.
+        // Kept alive for the life of the process (a function-local static, as ink_main.cpp and q36_engine.cu do):
+        // ling32_serve() only sees it through the pointer sc.engram carries. The model is loaded by the time this
+        // runs, so the vocabulary size the memory is checked against is known (f.cfg().V).
+        static strata::ling32::EngramMemory engram_memory;
+        if (!o.engram_path.empty()) {
+            const std::string ewhy = strata::ling32::EngramMemory::load(o.engram_path, V, engram_memory);
+            if (!ewhy.empty()) {
+                std::fprintf(stderr, "strata-ling32: %s\n", ewhy.c_str());
+            } else {
+                sc.engram = &engram_memory;
+                sc.engram_strength = o.engram_strength;
+            }
+        }
         std::unique_ptr<VisionRun> serve_vr;   // pictures in requests (image=<path> keys): the encoder lives as long as the server (idle unload of the GPU weights)
         if (!o.vis.file.empty()) {
             VisionRunOpts vo = o.vis;
@@ -1730,6 +1749,8 @@ int main(int argc, char** argv) {
         else if (a == "--clamp") o.clamp_after = nx() != "before";
         else if (a == "--lookahead") o.lookahead = true;
         else if (a == "--serve") o.serve = true;
+        else if (a == "--engram") o.engram_path = nx();
+        else if (a == "--engram-strength") o.engram_strength = static_cast<float>(std::atof(nx().c_str()));
         else if (a == "--lookahead-json") o.lookahead_json = nx();
         else if (a == "--la-nomask") o.la_nomask = true;
         else if (a == "--profile") o.profile = true;

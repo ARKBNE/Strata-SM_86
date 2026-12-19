@@ -26,6 +26,7 @@
 #pragma once
 
 #include "ling32_engine.hpp"
+#include "ling32_engram.h"
 #include "ling32_vision_run.hpp"
 
 #include <atomic>
@@ -80,6 +81,11 @@ struct ServeCfg {
     // pictures (null: refused with ERR image): the encoder object (CPU or GPU, idle unload of the GPU weights), its options (picture budget, newline token)
     VisionRun* vision = nullptr;
     VisionRunOpts vopts;
+    // Engramer (ling32_engram.h): a frozen suffix-to-logit memory, or null (the shipped path: --engram absent,
+    // nothing below reads it). Independent of PHOTON / --spec: applied to the full-vocabulary `lg` buffer of the
+    // plain decode loop, after the last forward wrote it and before pick() reads it.
+    const EngramMemory* engram = nullptr;
+    float engram_strength = 1.0f;
 };
 
 namespace serve_detail {
@@ -464,10 +470,23 @@ inline int ling32_serve(Ling32Engine& E, const ServeCfg& cfg) {
         const char* finish = "length";
         const ServeCounters c0 = cfg.counters ? cfg.counters() : ServeCounters{};
         const double t1 = now_s();
+        // Engramer (ling32_engram.h): `ehist` mirrors the request's whole token history (the prompt - for a picture
+        // request the expanded ids - plus everything generated so far, most-recent last): the `tok` vector above is
+        // exactly that, copied once here so apply() gets the int32 sequence the memory is keyed by. Built per
+        // request; with no memory (the absent --engram flag) it is the only extra work, and it is O(prompt length)
+        // once per request.
+        std::vector<int32_t> ehist;
+        if (cfg.engram != nullptr) ehist.assign(tok.begin(), tok.end());
         while (made < limit) {
             if (lg.size() < static_cast<size_t>(V) || !finite_row(lg.data(), V)) { finish = "nonfinite"; break; }
+            // Engramer (ling32_engram.h): applied to the full-vocabulary logits this request's own history matches
+            // against, right before sampling reads them. Not reached when cfg.engram is null (the absent --engram
+            // flag). The speculative request's loop above (cfg.spec_run) is a separate, not-yet-covered call site,
+            // the same scope decision the Inkling2 and q36 integrations ship with.
+            if (cfg.engram != nullptr) cfg.engram->apply(ehist, lg.data(), V, cfg.engram_strength);
             const int next = pick(lg.data(), V, q, rng);
             tok.push_back(next);
+            if (cfg.engram != nullptr) ehist.push_back(static_cast<int32_t>(next));
             ++made;
             proto("T %d", next);
             if (next == cfg.eos[0] || next == cfg.eos[1]) { finish = "stop"; break; }

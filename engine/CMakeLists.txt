@@ -550,6 +550,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(q36_engram_test tests/core/q36_engram_test.cpp)
   target_include_directories(q36_engram_test PRIVATE src/qwen35)
   add_test(NAME q36_engram_test COMMAND q36_engram_test)
+  # the Engramer suffix-to-logit memory of the Ling-3.2-Air family (ling32_engram.h): safetensors read, suffix match, logit correction (no GPU; the engine itself is the optional strata-ling32 target, the header is not)
+  add_executable(ling32_engram_test tests/core/ling32_engram_test.cpp)
+  target_include_directories(ling32_engram_test PRIVATE src/ling32)
+  add_test(NAME ling32_engram_test COMMAND ling32_engram_test)
 
   # the default CPU prefill share is not armed when every expert is resident (#1595): header-only rule, no GPU
   add_executable(share_rules_test tests/prefill/share_rules_test.cpp)
