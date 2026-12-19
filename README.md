@@ -376,6 +376,24 @@ See `docs/MAC.md`.
 
 ---
 
+## Engramer-based repo memory (optional)
+
+`engram_build.bat` / `engram_build.sh` build an Engramer suffix-to-logit memory for one local
+git repository: they extract facts from its README, CHANGELOG and recent git history (and,
+when asked, this machine's CPU/RAM/GPU spec), paraphrase them into question+answer training
+documents, and fit them with the `engramer` Python package into one `.safetensors` file plus
+a `facts.txt` manifest for review — the file the engine's `--engram` flag reads.
+
+```bat
+engram_build.bat C:\path\to\komga-Lite
+./engram_build.sh C:/path/to/komga-Lite
+```
+
+The output lands in `tools/engram/data/<repo-slug>/`; point a Strata run at it with
+`--engram tools/engram/data/<repo-slug>/engramer.safetensors`.
+
+---
+
 ## Credits
 
 - **Upstream engine:** [Niko1221/Strata](https://github.com/Niko1221/Strata) (MIT)

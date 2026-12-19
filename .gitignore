@@ -128,6 +128,11 @@ node_modules/
 /terminal/.venv-build/
 /.venv-build/
 
+# the Engramer generator's machine-specific output (one folder per repo, the fitted
+# .safetensors memory and its facts.txt): generated artifacts, not source (tools/engram/)
+/tools/engram/data/*/
+!/tools/engram/data/.gitkeep
+
 # scratch folder of local audit scripts (never committed)
 _tmp_audit/
 
