@@ -546,6 +546,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(q36_metadata_test src/qwen35/q36_metadata_test.cpp)
   target_link_libraries(q36_metadata_test PRIVATE strata_artifact)
   add_test(NAME q36_metadata_test COMMAND q36_metadata_test)
+  # the Engramer suffix-to-logit memory of the Qwen3.6/3.8-Flash-Next family (q36_engram.h): safetensors read, suffix match, logit correction (no GPU)
+  add_executable(q36_engram_test tests/core/q36_engram_test.cpp)
+  target_include_directories(q36_engram_test PRIVATE src/qwen35)
+  add_test(NAME q36_engram_test COMMAND q36_engram_test)
 
   # the default CPU prefill share is not armed when every expert is resident (#1595): header-only rule, no GPU
   add_executable(share_rules_test tests/prefill/share_rules_test.cpp)

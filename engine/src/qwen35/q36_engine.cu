@@ -40,6 +40,7 @@
 #include "strata/qwen35/expert_info.hpp"
 #include "strata/qwen35/hybrid_fit.hpp"
 #include "q36_kernels.cuh"
+#include "q36_engram.h"
 #if defined(STRATA_Q36_CPU_POOL)
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
@@ -4736,6 +4737,11 @@ struct Serve {
     // takes ~0.15 s at 512 tokens, a window ~0.012 s: more windows give the decoding slots more of the time a read takes)
     int read_windows = 1;
 
+    // Engramer (q36_engram.h): a frozen suffix-to-logit memory, applied just before sampling. Null is the shipped
+    // path (the absent --engram flag): nothing below reads it then, and every slot's logits are untouched.
+    const strata::qwen35::EngramMemory* engram = nullptr;
+    float engram_strength = 1.0f;
+
     explicit Serve(Engine& e) : E(e), slots((size_t) e.n_sess) {
         if (const char* v = std::getenv("STRATA_Q36_READ_WINDOWS")) read_windows = std::max(0, std::min(64, std::atoi(v)));
     }
@@ -4928,6 +4934,11 @@ struct Serve {
             int y;
             if (sl.smp.needs_logits()) {
                 E.host_logits_row((int) r, lg);
+                // Engramer (q36_engram.h): applied to the full-vocabulary logits this slot's own history matches
+                // against, right before sampling reads them. Not reached when engram is null (the absent --engram
+                // flag). The MTP-proposal verify path (window_mtp(), above) is not covered - --batch-mtp off is the
+                // one path this covers end to end today, the same scope the Inkling2 integration ships with.
+                if (engram != nullptr) engram->apply(sl.hist, lg.data(), (int) lg.size(), engram_strength);
                 y = sample(lg, sl.smp, sl.hist, sl.rng);
             } else {
                 y = E.rows_pick[r];
@@ -5329,8 +5340,21 @@ struct Serve {
     }
 };
 
-int serve(Engine& E) {
+int serve(Engine& E, const std::string& engram_path, float engram_strength) {
     Serve sv(E);
+    // Engramer (q36_engram.h): read once here, after the model (and so its vocabulary) is loaded, exactly as the
+    // Inkling2 integration reads it in ink_main.cpp. Kept alive for the life of this function via a local static,
+    // since `sv` only outlives `serve()` through the pointer it is given.
+    static strata::qwen35::EngramMemory engram_memory;
+    if (!engram_path.empty()) {
+        const std::string ewhy = strata::qwen35::EngramMemory::load(engram_path, E.m->g.n_vocab, engram_memory);
+        if (!ewhy.empty()) {
+            std::fprintf(stderr, "strata-q36: %s\n", ewhy.c_str());
+        } else {
+            sv.engram = &engram_memory;
+            sv.engram_strength = engram_strength;
+        }
+    }
     return sv.run();
 }
 
@@ -5344,6 +5368,10 @@ int strata::qwen35::run(int argc, char** argv) {
     bool warm = true;
     int expert_slots = 0, batch = 0, draft_vocab = -1;
     bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
+    // Engramer (q36_engram.h): a frozen suffix-to-logit memory, applied just before sampling on window_plain()'s
+    // decode path. Independent of MTP/--batch-mtp - no shared state - so this is parsed regardless of those flags.
+    std::string engram_path;
+    float engram_strength = 1.0f;
     int kv_mode = KV_FP32;   // --kv: fp32 (the default), fp16, fp8 (int8) or fp4 (q4_0, rotated)
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -5378,6 +5406,8 @@ int strata::qwen35::run(int argc, char** argv) {
                                       "drafts)\n", v.c_str());
         }
         else if (a == "--draft-vocab") draft_vocab = std::atoi(next().c_str());   // the MTP drafts pick among the first N token ids
+        else if (a == "--engram") engram_path = next();
+        else if (a == "--engram-strength") engram_strength = static_cast<float>(std::atof(next().c_str()));
         else if (a == "--vision") vision = true;                                  // pictures (GENI): the encoder is strata-vision's
         else if (a == "--batch" || a == "--slots") batch = std::atoi(next().c_str());   // sessions decoding together
         else if (a == "--batch-mtp") batch_mtp = true;                                  // ... each verifying an MTP proposal
@@ -5559,7 +5589,7 @@ int strata::qwen35::run(int argc, char** argv) {
     E.bmtp = (batch_mtp || (std::getenv("STRATA_BATCH_MTP") != nullptr && std::string(std::getenv("STRATA_BATCH_MTP")) != "0")) && E.n_sess > 1 && E.mtp_d > 0;
     if (batch_mtp && !E.bmtp) std::fprintf(stderr, "strata-q36: --batch-mtp needs --batch N (2 or more) and --mtp N: ignored\n");
     if (warm) E.warmup();
-    if (serve_mode) return serve(E);
+    if (serve_mode) return serve(E, engram_path, engram_strength);
     if (bench_pp > 0 || bench_tg > 0) {
         // llama-bench's shapes: a prompt of bench_pp tokens from a fresh state, then bench_tg tokens one at a time
         std::vector<int32_t> toks((size_t) std::max(bench_pp, 1));
