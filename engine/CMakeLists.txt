@@ -546,6 +546,12 @@ if(STRATA_BUILD_TESTS)
   add_executable(q36_metadata_test src/qwen35/q36_metadata_test.cpp)
   target_link_libraries(q36_metadata_test PRIVATE strata_artifact)
   add_test(NAME q36_metadata_test COMMAND q36_metadata_test)
+  # the Muse Glimmer family's geometry (muse_gguf.cpp): the arch guard, the per-tensor-type rule (the
+  # declared file_type is Q6_K while every tensor is Q4_K), the [1,1,1,0] window schedule, the head
+  # constants, and the per-block tensor names and shapes (synthetic headers, no model, no GPU)
+  add_executable(muse_gguf_metadata_test src/museglimmer/muse_gguf_metadata_test.cpp src/museglimmer/muse_gguf.cpp)
+  target_link_libraries(muse_gguf_metadata_test PRIVATE strata_artifact)
+  add_test(NAME muse_gguf_metadata_test COMMAND muse_gguf_metadata_test)
   # the Engramer suffix-to-logit memory of the Qwen3.6/3.8-Flash-Next family (q36_engram.h): safetensors read, suffix match, logit correction (no GPU)
   add_executable(q36_engram_test tests/core/q36_engram_test.cpp)
   target_include_directories(q36_engram_test PRIVATE src/qwen35)
@@ -1027,6 +1033,18 @@ endif()
 option(STRATA_BUILD_LING32 "Build strata-ling32: Ling-3.2-Air .strata v1.1 engine (CUDA, Mode A)" OFF)
 if(STRATA_BUILD_LING32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/ling32/CMakeLists.txt")
   add_subdirectory(src/ling32 ling32)
+endif()
+
+# ---- strata-muse-glimmer: Meta Muse Glimmer 1.5 30B GGUF engine (src/museglimmer: dense GQA 32:2, four norms
+# per block, interleaved RoPE 5e5, per-layer SWA, FP16 KV). OFF by default so existing CI presets stay
+# unchanged; CUDA (NVIDIA) only in this phase. The `strata` binary's family registry knows the arch string
+# (artifact/model_family.hpp) but does not dispatch to it yet: this is a standalone program, like strata-ling32.
+option(STRATA_BUILD_MUSE_GLIMMER "Build strata-muse-glimmer: Meta Muse Glimmer 1.5 30B GGUF engine (CUDA)" OFF)
+if(STRATA_BUILD_MUSE_GLIMMER)
+  if(NOT STRATA_ENABLE_CUDA)
+    message(FATAL_ERROR "STRATA_BUILD_MUSE_GLIMMER requires STRATA_ENABLE_CUDA=ON (the engine is CUDA-only in this phase)")
+  endif()
+  add_subdirectory(src/museglimmer museglimmer)
 endif()
 
 # ---- strata-hy4: Tencent Hy4-Flash 220B-A12B .strata engine (src/hy4flash/run, CUDA sm_70+ or HIP) ----

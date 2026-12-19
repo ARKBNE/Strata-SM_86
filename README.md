@@ -164,8 +164,9 @@ first run.
    ```
 
    The first run asks which model to install (the Qwen3.8-Flash-Next family and its fine-tunes,
-   Qwen3.6-35B-A3B, Qwen4-35B-A3B, Hy4-Flash, Inkling-2-Mini, Ling-3.2-Air), downloads it (tens of GB),
-   asks for the data folder and starts the server. Non-interactive, with any `--model` you like:
+   Qwen3.6-35B-A3B, Qwen4-35B-A3B, Hy4-Flash, Inkling-2-Mini, Ling-3.2-Air, Muse-Glimmer-1.5-30B),
+   downloads it (tens of GB), asks for the data folder and starts the server. Non-interactive, with any
+   `--model` you like:
 
    ```bat
    START-HERE.bat --family qwen4-35b-a3b --model UD-Q4_K_XL --yes
@@ -198,6 +199,25 @@ files is refused with one sentence. `--inspect <page URL> [variant]` reads the s
 installing anything. The install's run config, log and start script are named by the repository's
 file-safe key (`qwen4_family.external_key`), never by the `owner/repo` string — a `/` in a file name
 is a folder, and the model would be invisible to its own start.
+
+#### Muse Glimmer 1.5 30B
+
+The model menu also lists **Muse Glimmer 1.5 30B** — Meta's dense 30B model
+([`meta-models/Muse-Glimmer-1.5-30B-GGUF`](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF), one
+14.6 GiB file in this build), on an NVIDIA card. It has an engine path of its own
+([`engine/src/museglimmer/`](engine/src/museglimmer): the dense GQA 32:2, four-norm geometry — interleaved RoPE
+5e5, `[1,1,1,0]` sliding-window schedule, per-tensor Q4_K types, soft-capped logits), built as a separate
+program (`strata-muse-glimmer`, the `strata-ling32` pattern) and installed by
+[`terminal/setup.py`](terminal/setup.py) with `--family muse`:
+
+```bat
+START-HERE.bat --family muse --model INT4-Q4_K --yes
+```
+
+The text model runs on that one file this phase: the picture encoder (mmproj) and the DFlash-2 drafter sidecar
+are not wired in yet, and no full decode run has been made on real hardware — the engine is built and its
+metadata reader is checked against the real file, the geometry against Meta's reference model
+(`pytorch/executorch`, `examples/models/muse-glimmer/model/model.py`).
 
 #### Inkling-2-Mini PHOTON
 

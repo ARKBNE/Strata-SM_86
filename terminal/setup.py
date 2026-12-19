@@ -128,6 +128,7 @@ HF_REVISIONS = {
     "unsloth/Qwen3.6-35B-A3B-MTP-GGUF": "5bc3e238d916f48a861bac2f8a1990a0e9b7e98d",                  # 2026-10-12
     "agentionai/Qwen3.8-Flash-Next-Gyro-GGUF": "1ada08422e404aca51ab9df665f089f34c419c6b",           # 2026-10-13
     "ornith-ai/Ornith-1.5-35B-A3B-GGUF": "12393612fd4f730ff5aadc23e9b8f9648aa49ceb",                 # 2026-08-24
+    "meta-models/Muse-Glimmer-1.5-30B-GGUF": "916bf4e6737f6e99751310a7d4c569f21da516aa",             # 2026-12-18 (the repo's HEAD at the time of the phase-2 read)
 }
 
 
@@ -819,6 +820,14 @@ ORNITH_FILES = {
     "Ornith-1.5-35B-Q8_0.gguf": (37802149280, "de46c4baf4b4dd85ea438bb0f757f21c38841a353506579979bba114311658c3"),
     "mmproj-Ornith-1.5-35B-BF16.gguf": (902822240, "1921a36a85aee56cd2abd27f46701802c9d85a33474792e600df6c3b282a135d"),
 }
+# Meta Muse Glimmer 1.5 30B (GGUF architecture muse-glimmer, the repo's text model): its own engine path
+# (engine/src/museglimmer, strata-muse-glimmer) - the dense GQA 32:2 / four-norm family of the phase-2 task.
+# The file is Meta's own GGUF (meta-models/Muse-Glimmer-1.5-30B-GGUF); the mmproj and the DFlash-2 drafter
+# exist in the same repository but are NOT downloaded or wired in this phase (vision and drafter are
+# deferred), so this entry has no "mmproj"/"mmproj_hf" and the family is NVIDIA (CUDA) only.
+MUSE_FILES = {
+    "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf": (15686273440, "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91"),
+}
 OWN_PATH_FAMILIES = {
     "qwen36": {"title": "Qwen3.6-35B-A3B", "by": "Qwen; GGUFs with the MTP layer by Unsloth", "arch": "qwen35moe",
                "about": "35B mixture of experts with 3B active (256 experts, top-8): a smaller cousin of "
@@ -861,7 +870,26 @@ OWN_PATH_FAMILIES = {
                # K and V in fp32 (strata-q36)
                "kv_bytes_per_token": 11 * 2 * 256 * 2 * 4,
                "mtp": 2,                     # drafts per step: the same MTP block as qwen36
-               "vision": True, "state_gb": 0.07}
+               "vision": True, "state_gb": 0.07},
+    # Muse Glimmer 1.5 30B: its own engine path (engine/src/museglimmer, strata-muse-glimmer) - the dense
+    # GQA 32:2, four-norm family.  Not in FAMILIES (Flash-Next's shard packs) and not routed through
+    # install_own_path (which builds the --mtp and --vision words this family has no use for this phase):
+    # its own installer, install_muse_glimmer, on the same OWN_PATH_FAMILIES table the app and the
+    # launcher read.
+   "muse": {"title": "Muse Glimmer 1.5 30B", "by": "Meta; GGUFs by meta-models", "arch": "muse-glimmer",
+            "about": "30B dense multimodal model with the DFlash-2 drafter - the text model runs on one file "
+                     "this phase; the picture encoder and the drafter are not wired in yet",
+            "hf": hf("meta-models/Muse-Glimmer-1.5-30B-GGUF"), "file": "Muse-Glimmer-1.5-30B-{q}.gguf",
+            "tag": "muse-glimmer-1.5-30b-", "name": "muse-glimmer-1.5-30b",
+            "license": "Apache 2.0: https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF",
+            "models": {"INT4-Q4_K": {"about": "4-bit K-quant (Meta's own quantization), the only file this phase", "ram_gb": 20}},
+            "sha256": MUSE_FILES,
+            # the engine's KV cache per context token: 39 of the 52 layers keep a sliding-window cache and
+            # 13 a full one; every layer has 2 KV heads x 128, K and V in fp16 (engine/src/museglimmer).
+            # The cache is a whole-context budget per layer, so the per-token figure counts the worst case.
+            "kv_bytes_per_token": 52 * 2 * 128 * 2 * 2,
+            # no MTP draft layer and no picture encoder yet: no "mtp", no "vision", no "state_gb"
+            "mtp": 0}
 }
 PREVIEW_FAMILIES = OWN_PATH_FAMILIES             # the earlier name (tools and tests that import it)
 
@@ -11025,11 +11053,137 @@ def own_path_gguf_in(folder: Path) -> Path | None:
     return found[0] if len(found) == 1 else None
 
 
+def install_muse_glimmer(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
+    """Steps 2-7 for Muse Glimmer 1.5 30B (OWN_PATH_FAMILIES' own engine path, engine/src/museglimmer): the size,
+    the context, the engine, the GGUF (pinned revision, size and SHA-256), the tokenizer from the GGUF, the config
+    and the start script.  The family is text-only this phase - no picture encoder, no draft layer - so the own-path
+    installer's --mtp / --vision words are not built here (its own table, its own install)."""
+    fam = OWN_PATH_FAMILIES[family]
+    say()
+    say(f"  {fam['title']} - {fam['by']}: {fam['about']}")
+    ok(f"model: {fam['title']}")
+    if fam.get("license"):
+        say(f"  Its license: {fam['license']}")
+    if multi:
+        warn(f"{fam['title']} runs on one GPU (not {len(multi)}): using GPU {gpu.get('index', 0)} ({gpu_name(gpu)}) only")
+    names = list(fam["models"])
+    if a.model and a.model not in names:
+        fail(f"{fam['title']} has no {a.model} model file", "choose one of: " + ", ".join(names))
+    say()
+    for i, m in enumerate(names, 1):
+        d = fam["models"][m]
+        size = fam["sha256"][fam["file"].format(q=m)][0]
+        from strata_control import fit_label
+        fit = f"   <- {fit_label.label(size / 1e9, ram, low_ram_vram(gpu))}"
+        say(f"  {i}) {m:14s} {d['about']}; download {size / 1e9:.1f} GB{fit}")
+    model = a.model or names[0]                     # one file this phase: no size to recommend between
+    if ram < fam["models"][model]["ram_gb"]:
+        confirm_risk(f"{model} needs about {fam['models'][model]['ram_gb']} GB of RAM; this PC has {ram:.0f} GB: the "
+                     "OS may page and it may not start", bool(a.model), a.yes,
+                     f"{model} needs about {fam['models'][model]['ram_gb']} GB of RAM",
+                     f"choose a smaller size, or --model {model} --yes to install it anyway", "  Install it anyway?")
+        warn(f"installing {model} with {ram:.0f} GB of RAM, as you chose")
+    ok(f"size: {model}")
+    tag = run_tag(a, family, fam, model)
+    if a.context:
+        ctx = a.context
+    else:
+        ctxs = own_path_contexts()
+        say()
+        say("  Context length = how much text the model can see at once. Its cache takes "
+            f"{fam['kv_bytes_per_token'] * 32768 / 2**30:.1f} GB of VRAM per 32K tokens:")
+        for i, c in enumerate(ctxs, 1):
+            say(f"  {i}) {c // 1024}K tokens")
+        ctx = ctxs[int(ask("Context?", [str(i) for i in range(1, len(ctxs) + 1)], "2", a.yes)) - 1]
+    ok(f"context: {ctx} tokens")
+
+    folder = Path(a.gguf_dir) if a.gguf_dir else Path(a.models_dir) / tag
+    published = fam["file"].format(q=model)
+    gguf = folder / published
+    if a.gguf_dir and not gguf.exists():
+        gguf = own_path_gguf_in(folder) or gguf     # the person's own file under another name
+    size = fam["sha256"][published][0]
+    part = gguf.with_name(gguf.name + ".part")
+    def have(p: Path) -> bool:
+        return p.exists() and (done(p) or bool(a.gguf_dir))
+    left = 0 if have(gguf) else (size - (part.stat().st_size if part.is_file() else 0)) / 1e9
+    if left and free_gb(folder) < left:
+        fail(f"not enough free disk space in {folder}: need ~{left:.0f} GB, {free_gb(folder):.0f} GB free",
+             ("use --data-dir on a bigger drive (strata launch --data-dir)" if CONTROL else "use --models-dir on a bigger drive"))
+    if left and free_gb(folder) < left + 1:
+        warn(f"little free disk space in {folder}: {free_gb(folder):.1f} GB free for about {left:.1f} GB. Setup goes on and should fit")
+
+    step(3, "Python packages")
+    pip_install(runtime_packages(),
+                "numpy, jinja2, regex, pyyaml, tqdm, requests, cmake, ninja, pillow, psutil, textual (the screens)")
+
+    step(4, "the Strata engine")
+    llama, eng, meta, lib_dirs, gpu, vision = engine_step(a, gpu, hip, amd, cuda_tk, vision)
+    if CONTROL and meta.get("component") == "missing":
+        pass
+    elif fam["arch"] not in engine_families(eng):
+        fail(f"this engine ({meta.get('version')}) does not run {fam['title']} yet",
+             "update Strata, or compile the engine with --build, and run setup again")
+    ok("engine: the engine component (looked up when the model loads)" if CONTROL else f"engine: {eng / EXE}")
+
+    step(5, f"downloading {fam['title']} {model}")
+    if have(gguf):
+        ok(f"{gguf.name} already downloaded")
+    else:
+        if a.gguf_dir:
+            fail(f"{gguf} is missing", f"put {gguf.name} in {folder}, or drop --gguf-dir to download it")
+        download(fam["hf"] + gguf.name, gguf)
+    verify_sha256(gguf, *fam["sha256"][published], own=bool(a.gguf_dir))
+    ok(f"model file: {gguf}")
+
+    step(6, "preparing the model for Strata")
+    data, _ = data_folder_for(a)
+    pack = data / "packs" / tag.lower()
+    if not (pack / "tokenizer" / "vocab.json").exists():
+        run([sys.executable, str(ROOT / "tools" / "strata_tokenizer.py"), "--gguf", str(gguf), "--out", str(pack)],
+            env=dict(os.environ))
+    ok(f"tokenizer: {pack / 'tokenizer'}")
+
+    step(7, "writing the start script")
+    args = ["--native", str(gguf), "--max-context", str(ctx), "--prefill", "auto"]
+    cfg = {"exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
+           "model_name": f"{fam['name']}-{model.lower()}", "arch": fam["arch"],
+           "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port}
+    if cuda_tk == 12:
+        cfg["cuda"] = 12
+    if hip:
+        cfg["backend"] = "hip"
+    if gpu.get("count", 1) > 1 or a.gpu is not None:
+        cfg["gpu"] = gpu["index"]
+        cfg["gpus_asked"] = True
+    if a.host:
+        cfg["host"] = a.host
+    if a.api_key:
+        cfg["api_key"] = a.api_key
+    if a.browser is not None:
+        cfg["open_browser"] = a.browser
+    cfg["args"] = recommend_pool_workers(cfg["args"])
+    for line in pool_workers_note(cfg["args"]):
+        warn(line)
+    cfg_path = home() / f"strata-{tag.lower()}.json"
+    write_setup_config(cfg_path, cfg, adopted if adopted is not None and adopted.name == cfg_path.name else None,
+                       explicit_args(a))
+    script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is not False)
+    ok(f"start script: {script.name}")
+    say()
+    say("All set.")
+    say(f"  API (OpenAI):     http://127.0.0.1:{port}/v1   (any API key; model name: anything)")
+    say(f"  API (Anthropic):  http://127.0.0.1:{port}/v1/messages")
+    say(f"  Next time:        just run {'START-HERE.bat' if WIN else './setup.sh'} (or {script.name}) - it starts right away")
+    return 0 if a.no_start else start(cfg_path, port)
+
+
 def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     """Steps 2-7 for a family with its own engine path (OWN_PATH_FAMILIES: Qwen3.6-35B-A3B): the size, the context, the
     engine, the GGUF (pinned revision, size and SHA-256), the tokenizer from the GGUF, the config and the start
     script.  The engine places the experts itself (every one in VRAM when they fit, else the most-used ones there and
-    the rest on the CPU), so there is no pack, profile or RAM budget to choose."""
+    the rest on the CPU), so there is no pack, profile or RAM budget to choose.  The `muse` family takes the same
+    route through install_muse_glimmer() above, kept separate because it has no MTP block and no picture encoder."""
     fam = OWN_PATH_FAMILIES[family]
     say()
     say(f"  {fam['title']} - {fam['by']}: {fam['about']}")
@@ -16728,6 +16882,8 @@ def main() -> int:
                  "today: --family " + ", ".join(sorted(PHOTON_ROUTE_FAMILIES)))
         family = a.family
     if family in OWN_PATH_FAMILIES:                    # Qwen3.6: its own engine path, its own steps 2-7
+        if family == "muse":                           # Muse Glimmer 1.5 30B: the same route, its own install
+            return install_muse_glimmer(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
         return install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
     if family in HY4_FAMILIES:                         # Hy4-Flash: its own engine program (strata-hy4), its own files, its own steps 2-7
         return install_hy4_flash(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted)
